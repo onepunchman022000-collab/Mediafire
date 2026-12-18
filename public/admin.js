@@ -24,7 +24,10 @@
     photoHeight: 0,
     removePhoto: false,
   };
-  const MAX_STAGED_FILES = 20;
+  let uploadCanceled = false;
+  let activeChunkUploadId = '';
+  const MAX_STAGED_FILES = 100;
+  const DEFAULT_CHUNK_SIZE = 8 * 1024 * 1024;
   const MAX_COVER_BYTES = 8 * 1024 * 1024;
   const ALLOWED_YOUTUBE_HOSTS = new Set([
     'youtube.com',
@@ -262,10 +265,20 @@
   }
 
   function forceLockout(message) {
+    uploadCanceled = true;
     if (activeXhr) {
       const xhr = activeXhr;
       activeXhr = null;
       xhr.abort();
+    }
+    if (activeChunkUploadId) {
+      const idToCancel = activeChunkUploadId;
+      activeChunkUploadId = '';
+      void fetch('/api/upload/cancel/' + encodeURIComponent(idToCancel), {
+        method: 'DELETE',
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      }).catch(() => {});
     }
     closeAdminLiveStream();
     isAdminUnlocked = false;
@@ -544,9 +557,14 @@
     const s = Math.ceil(seconds);
     if (s <= 1) return 'Almost done';
     if (s < 60) return s + 's left';
-    const mins = Math.floor(s / 60);
-    const rem = s % 60;
-    return mins + 'm ' + String(rem).padStart(2, '0') + 's left';
+    if (s < 3600) {
+      const mins = Math.floor(s / 60);
+      const rem = s % 60;
+      return mins + 'm ' + String(rem).padStart(2, '0') + 's left';
+    }
+    const hrs = Math.floor(s / 3600);
+    const mins = Math.floor((s % 3600) / 60);
+    return hrs + 'h ' + String(mins).padStart(2, '0') + 'm left';
   }
 
   function resetProgressUi() {
@@ -563,7 +581,7 @@
     const speed = document.getElementById('progress-speed');
     if (speed) speed.textContent = '0.00 MB/s';
     const bytes = document.getElementById('progress-bytes');
-    if (bytes) bytes.textContent = '0.00 MB / 0.00 MB';
+    if (bytes) bytes.textContent = '0 B / 0 B';
     const eta = document.getElementById('progress-eta');
     if (eta) eta.textContent = 'Calculating...';
   }
@@ -577,7 +595,7 @@
     document.getElementById('progress-fill').style.transform = 'scaleX(' + (pctNum / 100).toFixed(4) + ')';
     document.getElementById('progress-track').setAttribute('aria-valuenow', String(pctNum));
     document.getElementById('progress-speed').textContent = formatSpeed(opts.speedBps);
-    document.getElementById('progress-bytes').textContent = formatMb(opts.loaded) + ' / ' + formatMb(opts.total);
+    document.getElementById('progress-bytes').textContent = formatBytes(opts.loaded) + ' / ' + formatBytes(opts.total);
     document.getElementById('progress-eta').textContent = opts.etaText || 'Calculating...';
     document.getElementById('cancel-upload-btn').disabled = opts.phase === 'Saving release...';
   }
@@ -987,7 +1005,7 @@
       );
     }
     if (skippedLimit) {
-      showToast('Maximum 20 files per batch.', 'err');
+      showToast('Maximum ' + MAX_STAGED_FILES + ' files per batch.', 'err');
     }
   }
 
@@ -1009,17 +1027,72 @@
   }
 
   function cancelActiveUpload() {
-    if (!activeXhr) return;
-    const xhr = activeXhr;
-    activeXhr = null;
-    xhr.abort();
+    uploadCanceled = true;
+    if (activeXhr) {
+      const xhr = activeXhr;
+      activeXhr = null;
+      xhr.abort();
+    }
+    if (activeChunkUploadId) {
+      const idToCancel = activeChunkUploadId;
+      activeChunkUploadId = '';
+      void fetch('/api/upload/cancel/' + encodeURIComponent(idToCancel), {
+        method: 'DELETE',
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      }).catch(() => {});
+    }
     isUploading = false;
     resetProgressUi();
     renderStagedQueue();
     setBanner('admin-banner', 'Upload canceled. Your staged files and edits are still ready.', 'warn');
   }
 
-  function startStagedUpload() {
+  function sendChunkXhr(uploadId, offset, blob, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      activeXhr = xhr;
+      xhr.open('POST', '/api/upload/chunk/' + encodeURIComponent(uploadId));
+      xhr.withCredentials = true;
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.setRequestHeader('X-Chunk-Offset', String(offset));
+      xhr.setRequestHeader('X-Requested-With', 'DarkRedAdmin');
+      if (adminToken) {
+        xhr.setRequestHeader('Authorization', 'Bearer ' + adminToken);
+      }
+
+      xhr.upload.addEventListener('progress', (event) => {
+        if (activeXhr !== xhr) return;
+        const loaded = Math.min(blob.size, event.loaded || 0);
+        if (typeof onProgress === 'function') onProgress(loaded);
+      });
+
+      xhr.addEventListener('load', () => {
+        if (activeXhr === xhr) activeXhr = null;
+        let data = {};
+        try {
+          data = JSON.parse(xhr.responseText || '{}');
+        } catch {
+          data = {};
+        }
+        resolve({ status: xhr.status, data });
+      });
+
+      xhr.addEventListener('error', () => {
+        if (activeXhr === xhr) activeXhr = null;
+        reject(new Error('NETWORK_ERROR'));
+      });
+
+      xhr.addEventListener('abort', () => {
+        if (activeXhr === xhr) activeXhr = null;
+        reject(new Error('ABORTED'));
+      });
+
+      xhr.send(blob);
+    });
+  }
+
+  async function startStagedUpload() {
     if (isUploading) return;
     if (stagedFiles.length === 0) {
       setBanner('admin-banner', 'Select at least one file to stage before uploading.', 'err');
@@ -1043,33 +1116,10 @@
       (sum, item) => sum + (Number(item.file.size) || 0) + (item.photoFile ? Number(item.photoFile.size) || 0 : 0),
       0
     );
-    const form = new FormData();
-    const itemsMeta = [];
-    let photoIdx = 0;
 
-    for (const item of stagedFiles) {
-      form.append('files', item.file);
-      let assignedPhotoIdx = -1;
-      if (item.photoFile) {
-        form.append('photos', item.photoFile);
-        assignedPhotoIdx = photoIdx;
-        photoIdx += 1;
-      }
-      itemsMeta.push({
-        title: String(item.title || '').trim(),
-        version: String(item.version || '1.0').trim(),
-        category: String(item.category || 'mod').trim(),
-        description: String(item.description || '').trim(),
-        owner: String(item.owner || '').trim(),
-        videoUrl: String(item.videoUrl || '').trim(),
-        photoIndex: assignedPhotoIdx,
-      });
-    }
-    form.append('itemsMeta', JSON.stringify(itemsMeta));
-
-    const xhr = new XMLHttpRequest();
-    activeXhr = xhr;
+    uploadCanceled = false;
     isUploading = true;
+    activeChunkUploadId = '';
     setBanner('admin-banner', '', '');
     renderStagedQueue();
 
@@ -1077,9 +1127,43 @@
     let lastSampleTime = startedAt;
     let lastSampleBytes = 0;
     let smoothedSpeedBps = 0;
+    let uploadedBeforeCurrentFile = 0;
+    let uploadedCount = 0;
+    let lastMode = 'LOCAL_FALLBACK';
+
+    const reportProgress = (loadedBytes, phaseText, forceFinishing) => {
+      const now = performance.now();
+      const total = Math.max(totalFileBytes, loadedBytes);
+      const dtSec = Math.max((now - lastSampleTime) / 1000, 0.001);
+
+      if (now - lastSampleTime >= 120 || loadedBytes >= total) {
+        const instantSpeed = (loadedBytes - lastSampleBytes) / dtSec;
+        if (instantSpeed >= 0) {
+          smoothedSpeedBps = smoothedSpeedBps === 0 ? instantSpeed : (smoothedSpeedBps * 0.65 + instantSpeed * 0.35);
+        }
+        lastSampleTime = now;
+        lastSampleBytes = loadedBytes;
+      }
+
+      const elapsedSec = Math.max((now - startedAt) / 1000, 0.001);
+      const effectiveSpeed = smoothedSpeedBps > 0 ? smoothedSpeedBps : loadedBytes / elapsedSec;
+      const percent = total > 0 ? (loadedBytes / total) * 100 : 0;
+      const remainingBytes = Math.max(0, total - loadedBytes);
+
+      updateProgressUi({
+        phase: phaseText,
+        percent,
+        speedBps: effectiveSpeed,
+        loaded: loadedBytes,
+        total,
+        etaText: forceFinishing
+          ? 'Finishing...'
+          : formatEta(effectiveSpeed > 0 ? remainingBytes / effectiveSpeed : Infinity),
+      });
+    };
 
     updateProgressUi({
-      phase: 'Uploading ' + stagedFiles.length + (stagedFiles.length === 1 ? ' release...' : ' releases...'),
+      phase: 'Starting upload...',
       percent: 0,
       speedBps: 0,
       loaded: 0,
@@ -1087,95 +1171,157 @@
       etaText: 'Calculating...',
     });
 
-    xhr.upload.addEventListener('progress', (event) => {
-      if (activeXhr !== xhr) return;
-      const now = performance.now();
-      const loaded = event.loaded || 0;
-      const total = event.lengthComputable && event.total > 0 ? event.total : Math.max(totalFileBytes, loaded);
-      const dtSec = Math.max((now - lastSampleTime) / 1000, 0.001);
+    try {
+      for (let i = 0; i < stagedFiles.length; i += 1) {
+        if (uploadCanceled) return;
+        const item = stagedFiles[i];
+        const file = item.file;
+        const fileLabel = stagedFiles.length > 1
+          ? 'Uploading ' + (i + 1) + '/' + stagedFiles.length + ': ' + item.title
+          : 'Uploading ' + item.title + '...';
 
-      if (now - lastSampleTime >= 120 || loaded >= total) {
-        const instantSpeed = (loaded - lastSampleBytes) / dtSec;
-        smoothedSpeedBps = smoothedSpeedBps === 0 ? instantSpeed : (smoothedSpeedBps * 0.65 + instantSpeed * 0.35);
-        lastSampleTime = now;
-        lastSampleBytes = loaded;
+        // 1. Init chunked upload session
+        const initRes = await fetch('/api/upload/init', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            fileName: file.name,
+            mimeType: file.type || 'application/octet-stream',
+            sizeBytes: Number(file.size) || 0,
+            title: String(item.title || '').trim(),
+            version: String(item.version || '1.0').trim(),
+            category: String(item.category || 'mod').trim(),
+            description: String(item.description || '').trim(),
+            owner: String(item.owner || '').trim(),
+            videoUrl: String(item.videoUrl || '').trim(),
+          }),
+        });
+        if (initRes.status === 401) {
+          forceLockout('Your admin session expired.');
+          return;
+        }
+        const initData = await initRes.json().catch(() => ({}));
+        if (!initRes.ok || !initData.ok || !initData.uploadId) {
+          throw new Error(initData.error || 'Could not start upload for "' + item.title + '".');
+        }
+
+        const uploadId = initData.uploadId;
+        const chunkSize = Number(initData.chunkSize) || DEFAULT_CHUNK_SIZE;
+        activeChunkUploadId = uploadId;
+
+        // 2. Upload file sequentially in 8 MB slices (supports unlimited GB with constant low RAM)
+        let offset = 0;
+        while (offset < file.size) {
+          if (uploadCanceled) return;
+          const end = Math.min(file.size, offset + chunkSize);
+          const slice = file.slice(offset, end);
+
+          let attempt = 0;
+          let chunkDone = false;
+          while (!chunkDone) {
+            attempt += 1;
+            try {
+              const res = await sendChunkXhr(uploadId, offset, slice, (inChunkLoaded) => {
+                reportProgress(uploadedBeforeCurrentFile + offset + inChunkLoaded, fileLabel, false);
+              });
+              if (res.status === 401) {
+                forceLockout('Your admin session expired.');
+                return;
+              }
+              if (res.status === 409 && res.data && Number.isFinite(Number(res.data.receivedBytes))) {
+                offset = Number(res.data.receivedBytes);
+                chunkDone = true;
+                break;
+              }
+              if (res.status < 200 || res.status >= 300 || !res.data.ok) {
+                if (attempt <= 2 && res.status >= 500) {
+                  await new Promise((r) => setTimeout(r, 800 * attempt));
+                  continue;
+                }
+                throw new Error(res.data.error || 'Chunk upload failed (HTTP ' + res.status + ').');
+              }
+              offset = Number(res.data.receivedBytes) || end;
+              reportProgress(uploadedBeforeCurrentFile + offset, fileLabel, false);
+              chunkDone = true;
+            } catch (err) {
+              if (uploadCanceled || (err && err.message === 'ABORTED')) return;
+              if (attempt <= 2 && err && err.message === 'NETWORK_ERROR') {
+                await new Promise((r) => setTimeout(r, 900 * attempt));
+                continue;
+              }
+              throw err;
+            }
+          }
+        }
+
+        if (uploadCanceled) return;
+
+        // 3. Finalize release (attaching optional cropped cover photo <= 8 MB)
+        reportProgress(uploadedBeforeCurrentFile + file.size, 'Saving release...', true);
+        const completeForm = new FormData();
+        if (item.photoFile) {
+          completeForm.append('photo', item.photoFile);
+        }
+        const completeRes = await fetch('/api/upload/complete/' + encodeURIComponent(uploadId), {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: authHeaders(),
+          body: completeForm,
+        });
+        if (completeRes.status === 401) {
+          forceLockout('Your admin session expired.');
+          return;
+        }
+        const completeData = await completeRes.json().catch(() => ({}));
+        if (!completeRes.ok || !completeData.ok) {
+          throw new Error(completeData.error || 'Failed to finalize "' + item.title + '".');
+        }
+
+        activeChunkUploadId = '';
+        uploadedBeforeCurrentFile += (Number(file.size) || 0) + (item.photoFile ? Number(item.photoFile.size) || 0 : 0);
+        uploadedCount += 1;
+        lastMode = completeData.mode || lastMode;
+        reportProgress(uploadedBeforeCurrentFile, i === stagedFiles.length - 1 ? 'Saving release...' : fileLabel, i === stagedFiles.length - 1);
       }
 
-      const elapsedSec = Math.max((now - startedAt) / 1000, 0.001);
-      const effectiveSpeed = smoothedSpeedBps > 0 ? smoothedSpeedBps : loaded / elapsedSec;
-      const percent = total > 0 ? (loaded / total) * 100 : 0;
-      const remainingBytes = Math.max(0, total - loaded);
-      const isFinishing = loaded >= total && total > 0;
-
-      updateProgressUi({
-        phase: isFinishing ? 'Saving release...' : 'Uploading ' + stagedFiles.length + (stagedFiles.length === 1 ? ' release...' : ' releases...'),
-        percent,
-        speedBps: effectiveSpeed,
-        loaded,
-        total,
-        etaText: isFinishing ? 'Finishing...' : formatEta(effectiveSpeed > 0 ? remainingBytes / effectiveSpeed : Infinity),
-      });
-    });
-
-    xhr.addEventListener('load', async () => {
-      if (activeXhr !== xhr) return;
+      if (uploadCanceled) return;
       const elapsedSec = Math.max((performance.now() - startedAt) / 1000, 0.01);
       const avgSpeedBps = totalFileBytes / elapsedSec;
-      activeXhr = null;
       isUploading = false;
-
-      if (xhr.status === 401) {
-        forceLockout('Your admin session expired.');
-        return;
-      }
-
-      let data = null;
-      try {
-        data = JSON.parse(xhr.responseText || '{}');
-      } catch {
-        data = {};
-      }
-
-      if (xhr.status < 200 || xhr.status >= 300 || !data.ok) {
-        resetProgressUi();
-        renderStagedQueue();
-        setBanner('admin-banner', data.error || 'Upload failed (HTTP ' + xhr.status + ').', 'err');
-        return;
-      }
-
-      const count = Array.isArray(data.uploaded) ? data.uploaded.length : stagedFiles.length;
+      activeChunkUploadId = '';
       clearStagedFiles();
       resetProgressUi();
       renderStagedQueue();
       setBanner(
         'admin-banner',
-        'Uploaded ' + count + (count === 1 ? ' release' : ' releases') + ' via ' + data.mode + ' (avg ' + formatSpeed(avgSpeedBps) + ').',
+        'Uploaded ' + uploadedCount + (uploadedCount === 1 ? ' release' : ' releases') + ' via ' + lastMode + ' (avg ' + formatSpeed(avgSpeedBps) + ').',
         'ok'
       );
       showToast('Upload complete!', 'ok');
       await loadDashboardData();
-    });
-
-    xhr.addEventListener('error', () => {
-      if (activeXhr !== xhr) return;
-      activeXhr = null;
+    } catch (err) {
+      if (uploadCanceled) return;
+      if (activeChunkUploadId) {
+        const idToCancel = activeChunkUploadId;
+        activeChunkUploadId = '';
+        void fetch('/api/upload/cancel/' + encodeURIComponent(idToCancel), {
+          method: 'DELETE',
+          credentials: 'same-origin',
+          headers: authHeaders(),
+        }).catch(() => {});
+      }
       isUploading = false;
       resetProgressUi();
       renderStagedQueue();
-      setBanner('admin-banner', 'Network error during upload. Your staged files are still ready to retry.', 'err');
-    });
-
-    xhr.addEventListener('abort', () => {
-      // Handled cleanly in cancelActiveUpload / forceLockout
-    });
-
-    xhr.open('POST', '/api/upload');
-    xhr.withCredentials = true;
-    xhr.setRequestHeader('X-Requested-With', 'DarkRedAdmin');
-    if (adminToken) {
-      xhr.setRequestHeader('Authorization', 'Bearer ' + adminToken);
+      setBanner(
+        'admin-banner',
+        err instanceof Error && err.message && err.message !== 'NETWORK_ERROR'
+          ? err.message
+          : 'Network error during upload. Your staged files are still ready to retry.',
+        'err'
+      );
     }
-    xhr.send(form);
   }
 
   async function handleAuthSubmit(e) {

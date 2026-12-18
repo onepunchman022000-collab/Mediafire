@@ -29,6 +29,7 @@ let DARKRED_DB_URL = (process.env.DARKRED_DB_URL || '').trim();
 
 const DATA_DIR = path.resolve(__dirname, 'data');
 const FILES_DIR = path.join(DATA_DIR, 'files');
+const TMP_UPLOADS_DIR = path.join(DATA_DIR, 'uploads_tmp');
 const COVERS_DIR = path.join(DATA_DIR, 'covers');
 const INDEX_FILE = path.join(DATA_DIR, 'mediafire_files.json');
 const ANALYTICS_FILE = path.join(DATA_DIR, 'store_analytics.json');
@@ -36,6 +37,8 @@ const ADMIN_AUTH_FILE = path.join(DATA_DIR, 'admin_auth.json');
 const ADMIN_SESSIONS_FILE = path.join(DATA_DIR, 'admin_sessions.json');
 const DEVICE_SALT_FILE = path.join(DATA_DIR, 'device_salt.txt');
 const MAX_COVER_BYTES = 8 * 1024 * 1024;
+const CHUNK_SIZE_BYTES = 8 * 1024 * 1024;
+const STALE_CHUNK_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const ALLOWED_YOUTUBE_HOSTS = new Set([
   'youtube.com',
   'www.youtube.com',
@@ -46,7 +49,20 @@ const ALLOWED_YOUTUBE_HOSTS = new Set([
 ]);
 
 fs.mkdirSync(FILES_DIR, { recursive: true });
+fs.mkdirSync(TMP_UPLOADS_DIR, { recursive: true });
 fs.mkdirSync(COVERS_DIR, { recursive: true });
+
+// Clean up any orphaned temp upload files left from prior process exits
+try {
+  for (const name of fs.readdirSync(TMP_UPLOADS_DIR)) {
+    const full = path.resolve(TMP_UPLOADS_DIR, name);
+    if (full.startsWith(TMP_UPLOADS_DIR + path.sep)) {
+      try { fs.unlinkSync(full); } catch {}
+    }
+  }
+} catch {
+  // Ignore startup cleanup error
+}
 
 function loadOrCreateDeviceSalt() {
   const fromEnv = String(process.env.DEVICE_SALT || '').trim();
@@ -66,10 +82,94 @@ function loadOrCreateDeviceSalt() {
 
 const DEVICE_SALT = loadOrCreateDeviceSalt();
 
-const upload = multer({
+function resolveSafeTempPath(fileName) {
+  if (!fileName || typeof fileName !== 'string') return null;
+  if (path.basename(fileName) !== fileName) return null;
+  const resolved = path.resolve(TMP_UPLOADS_DIR, fileName);
+  if (!resolved.startsWith(TMP_UPLOADS_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function unlinkTempFileSafely(filePath) {
+  if (!filePath || typeof filePath !== 'string') return;
+  const resolved = path.resolve(filePath);
+  if (!resolved.startsWith(TMP_UPLOADS_DIR + path.sep)) return;
+  try {
+    if (fs.existsSync(resolved)) fs.unlinkSync(resolved);
+  } catch {
+    // Ignore if already removed
+  }
+}
+
+async function moveFileToVault(srcPath, destPath) {
+  try {
+    await fs.promises.rename(srcPath, destPath);
+  } catch (err) {
+    if (err && err.code === 'EXDEV') {
+      await new Promise((resolve, reject) => {
+        const rs = fs.createReadStream(srcPath);
+        const ws = fs.createWriteStream(destPath);
+        rs.on('error', reject);
+        ws.on('error', reject);
+        ws.on('close', resolve);
+        rs.pipe(ws);
+      });
+      unlinkTempFileSafely(srcPath);
+    } else {
+      throw err;
+    }
+  }
+}
+
+function sha256File(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const rs = fs.createReadStream(filePath);
+    rs.on('data', (chunk) => hash.update(chunk));
+    rs.on('error', reject);
+    rs.on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
+// Cover photo edits remain strictly capped at 8 MB in memory
+const coverUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 250 * 1024 * 1024 },
+  limits: { fileSize: MAX_COVER_BYTES },
 });
+
+// Release uploads stream directly to disk with NO file size limit (supports unlimited GB)
+const releaseUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, TMP_UPLOADS_DIR),
+    filename: (_req, file, cb) => {
+      const ext = path.extname(String(file.originalname || '')).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 16);
+      cb(null, `up-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`);
+    },
+  }),
+  limits: {
+    fieldSize: 4 * 1024 * 1024,
+    fields: 100,
+  },
+});
+
+const activeChunkUploads = new Map();
+
+function cleanupChunkUpload(uploadId) {
+  const session = activeChunkUploads.get(uploadId);
+  if (!session) return;
+  activeChunkUploads.delete(uploadId);
+  unlinkTempFileSafely(session.tempPath);
+}
+
+const staleChunkTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [id, session] of activeChunkUploads.entries()) {
+    if (now - session.lastActiveAt > STALE_CHUNK_MAX_AGE_MS) {
+      cleanupChunkUpload(id);
+    }
+  }
+}, 30 * 60 * 1000);
+if (typeof staleChunkTimer.unref === 'function') staleChunkTimer.unref();
 
 const loginAttempts = new Map();
 
@@ -1612,7 +1712,7 @@ app.get('/api/admin/mods', requireAdmin, async (_req, res) => {
   }
 });
 
-app.put('/api/admin/mods/:id', requireAdmin, upload.single('photo'), (req, res) => {
+app.put('/api/admin/mods/:id', requireAdmin, coverUpload.single('photo'), (req, res) => {
   try {
     const modId = String(req.params.id || '').trim();
     if (!modId) return res.status(400).json({ ok: false, error: 'Invalid mod id.' });
@@ -1810,17 +1910,312 @@ app.get('/api/files', requireAdmin, async (_req, res) => {
   }
 });
 
+async function finalizeUploadedRelease({
+  req,
+  tempPath,
+  originalName,
+  mimeType,
+  sizeBytes,
+  sha256,
+  meta,
+}) {
+  const safeOriginal = path.basename(String(originalName || 'file.bin'));
+  if (DARKRED_HOSTED_URL && DARKRED_DB_URL) {
+    const abortCtrl = new AbortController();
+    const onClose = () => {
+      if (req && req.aborted) abortCtrl.abort();
+    };
+    if (req) req.on('aborted', onClose);
+    try {
+      const safeHostedUrl = await validateExternalUrl(DARKRED_HOSTED_URL);
+      const fileBlob = await fs.openAsBlob(tempPath, { type: mimeType || 'application/octet-stream' });
+      const form = new FormData();
+      form.append('files', fileBlob, safeOriginal);
+      form.append('dbUrl', DARKRED_DB_URL);
+      form.append('siteName', SITE_NAME);
+      form.append('prefix', 'mediafire-render');
+
+      const r = await fetch(safeHostedUrl + '/api/hosted/upload', {
+        method: 'POST',
+        headers: { 'X-DarkRed-DB-URL': DARKRED_DB_URL },
+        body: form,
+        signal: abortCtrl.signal,
+      });
+      const j = await r.json();
+      if (r.ok && j.ok && Array.isArray(j.uploaded) && j.uploaded.length > 0) {
+        const analytics = loadAnalytics();
+        const remoteObj = j.uploaded[0];
+        if (remoteObj && remoteObj.id) {
+          analytics.remoteMeta[remoteObj.id] = meta;
+          knownVisibleModIds.add(String(remoteObj.id));
+        }
+        saveAnalytics(analytics);
+        unlinkTempFileSafely(tempPath);
+        broadcastCatalogUpdate('upload', remoteObj?.id || '');
+        return {
+          mode: 'DARKRED_DB_URL',
+          bucket: j.bucket,
+          item: remoteObj,
+        };
+      }
+    } catch {
+      // Fall through cleanly to local disk storage when remote host rejects/fails
+    } finally {
+      if (req) req.off('aborted', onClose);
+    }
+  }
+
+  const id = 'mf-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
+  const safeStored = `${Date.now()}-${crypto.randomBytes(2).toString('hex')}-${safeOriginal.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+  const targetPath = resolveSafeFilePath(safeStored);
+  if (!targetPath) {
+    throw new Error('Could not determine safe storage path.');
+  }
+  await moveFileToVault(tempPath, targetPath);
+  const digest = sha256 || await sha256File(targetPath);
+  const stat = await fs.promises.stat(targetPath);
+  const finalSize = Number.isFinite(sizeBytes) && sizeBytes >= 0 ? sizeBytes : stat.size;
+
+  const item = {
+    id,
+    title: meta.title,
+    originalName: safeOriginal,
+    storedFileName: safeStored,
+    category: meta.category,
+    version: meta.version,
+    description: meta.description,
+    owner: meta.owner,
+    videoUrl: meta.videoUrl,
+    photoFileName: meta.photoFileName || '',
+    photoWidth: sanitizeDimension(meta.photoWidth),
+    photoHeight: sanitizeDimension(meta.photoHeight),
+    sizeBytes: finalSize,
+    sha256: digest,
+    uploadedAt: new Date().toISOString(),
+  };
+  const index = loadLocalIndex();
+  index.unshift(item);
+  saveLocalIndex(index);
+  knownVisibleModIds.add(id);
+  broadcastCatalogUpdate('upload', id);
+  return {
+    mode: 'LOCAL_FALLBACK',
+    bucket: null,
+    item,
+  };
+}
+
+// Unlimited-GB chunked upload flow (8 MB chunks bypass reverse-proxy single-request limits)
+app.post('/api/upload/init', requireAdmin, (req, res) => {
+  try {
+    const rawName = path.basename(String(req.body?.fileName || '').trim() || 'file.bin');
+    const sizeBytes = Number(req.body?.sizeBytes);
+    if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0) {
+      return res.status(400).json({ ok: false, error: 'Invalid file size.' });
+    }
+    const videoCheck = cleanYouTubeUrl(String(req.body?.videoUrl || ''));
+    if (!videoCheck.valid) {
+      return res.status(400).json({
+        ok: false,
+        error: `Invalid YouTube link for "${rawName}". Use youtube.com or youtu.be.`,
+      });
+    }
+
+    const uploadId = `up-${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
+    const tempPath = resolveSafeTempPath(`${uploadId}.part`);
+    if (!tempPath) {
+      return res.status(500).json({ ok: false, error: 'Could not initialize upload.' });
+    }
+    fs.writeFileSync(tempPath, Buffer.alloc(0));
+
+    activeChunkUploads.set(uploadId, {
+      id: uploadId,
+      ownerEmail: req.adminSession.email,
+      tempPath,
+      originalName: rawName,
+      mimeType: String(req.body?.mimeType || 'application/octet-stream').slice(0, 120),
+      expectedSize: sizeBytes,
+      receivedBytes: 0,
+      busy: false,
+      canceled: false,
+      hash: crypto.createHash('sha256'),
+      meta: {
+        title: cleanDisplayTitle(req.body?.title, rawName),
+        category: detectCategory(rawName, req.body?.category),
+        version: cleanVersion(req.body?.version),
+        description: cleanDescription(req.body?.description),
+        owner: cleanOwner(req.body?.owner),
+        videoUrl: videoCheck.url,
+        photoFileName: '',
+        photoWidth: 0,
+        photoHeight: 0,
+      },
+      lastActiveAt: Date.now(),
+    });
+
+    return res.status(201).json({
+      ok: true,
+      uploadId,
+      chunkSize: CHUNK_SIZE_BYTES,
+    });
+  } catch {
+    return res.status(500).json({ ok: false, error: 'Failed to initialize upload.' });
+  }
+});
+
+app.post(
+  '/api/upload/chunk/:uploadId',
+  requireAdmin,
+  express.raw({ type: 'application/octet-stream', limit: '24mb' }),
+  async (req, res) => {
+    const uploadId = String(req.params.uploadId || '').trim();
+    if (!/^up-\d+-[a-f0-9]{16}$/.test(uploadId)) {
+      return res.status(400).json({ ok: false, error: 'Invalid upload id.' });
+    }
+    const session = activeChunkUploads.get(uploadId);
+    if (!session || session.ownerEmail !== req.adminSession.email) {
+      return res.status(404).json({ ok: false, error: 'Upload session not found or expired.' });
+    }
+    if (session.busy) {
+      return res.status(409).json({
+        ok: false,
+        error: 'Previous chunk is still being written. Please retry.',
+        receivedBytes: session.receivedBytes,
+      });
+    }
+    const rawOffset = req.headers['x-chunk-offset'];
+    const offsetStr = rawOffset === undefined ? '' : String(rawOffset).trim();
+    const offset = offsetStr === '' ? NaN : Number(offsetStr);
+    if (!Number.isSafeInteger(offset) || offset !== session.receivedBytes) {
+      return res.status(409).json({
+        ok: false,
+        error: 'Chunk offset mismatch. Please retry.',
+        receivedBytes: session.receivedBytes,
+      });
+    }
+    const chunk = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (session.receivedBytes + chunk.length > session.expectedSize) {
+      return res.status(400).json({ ok: false, error: 'Received more bytes than declared file size.' });
+    }
+
+    session.busy = true;
+    try {
+      await fs.promises.appendFile(session.tempPath, chunk);
+      if (session.canceled || !activeChunkUploads.has(uploadId)) {
+        unlinkTempFileSafely(session.tempPath);
+        return res.status(409).json({ ok: false, error: 'Upload was canceled.' });
+      }
+      session.hash.update(chunk);
+      session.receivedBytes += chunk.length;
+      session.lastActiveAt = Date.now();
+      return res.json({ ok: true, receivedBytes: session.receivedBytes });
+    } catch {
+      return res.status(500).json({ ok: false, error: 'Failed to write uploaded chunk.' });
+    } finally {
+      session.busy = false;
+    }
+  }
+);
+
+app.post(
+  '/api/upload/complete/:uploadId',
+  requireAdmin,
+  coverUpload.single('photo'),
+  async (req, res) => {
+    req.setTimeout(0);
+    res.setTimeout(0);
+    const uploadId = String(req.params.uploadId || '').trim();
+    if (!/^up-\d+-[a-f0-9]{16}$/.test(uploadId)) {
+      return res.status(400).json({ ok: false, error: 'Invalid upload id.' });
+    }
+    const session = activeChunkUploads.get(uploadId);
+    if (!session || session.ownerEmail !== req.adminSession.email) {
+      return res.status(404).json({ ok: false, error: 'Upload session not found or expired.' });
+    }
+    if (session.busy) {
+      return res.status(409).json({ ok: false, error: 'Final chunk is still being written. Please retry.' });
+    }
+    if (session.receivedBytes !== session.expectedSize) {
+      return res.status(400).json({
+        ok: false,
+        error: `Upload incomplete (${session.receivedBytes} / ${session.expectedSize} bytes received).`,
+      });
+    }
+
+    let savedCover = null;
+    if (req.file) {
+      savedCover = saveCoverBuffer(req.file.buffer);
+      if (!savedCover.ok) {
+        return res.status(400).json({ ok: false, error: savedCover.error });
+      }
+      session.meta.photoFileName = savedCover.fileName;
+      session.meta.photoWidth = savedCover.width;
+      session.meta.photoHeight = savedCover.height;
+    }
+
+    activeChunkUploads.delete(uploadId);
+    try {
+      const digest = session.hash.digest('hex');
+      const result = await finalizeUploadedRelease({
+        req,
+        tempPath: session.tempPath,
+        originalName: session.originalName,
+        mimeType: session.mimeType,
+        sizeBytes: session.receivedBytes,
+        sha256: digest,
+        meta: session.meta,
+      });
+      return res.status(201).json({
+        ok: true,
+        mode: result.mode,
+        bucket: result.bucket,
+        uploaded: [result.item],
+      });
+    } catch {
+      unlinkTempFileSafely(session.tempPath);
+      if (savedCover && savedCover.fileName) unlinkCoverSafely(savedCover.fileName);
+      return res.status(500).json({ ok: false, error: 'Failed to finalize uploaded release.' });
+    }
+  }
+);
+
+app.delete('/api/upload/cancel/:uploadId', requireAdmin, (req, res) => {
+  const uploadId = String(req.params.uploadId || '').trim();
+  if (!/^up-\d+-[a-f0-9]{16}$/.test(uploadId)) {
+    return res.status(400).json({ ok: false, error: 'Invalid upload id.' });
+  }
+  const session = activeChunkUploads.get(uploadId);
+  if (session && session.ownerEmail === req.adminSession.email) {
+    session.canceled = true;
+    cleanupChunkUpload(uploadId);
+  }
+  return res.json({ ok: true });
+});
+
+// Direct unlimited-GB streaming upload endpoint (kept for API clients and non-chunked uploads)
 app.post(
   '/api/upload',
   requireAdmin,
-  upload.fields([
-    { name: 'files', maxCount: 20 },
-    { name: 'photos', maxCount: 20 },
+  (req, res, next) => {
+    req.setTimeout(0);
+    res.setTimeout(0);
+    next();
+  },
+  releaseUpload.fields([
+    { name: 'files', maxCount: 100 },
+    { name: 'photos', maxCount: 100 },
   ]),
   async (req, res) => {
     const files = (req.files && Array.isArray(req.files.files)) ? req.files.files : [];
     const photoFiles = (req.files && Array.isArray(req.files.photos)) ? req.files.photos : [];
+    const allTempPaths = new Set([...files, ...photoFiles].map((f) => f.path).filter(Boolean));
+    const cleanupAllTemps = () => {
+      for (const p of allTempPaths) unlinkTempFileSafely(p);
+      allTempPaths.clear();
+    };
+
     if (files.length === 0) {
+      cleanupAllTemps();
       return res.status(400).json({ ok: false, error: 'Select at least one .apk, .zip, .lua, or mod file.' });
     }
 
@@ -1841,12 +2236,12 @@ app.post(
     const fallbackOwner = cleanOwner(req.body?.owner);
     const fallbackVideo = String(req.body?.videoUrl || '').trim();
 
-    // Validate YouTube URLs up front before saving any file or cover
     for (let idx = 0; idx < files.length; idx += 1) {
       const raw = itemsMeta[idx] && typeof itemsMeta[idx] === 'object' ? itemsMeta[idx] : {};
       const candidate = typeof raw.videoUrl === 'string' ? raw.videoUrl : fallbackVideo;
       const check = cleanYouTubeUrl(candidate);
       if (!check.valid) {
+        cleanupAllTemps();
         return res.status(400).json({
           ok: false,
           error: `Invalid YouTube link for "${files[idx].originalname}". Use youtube.com or youtu.be.`,
@@ -1854,21 +2249,32 @@ app.post(
       }
     }
 
-    // Validate & store any attached cover photos
     const savedCoverNames = [];
     const photoMetaByIdx = new Map();
     for (let idx = 0; idx < files.length; idx += 1) {
       const raw = itemsMeta[idx] && typeof itemsMeta[idx] === 'object' ? itemsMeta[idx] : {};
       const pIdx = Number.isInteger(raw.photoIndex) ? raw.photoIndex : -1;
       if (pIdx >= 0 && pIdx < photoFiles.length) {
-        const saved = saveCoverBuffer(photoFiles[pIdx].buffer);
+        const pf = photoFiles[pIdx];
+        if (pf.size > MAX_COVER_BYTES) {
+          savedCoverNames.forEach(unlinkCoverSafely);
+          cleanupAllTemps();
+          return res.status(400).json({ ok: false, error: 'Cover photo must be 8 MB or smaller.' });
+        }
+        const photoBuf = await fs.promises.readFile(pf.path);
+        const saved = saveCoverBuffer(photoBuf);
         if (!saved.ok) {
           savedCoverNames.forEach(unlinkCoverSafely);
+          cleanupAllTemps();
           return res.status(400).json({ ok: false, error: saved.error });
         }
         savedCoverNames.push(saved.fileName);
         photoMetaByIdx.set(idx, { fileName: saved.fileName, width: saved.width, height: saved.height });
       }
+    }
+    for (const pf of photoFiles) {
+      unlinkTempFileSafely(pf.path);
+      allTempPaths.delete(pf.path);
     }
 
     const getFileMeta = (idx, originalName) => {
@@ -1894,88 +2300,46 @@ app.post(
       };
     };
 
-    if (DARKRED_HOSTED_URL && DARKRED_DB_URL) {
-      try {
-        const safeHostedUrl = await validateExternalUrl(DARKRED_HOSTED_URL);
-        const form = new FormData();
-        for (const f of files) {
-          form.append('files', new Blob([f.buffer], { type: f.mimetype || 'application/octet-stream' }), f.originalname);
-        }
-        form.append('dbUrl', DARKRED_DB_URL);
-        form.append('siteName', SITE_NAME);
-        form.append('prefix', 'mediafire-render');
-
-        const r = await fetch(safeHostedUrl + '/api/hosted/upload', {
-          method: 'POST',
-          headers: { 'X-DarkRed-DB-URL': DARKRED_DB_URL },
-          body: form,
-          signal: AbortSignal.timeout(120000),
+    try {
+      const uploadedItems = [];
+      let lastMode = 'LOCAL_FALLBACK';
+      let lastBucket = null;
+      for (let idx = 0; idx < files.length; idx += 1) {
+        const f = files[idx];
+        const meta = getFileMeta(idx, f.originalname);
+        allTempPaths.delete(f.path);
+        const result = await finalizeUploadedRelease({
+          req,
+          tempPath: f.path,
+          originalName: f.originalname,
+          mimeType: f.mimetype,
+          sizeBytes: Number(f.size) || 0,
+          sha256: '',
+          meta,
         });
-        const j = await r.json();
-        if (r.ok && j.ok && Array.isArray(j.uploaded)) {
-          const analytics = loadAnalytics();
-          j.uploaded.forEach((u, idx) => {
-            if (u && u.id) {
-              const meta = getFileMeta(idx, u.originalName || files[idx]?.originalname || u.id);
-              analytics.remoteMeta[u.id] = meta;
-              knownVisibleModIds.add(String(u.id));
-            }
-          });
-          saveAnalytics(analytics);
-          broadcastCatalogUpdate('upload', j.uploaded[0]?.id || '');
-          return res.status(201).json({
-            ok: true,
-            mode: 'DARKRED_DB_URL',
-            bucket: j.bucket,
-            uploaded: j.uploaded,
-          });
-        }
-      } catch {
-        // Fall through to local storage fallback when remote upload fails
+        lastMode = result.mode;
+        lastBucket = result.bucket;
+        uploadedItems.push(result.item);
       }
+      return res.status(201).json({
+        ok: true,
+        mode: lastMode,
+        bucket: lastBucket,
+        uploaded: uploadedItems,
+      });
+    } catch {
+      cleanupAllTemps();
+      return res.status(500).json({ ok: false, error: 'Failed to store uploaded file.' });
     }
-
-    const index = loadLocalIndex();
-    const saved = [];
-    for (let idx = 0; idx < files.length; idx += 1) {
-      const f = files[idx];
-      const id = 'mf-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
-      const safeOriginal = path.basename(String(f.originalname || 'file.bin'));
-      const safeStored = `${Date.now()}-${crypto.randomBytes(2).toString('hex')}-${safeOriginal.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
-      const targetPath = resolveSafeFilePath(safeStored);
-      if (!targetPath) continue;
-      fs.writeFileSync(targetPath, f.buffer);
-
-      const meta = getFileMeta(idx, safeOriginal);
-      const item = {
-        id,
-        title: meta.title,
-        originalName: safeOriginal,
-        storedFileName: safeStored,
-        category: meta.category,
-        version: meta.version,
-        description: meta.description,
-        owner: meta.owner,
-        videoUrl: meta.videoUrl,
-        photoFileName: meta.photoFileName,
-        photoWidth: meta.photoWidth,
-        photoHeight: meta.photoHeight,
-        sizeBytes: f.size,
-        sha256: sha256Hex(f.buffer),
-        uploadedAt: new Date().toISOString(),
-      };
-      index.unshift(item);
-      saved.push(item);
-      knownVisibleModIds.add(id);
-    }
-  saveLocalIndex(index);
-  if (saved.length > 0) broadcastCatalogUpdate('upload', saved[0].id);
-  return res.status(201).json({ ok: true, mode: 'LOCAL_FALLBACK', uploaded: saved });
-});
+  }
+);
 
 app.use((err, _req, res, _next) => {
   if (err && err.code === 'LIMIT_FILE_SIZE') {
-    return res.status(413).json({ ok: false, error: 'File exceeds the 250 MB upload limit.' });
+    return res.status(413).json({ ok: false, error: 'Cover photo exceeds the 8 MB limit.' });
+  }
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({ ok: false, error: 'Chunk payload too large.' });
   }
   return res.status(500).json({ ok: false, error: 'Internal server error.' });
 });
@@ -1996,6 +2360,9 @@ function handleShutdown() {
 process.on('SIGINT', handleShutdown);
 process.on('SIGTERM', handleShutdown);
 
-app.listen(PORT, '0.0.0.0', () => {
+const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`${SITE_NAME} running on http://0.0.0.0:${PORT}`);
 });
+server.timeout = 0;
+server.requestTimeout = 0;
+server.headersTimeout = 120000;
