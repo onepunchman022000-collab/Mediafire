@@ -1,0 +1,494 @@
+(function () {
+  const DEVICE_STORAGE_KEY = 'mf_client_device_id';
+  const state = {
+    mods: [],
+    filter: 'all',
+    search: '',
+    sort: 'newest',
+    loading: true,
+    busyLove: new Set(),
+  };
+
+  function getOrCreateClientDeviceId() {
+    try {
+      let existing = window.localStorage.getItem(DEVICE_STORAGE_KEY);
+      if (existing && /^[a-zA-Z0-9_-]{16,128}$/.test(existing)) {
+        return existing;
+      }
+      const arr = new Uint8Array(20);
+      window.crypto.getRandomValues(arr);
+      existing = Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
+      window.localStorage.setItem(DEVICE_STORAGE_KEY, existing);
+      return existing;
+    } catch {
+      return '';
+    }
+  }
+
+  const deviceId = getOrCreateClientDeviceId();
+
+  function apiHeaders(extra) {
+    const h = Object.assign({}, extra || {});
+    if (deviceId) h['X-Device-Id'] = deviceId;
+    return h;
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + ' MB';
+    return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+  }
+
+  function categoryLabel(cat) {
+    if (cat === 'apk') return 'APK';
+    if (cat === 'zip') return 'ZIP';
+    return 'MOD';
+  }
+
+  function isSafeRelativeOrHttp(url) {
+    const s = String(url || '').trim();
+    if (!s) return false;
+    if (s.startsWith('/') && !s.startsWith('//')) return true;
+    try {
+      const u = new URL(s);
+      return u.protocol === 'https:' || u.protocol === 'http:';
+    } catch {
+      return false;
+    }
+  }
+
+  let toastTimer = null;
+  function showToast(msg, kind) {
+    const el = document.getElementById('toast');
+    if (!el) return;
+    el.textContent = msg;
+    el.className = 'toast is-visible' + (kind === 'ok' ? ' is-ok' : kind === 'err' ? ' is-err' : '');
+    if (toastTimer) window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => {
+      el.className = 'toast';
+    }, 2800);
+  }
+
+  function makeSvg(paths, filled) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('width', '16');
+    svg.setAttribute('height', '16');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', filled ? 'currentColor' : 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    for (const def of paths) {
+      const node = document.createElementNS(ns, def.tag);
+      for (const [k, v] of Object.entries(def.attrs)) {
+        node.setAttribute(k, v);
+      }
+      svg.appendChild(node);
+    }
+    return svg;
+  }
+
+  function heartIcon(filled) {
+    return makeSvg(
+      [
+        {
+          tag: 'path',
+          attrs: { d: 'M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z' },
+        },
+      ],
+      filled
+    );
+  }
+
+  function downloadIcon() {
+    return makeSvg(
+      [
+        { tag: 'path', attrs: { d: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4' } },
+        { tag: 'polyline', attrs: { points: '7 10 12 15 17 10' } },
+        { tag: 'line', attrs: { x1: '12', y1: '15', x2: '12', y2: '3' } },
+      ],
+      false
+    );
+  }
+
+  function shareIcon() {
+    return makeSvg(
+      [
+        { tag: 'circle', attrs: { cx: '18', cy: '5', r: '3' } },
+        { tag: 'circle', attrs: { cx: '6', cy: '12', r: '3' } },
+        { tag: 'circle', attrs: { cx: '18', cy: '19', r: '3' } },
+        { tag: 'line', attrs: { x1: '8.59', y1: '13.51', x2: '15.42', y2: '17.49' } },
+        { tag: 'line', attrs: { x1: '15.41', y1: '6.51', x2: '8.59', y2: '10.49' } },
+      ],
+      false
+    );
+  }
+
+  function fileGlyphIcon(cat) {
+    if (cat === 'apk') {
+      return makeSvg(
+        [
+          { tag: 'rect', attrs: { x: '5', y: '2', width: '14', height: '20', rx: '2', ry: '2' } },
+          { tag: 'line', attrs: { x1: '12', y1: '18', x2: '12.01', y2: '18' } },
+        ],
+        false
+      );
+    }
+    if (cat === 'zip') {
+      return makeSvg(
+        [
+          { tag: 'path', attrs: { d: 'M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z' } },
+          { tag: 'path', attrs: { d: 'm3.3 7 8.7 5 8.7-5' } },
+          { tag: 'path', attrs: { d: 'M12 22V12' } },
+        ],
+        false
+      );
+    }
+    return makeSvg(
+      [
+        { tag: 'path', attrs: { d: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z' } },
+        { tag: 'polyline', attrs: { points: '14 2 14 8 20 8' } },
+      ],
+      false
+    );
+  }
+
+  function updateSummary() {
+    let loves = 0;
+    let dls = 0;
+    for (const m of state.mods) {
+      loves += Number(m.loveCount) || 0;
+      dls += Number(m.downloadCount) || 0;
+    }
+    document.getElementById('stat-mods').textContent = String(state.mods.length);
+    document.getElementById('stat-loves').textContent = String(loves);
+    document.getElementById('stat-downloads').textContent = String(dls);
+  }
+
+  function getFilteredMods() {
+    const q = state.search.trim().toLowerCase();
+    const list = state.mods.filter((m) => {
+      if (state.filter !== 'all' && m.category !== state.filter) return false;
+      if (q) {
+        const hay = [m.title, m.originalName, m.description, m.category, m.version].join(' ').toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    list.sort((a, b) => {
+      if (state.sort === 'loved') {
+        return (Number(b.loveCount) || 0) - (Number(a.loveCount) || 0) ||
+          new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime();
+      }
+      if (state.sort === 'downloaded') {
+        return (Number(b.downloadCount) || 0) - (Number(a.downloadCount) || 0) ||
+          new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime();
+      }
+      return new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime();
+    });
+    return list;
+  }
+
+  function setFilter(nextFilter) {
+    state.filter = nextFilter;
+    document.querySelectorAll('[data-filter]').forEach((btn) => {
+      const active = btn.getAttribute('data-filter') === nextFilter;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    document.querySelectorAll('[data-nav-filter]').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.getAttribute('data-nav-filter') === nextFilter);
+    });
+    renderGrid();
+  }
+
+  function renderSkeletons(grid) {
+    grid.replaceChildren();
+    for (let i = 0; i < 3; i += 1) {
+      const card = document.createElement('div');
+      card.className = 'skeleton-card skeleton-block';
+      grid.appendChild(card);
+    }
+  }
+
+  function buildModCard(mod) {
+    const card = document.createElement('article');
+    card.className = 'mod-card';
+
+    const art = document.createElement('div');
+    art.className = 'mod-art mod-art-' + (mod.category || 'mod');
+
+    const typeLabel = document.createElement('span');
+    typeLabel.className = 'mod-art-type';
+    typeLabel.textContent = categoryLabel(mod.category) + ' · v' + (mod.version || '1.0');
+
+    const glyph = document.createElement('div');
+    glyph.className = 'mod-art-glyph';
+    glyph.appendChild(fileGlyphIcon(mod.category));
+
+    art.appendChild(typeLabel);
+    art.appendChild(glyph);
+    card.appendChild(art);
+
+    const body = document.createElement('div');
+    body.className = 'mod-body';
+
+    const title = document.createElement('h2');
+    title.className = 'mod-title';
+    title.textContent = mod.title || mod.originalName;
+    body.appendChild(title);
+
+    const fileLine = document.createElement('p');
+    fileLine.className = 'mod-filename';
+    fileLine.textContent = mod.originalName;
+    body.appendChild(fileLine);
+
+    if (mod.description) {
+      const desc = document.createElement('p');
+      desc.className = 'mod-desc';
+      desc.textContent = mod.description;
+      body.appendChild(desc);
+    }
+
+    const meta = document.createElement('div');
+    meta.className = 'mod-meta';
+    const parts = [
+      formatBytes(mod.sizeBytes),
+      (Number(mod.loveCount) || 0) + ' loves',
+      (Number(mod.downloadCount) || 0) + ' downloads',
+    ];
+    parts.forEach((p, idx) => {
+      if (idx > 0) {
+        const sep = document.createElement('span');
+        sep.setAttribute('aria-hidden', 'true');
+        sep.textContent = '·';
+        meta.appendChild(sep);
+      }
+      const span = document.createElement('span');
+      span.textContent = p;
+      meta.appendChild(span);
+    });
+    body.appendChild(meta);
+
+    const actions = document.createElement('div');
+    actions.className = 'mod-actions';
+
+    const loveBtn = document.createElement('button');
+    loveBtn.type = 'button';
+    loveBtn.className = 'btn btn-love' + (mod.lovedByDevice ? ' is-loved' : '');
+    loveBtn.disabled = state.busyLove.has(mod.id);
+    loveBtn.setAttribute('aria-label', mod.lovedByDevice ? 'Already loved by this device' : 'Love ' + (mod.title || mod.originalName));
+    loveBtn.appendChild(heartIcon(Boolean(mod.lovedByDevice)));
+    const loveSpan = document.createElement('span');
+    loveSpan.className = 'mono tabular';
+    loveSpan.textContent = String(Number(mod.loveCount) || 0);
+    loveBtn.appendChild(loveSpan);
+    loveBtn.addEventListener('click', () => handleLove(mod.id));
+
+    const dlHref = isSafeRelativeOrHttp(mod.downloadUrl) ? mod.downloadUrl : '#';
+    const dlLink = document.createElement('a');
+    dlLink.className = 'btn btn-primary';
+    dlLink.href = dlHref;
+    dlLink.setAttribute('download', '');
+    dlLink.appendChild(downloadIcon());
+    const dlText = document.createElement('span');
+    dlText.textContent = 'Download';
+    dlLink.appendChild(dlText);
+    dlLink.addEventListener('click', () => handleDownloadClick(mod.id));
+
+    const shareHref = isSafeRelativeOrHttp(mod.shareUrl) ? mod.shareUrl : '#';
+    const shareLink = document.createElement('a');
+    shareLink.className = 'btn btn-ghost btn-icon';
+    shareLink.href = shareHref;
+    shareLink.setAttribute('aria-label', 'Open share page for ' + (mod.title || mod.originalName));
+    shareLink.title = 'Open share page';
+    shareLink.appendChild(shareIcon());
+
+    actions.appendChild(loveBtn);
+    actions.appendChild(dlLink);
+    actions.appendChild(shareLink);
+    body.appendChild(actions);
+
+    card.appendChild(body);
+    return card;
+  }
+
+  function renderGrid() {
+    const grid = document.getElementById('mod-grid');
+    if (state.loading) {
+      renderSkeletons(grid);
+      return;
+    }
+
+    const filtered = getFilteredMods();
+    grid.replaceChildren();
+
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'state-panel';
+      empty.style.gridColumn = '1 / -1';
+
+      const h = document.createElement('h2');
+      h.className = 'state-title';
+      h.textContent = state.mods.length === 0 ? 'No mods published yet' : 'No matching releases';
+
+      const p = document.createElement('p');
+      p.className = 'state-text';
+      p.textContent = state.mods.length === 0
+        ? 'Sign in to the Admin Panel to upload your first APK, ZIP archive, or mod file.'
+        : 'Try clearing your search term or switching to a different file category.';
+
+      const cta = document.createElement(state.mods.length === 0 ? 'a' : 'button');
+      cta.className = 'btn btn-primary';
+      if (state.mods.length === 0) {
+        cta.href = '/admin';
+        cta.textContent = 'Open Admin Panel';
+      } else {
+        cta.type = 'button';
+        cta.textContent = 'Reset Filters';
+        cta.addEventListener('click', () => {
+          state.search = '';
+          document.getElementById('store-search').value = '';
+          setFilter('all');
+        });
+      }
+
+      empty.appendChild(h);
+      empty.appendChild(p);
+      empty.appendChild(cta);
+      grid.appendChild(empty);
+      return;
+    }
+
+    for (const mod of filtered) {
+      grid.appendChild(buildModCard(mod));
+    }
+  }
+
+  async function handleLove(modId) {
+    const target = state.mods.find((m) => m.id === modId);
+    if (!target) return;
+    if (target.lovedByDevice) {
+      showToast('This device already loved this release.', 'ok');
+      return;
+    }
+    state.busyLove.add(modId);
+    renderGrid();
+    try {
+      const res = await fetch('/api/mods/' + encodeURIComponent(modId) + '/love', {
+        method: 'POST',
+        headers: apiHeaders({ 'Content-Type': 'application/json' }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        showToast(data.error || 'Could not record love.', 'err');
+      } else {
+        target.loveCount = data.loveCount;
+        target.lovedByDevice = true;
+        updateSummary();
+        showToast(
+          data.alreadyLoved ? 'Already loved by this device.' : 'Love added for this release.',
+          'ok'
+        );
+      }
+    } catch {
+      showToast('Network error while recording love.', 'err');
+    } finally {
+      state.busyLove.delete(modId);
+      renderGrid();
+    }
+  }
+
+  async function handleDownloadClick(modId) {
+    const target = state.mods.find((m) => m.id === modId);
+    if (!target) return;
+    try {
+      const res = await fetch('/api/mods/' + encodeURIComponent(modId) + '/download-track', {
+        method: 'POST',
+        headers: apiHeaders({ 'Content-Type': 'application/json' }),
+      });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        target.downloadCount = Math.max(Number(target.downloadCount) || 0, Number(data.downloadCount) || 0);
+        target.downloadedByDevice = true;
+        updateSummary();
+        renderGrid();
+        showToast(
+          data.alreadyDownloaded
+            ? 'Download started (already counted for this device).'
+            : 'Download started and counted for this device.',
+          'ok'
+        );
+      }
+    } catch {
+      // Allow browser download link to proceed normally
+    }
+  }
+
+  async function recordVisit() {
+    try {
+      await fetch('/api/store/visit', {
+        method: 'POST',
+        headers: apiHeaders(),
+      });
+    } catch {
+      // Non-blocking visit metric
+    }
+  }
+
+  async function loadMods() {
+    const errBox = document.getElementById('store-error');
+    errBox.className = 'banner banner-err';
+    errBox.textContent = '';
+    state.loading = true;
+    renderGrid();
+    try {
+      const res = await fetch('/api/store/mods', { headers: apiHeaders() });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to load catalog.');
+      }
+      if (data.siteName) {
+        document.getElementById('footer-brand').textContent = data.siteName + ' Store';
+      }
+      state.mods = Array.isArray(data.mods) ? data.mods : [];
+      updateSummary();
+    } catch (err) {
+      errBox.textContent = err instanceof Error ? err.message : 'Unable to load store items.';
+      errBox.className = 'banner banner-err is-visible';
+    } finally {
+      state.loading = false;
+      renderGrid();
+    }
+  }
+
+  document.getElementById('store-search').addEventListener('input', (e) => {
+    state.search = e.target.value || '';
+    renderGrid();
+  });
+
+  document.getElementById('store-sort').addEventListener('change', (e) => {
+    state.sort = e.target.value || 'newest';
+    renderGrid();
+  });
+
+  document.querySelectorAll('[data-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => setFilter(btn.getAttribute('data-filter')));
+  });
+
+  document.querySelectorAll('[data-nav-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setFilter(btn.getAttribute('data-nav-filter'));
+      const grid = document.getElementById('mod-grid');
+      if (grid) grid.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  });
+
+  recordVisit();
+  loadMods();
+})();

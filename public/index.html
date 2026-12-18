@@ -3,153 +3,88 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>DarkRed MediaFire Vault — APK & ZIP Cloud Hosting</title>
-  <style>
-    * { box-sizing: border-box; }
-    body { margin: 0; background: #090708; color: #f4ecee; font-family: system-ui, -apple-system, sans-serif; }
-    .wrap { max-width: 980px; margin: 0 auto; padding: 28px 18px 64px; }
-    .top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid #291418; padding-bottom: 18px; margin-bottom: 24px; }
-    .brand { display: flex; align-items: center; gap: 10px; font-size: 20px; font-weight: 700; }
-    .badge { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 7px; background: #0070f3; color: #fff; font-weight: 800; }
-    .card { background: #120b0d; border: 1px solid #2f161b; border-radius: 10px; padding: 20px; margin-bottom: 20px; }
-    .label { display: block; font-size: 12px; color: #94767b; margin-bottom: 6px; }
-    input[type="text"], textarea { width: 100%; background: #090607; border: 1px solid #32181d; color: #faf4f5; border-radius: 6px; padding: 9px 11px; font-family: monospace; font-size: 12px; margin-bottom: 12px; }
-    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-    .btn { border: 0; border-radius: 6px; padding: 9px 15px; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; }
-    .btn-blue { background: #0070f3; color: #fff; }
-    .btn-red { background: #b91c1c; color: #fff; }
-    .btn-dark { background: #1c1013; border: 1px solid #3b1b21; color: #faf4f5; }
-    .drop { border: 1px dashed #3b1b21; background: #090607; border-radius: 8px; padding: 28px; text-align: center; margin-top: 12px; }
-    .item { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; padding: 14px 0; border-bottom: 1px solid #241216; }
-    .item:last-child { border-bottom: 0; }
-    .meta { font-family: monospace; font-size: 12px; color: #94767b; margin-top: 4px; }
-    .msg { padding: 12px 14px; border-radius: 6px; font-size: 13px; margin-bottom: 16px; display: none; }
-    .msg-ok { display: block; background: #101a13; border: 1px solid #1e462a; color: #86efac; }
-    .msg-err { display: block; background: #1e0c10; border: 1px solid #7f1d1d; color: #fca5a5; }
-  </style>
+  <title>DarkRed MediaFire Store — APKs, Mods &amp; Archives</title>
+  <meta name="description" content="Browse, love, and download APKs, ZIP archives, and mods from the DarkRed MediaFire Store." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div class="wrap">
-    <div class="top">
-      <div class="brand"><span class="badge">M</span><span id="site-title">DarkRed MediaFire Vault</span></div>
-      <div id="status-line" style="font-family:monospace;font-size:12px;color:#93c5fd;">Checking DARKRED_DB_URL...</div>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="/" class="brand-wordmark" id="brand-name">DarkRed <span>MediaFire</span></a>
+      <nav class="nav-links" aria-label="Store categories">
+        <button type="button" class="nav-link is-active" data-nav-filter="all">Store</button>
+        <button type="button" class="nav-link" data-nav-filter="apk">APKs</button>
+        <button type="button" class="nav-link" data-nav-filter="zip">Archives</button>
+        <button type="button" class="nav-link" data-nav-filter="mod">Mods</button>
+      </nav>
+      <a href="/admin" class="topbar-cta">Admin Panel</a>
     </div>
+  </header>
 
-    <div id="feedback" class="msg"></div>
-
-    <div class="card">
-      <h2 style="margin:0 0 12px;font-size:16px;">Connect DARKRED_DB_URL</h2>
-      <label class="label">DARKRED_HOSTED_URL</label>
-      <input id="hosted-url" type="text" placeholder="https://www.darkred.terminal.com" />
-      <label class="label">DARKRED_DB_URL</label>
-      <input id="db-url" type="text" placeholder="darkred+srv://user:pass@host/enterprise_db?retryWrites=true&w=majority" />
-      <button class="btn btn-blue" onclick="connectDb()">Connect Database</button>
-    </div>
-
-    <div class="card">
-      <h2 style="margin:0 0 12px;font-size:16px;">Upload &amp; Test .apk / .zip</h2>
-      <div class="row">
-        <button class="btn btn-dark" onclick="uploadSample('apk')">Test Upload Sample .apk</button>
-        <button class="btn btn-dark" onclick="uploadSample('zip')">Test Upload Sample .zip</button>
-        <button class="btn btn-red" onclick="document.getElementById('file-picker').click()">Select .apk / .zip File</button>
-        <input id="file-picker" type="file" multiple accept=".apk,.xapk,.zip,*/*" style="display:none" onchange="uploadSelected(this.files)" />
+  <main class="page-container">
+    <section class="hero" aria-label="Store overview">
+      <div>
+        <h1 class="hero-title">Verified APKs, Mods &amp; Cloud Archives</h1>
+        <p class="hero-sub">Browse the latest releases hosted on DarkRed MediaFire. Every device can leave one Love and count one unique Download per release, with unlimited re-downloads anytime.</p>
       </div>
-      <div class="drop">Drop or select .apk / .zip files to upload into Cloud Storage &amp; generate shareable MediaFire links.</div>
-    </div>
-
-    <div class="card">
-      <h2 style="margin:0 0 8px;font-size:16px;">Uploaded Files</h2>
-      <div id="file-list" style="font-size:13px;color:#94767b;">Loading files...</div>
-    </div>
-  </div>
-
-  <script>
-    function showMsg(text, ok) {
-      const el = document.getElementById('feedback');
-      el.textContent = text;
-      el.className = ok ? 'msg msg-ok' : 'msg msg-err';
-    }
-    function esc(s) {
-      return String(s ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-    }
-    function fmt(bytes) {
-      if (bytes < 1024) return bytes + ' B';
-      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
-      return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
-    }
-    async function refreshStatus() {
-      const res = await fetch('/api/status');
-      const data = await res.json();
-      document.getElementById('site-title').textContent = data.siteName || 'MediaFire';
-      if (data.hostedUrl) document.getElementById('hosted-url').value = data.hostedUrl;
-      const line = document.getElementById('status-line');
-      if (data.remote && data.remote.connected) {
-        line.textContent = 'Connected · ' + data.remote.projectName + ' · Bucket ' + data.remote.bucket;
-        line.style.color = '#86efac';
-      } else {
-        line.textContent = data.hasDbUrl ? 'Local Mode (' + (data.remote?.error || 'Check DARKRED_HOSTED_URL') + ')' : 'Ready (set DARKRED_DB_URL)';
-        line.style.color = '#fde68a';
-      }
-    }
-    async function refreshFiles() {
-      const res = await fetch('/api/files');
-      const data = await res.json();
-      const box = document.getElementById('file-list');
-      if (!data.files || data.files.length === 0) {
-        box.textContent = 'No .apk or .zip files uploaded yet.';
-        return;
-      }
-      box.innerHTML = data.files.map((f) => `
-        <div class="item">
-          <div>
-            <div style="font-weight:600;color:#faf4f5;">${esc(f.originalName)}</div>
-            <div class="meta">${esc(fmt(f.sizeBytes))} · ${esc(f.storage)} · ${Number(f.downloadCount || 0)} downloads</div>
-          </div>
-          <div class="row">
-            <a class="btn btn-dark" href="${esc(f.shareUrl)}" target="_blank" rel="noopener noreferrer">Share Page</a>
-            <a class="btn btn-blue" href="${esc(f.downloadUrl)}" download>Download</a>
-          </div>
+      <div class="hero-stats" aria-label="Catalog totals">
+        <div class="hero-stat">
+          <span class="hero-stat-label">Mods</span>
+          <span class="hero-stat-value" id="stat-mods">0</span>
         </div>
-      `).join('');
-    }
-    async function connectDb() {
-      const hostedUrl = document.getElementById('hosted-url').value;
-      const dbUrl = document.getElementById('db-url').value;
-      const res = await fetch('/api/connect', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ hostedUrl, dbUrl }),
-      });
-      const j = await res.json();
-      if (!res.ok || !j.ok) return showMsg(j.error || 'Connect failed', false);
-      showMsg('Connected to ' + j.projectName + ' (bucket ' + j.bucket + ')', true);
-      refreshStatus();
-      refreshFiles();
-    }
-    async function uploadSelected(fileList) {
-      if (!fileList || fileList.length === 0) return;
-      const form = new FormData();
-      for (const f of fileList) form.append('files', f);
-      const res = await fetch('/api/upload', { method: 'POST', body: form });
-      const j = await res.json();
-      if (!res.ok || !j.ok) return showMsg(j.error || 'Upload failed', false);
-      showMsg('Uploaded ' + j.uploaded.length + ' file(s) via ' + j.mode, true);
-      refreshFiles();
-    }
-    async function uploadSample(ext) {
-      const bytes = new TextEncoder().encode('PK\x03\x04Sample ' + ext.toUpperCase() + ' Archive\nUploaded at ' + new Date().toISOString());
-      const file = new File([bytes], 'mediafire-sample-' + Date.now() + '.' + ext, {
-        type: ext === 'apk' ? 'application/vnd.android.package-archive' : 'application/zip',
-      });
-      await uploadSelected([file]);
-    }
-    refreshStatus();
-    refreshFiles();
-  </script>
+        <div class="hero-stat">
+          <span class="hero-stat-label">Loves</span>
+          <span class="hero-stat-value" id="stat-loves">0</span>
+        </div>
+        <div class="hero-stat">
+          <span class="hero-stat-label">Downloads</span>
+          <span class="hero-stat-value" id="stat-downloads">0</span>
+        </div>
+      </div>
+    </section>
+
+    <section aria-label="Browse files">
+      <div class="toolbar">
+        <div class="search-wrap">
+          <label class="sr-only" for="store-search">Search mods or filenames</label>
+          <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <input id="store-search" class="input search-input" type="search" placeholder="Search APK, ZIP, or mod name..." autocomplete="off" />
+        </div>
+        <div class="toolbar-controls">
+          <div class="segmented" role="tablist" aria-label="Filter by file type">
+            <button type="button" class="seg-btn is-active" data-filter="all" role="tab" aria-selected="true">All</button>
+            <button type="button" class="seg-btn" data-filter="apk" role="tab" aria-selected="false">APK</button>
+            <button type="button" class="seg-btn" data-filter="zip" role="tab" aria-selected="false">ZIP</button>
+            <button type="button" class="seg-btn" data-filter="mod" role="tab" aria-selected="false">Mods</button>
+          </div>
+          <label class="sr-only" for="store-sort">Sort releases</label>
+          <select id="store-sort" class="select select-sort">
+            <option value="newest">Newest</option>
+            <option value="loved">Most Loved</option>
+            <option value="downloaded">Most Downloaded</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="store-error" class="banner banner-err" role="alert"></div>
+      <div id="mod-grid" class="mod-grid" aria-live="polite"></div>
+    </section>
+
+    <footer class="site-footer">
+      <span id="footer-brand">DarkRed MediaFire Store</span>
+      <div>
+        <a href="/admin" class="footer-link">Admin Sign In</a>
+      </div>
+    </footer>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/store.js"></script>
 </body>
 </html>

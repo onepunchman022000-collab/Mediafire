@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Admin Panel — DarkRed MediaFire Vault</title>
+  <meta name="description" content="Protected administration console for DarkRed MediaFire Store." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="/" class="brand-wordmark">DarkRed <span>MediaFire</span></a>
+      <nav class="nav-links" aria-label="Admin navigation">
+        <a href="/" class="nav-link">Public Store</a>
+      </nav>
+      <button type="button" id="top-auth-btn" class="topbar-cta" hidden>Sign Out</button>
+      <a href="/" id="top-store-btn" class="topbar-cta">View Store</a>
+    </div>
+  </header>
+
+  <!-- Auth Gate (Login / One-Time First-Run Setup) -->
+  <section id="auth-gate" class="auth-shell" aria-label="Admin authentication">
+    <div class="auth-card">
+      <h1 id="auth-heading" class="auth-title">Admin Sign In</h1>
+      <p id="auth-subtitle" class="auth-sub">Enter your Render admin email and password to unlock DarkRed MediaFire Vault.</p>
+
+      <div id="auth-banner" class="banner" role="alert"></div>
+
+      <form id="auth-form" novalidate>
+        <div class="field">
+          <label class="field-label" for="auth-email">Admin Email</label>
+          <input id="auth-email" class="input" type="email" autocomplete="username" placeholder="admin@example.com" required />
+        </div>
+        <div class="field">
+          <label class="field-label" for="auth-password">Password</label>
+          <input id="auth-password" class="input" type="password" autocomplete="current-password" placeholder="Enter password" required />
+        </div>
+        <div class="field" id="auth-confirm-wrap" hidden>
+          <label class="field-label" for="auth-password-confirm">Confirm Password</label>
+          <input id="auth-password-confirm" class="input" type="password" autocomplete="new-password" placeholder="Re-enter password (min 8 chars)" />
+        </div>
+        <button id="auth-submit" type="submit" class="btn btn-primary" style="width:100%;">Unlock Admin Panel</button>
+      </form>
+
+      <p id="auth-hint" class="auth-hint">Configure ADMIN_EMAIL and ADMIN_PASSWORD on Render to manage access centrally.</p>
+    </div>
+  </section>
+
+  <!-- Unlocked Admin Dashboard -->
+  <main id="admin-dashboard" class="admin-shell" hidden>
+    <div class="admin-header">
+      <div>
+        <div class="admin-breadcrumb">Store / Admin Panel</div>
+        <h1 class="admin-title">DarkRed MediaFire Vault</h1>
+      </div>
+      <div class="admin-header-actions">
+        <span id="admin-email-label" class="mono" style="font-size:12px;color:var(--text-muted);"></span>
+        <button type="button" id="refresh-admin-btn" class="btn btn-secondary">Refresh</button>
+        <button type="button" id="signout-btn" class="btn btn-ghost">Sign Out</button>
+      </div>
+    </div>
+
+    <div id="admin-banner" class="banner" role="status" aria-live="polite"></div>
+
+    <!-- KPI Strip: Total Visits, Total Mods, Total Loves, Total Downloads -->
+    <section class="kpi-grid" aria-label="Store analytics">
+      <div class="kpi-card">
+        <span class="kpi-label">Total Visits</span>
+        <span class="kpi-value" id="kpi-visits">0</span>
+        <span class="kpi-note">Unique devices</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Total Mods</span>
+        <span class="kpi-value" id="kpi-mods">0</span>
+        <span class="kpi-note">Published files &amp; APKs</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Total Loves</span>
+        <span class="kpi-value" id="kpi-loves">0</span>
+        <span class="kpi-note">One click per device</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Total Downloads</span>
+        <span class="kpi-value" id="kpi-downloads">0</span>
+        <span class="kpi-note">Unique device downloads</span>
+      </div>
+    </section>
+
+    <div class="admin-two-col">
+      <!-- Upload Panel -->
+      <section class="panel" aria-label="Upload new release">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">Upload Mod, APK or ZIP</h2>
+            <p class="panel-sub">Published items appear immediately on the public MediaFire Store with Love and Download buttons.</p>
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="field">
+            <label class="field-label" for="up-title">Display Title (optional for single file)</label>
+            <input id="up-title" class="input" type="text" placeholder="e.g. Ultra Booster Mod" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="up-version">Version</label>
+            <input id="up-version" class="input mono" type="text" value="1.0" placeholder="1.0" />
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="field">
+            <label class="field-label" for="up-category">Category</label>
+            <select id="up-category" class="select">
+              <option value="">Auto-detect from file extension</option>
+              <option value="apk">APK</option>
+              <option value="zip">ZIP Archive</option>
+              <option value="mod">Mod File</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="up-desc">Short Description (optional)</label>
+            <input id="up-desc" class="input" type="text" placeholder="Brief release notes for store card" />
+          </div>
+        </div>
+
+        <div id="dropzone" class="dropzone">
+          <div>Drop .apk, .xapk, .zip, or mod files here to publish into the Store.</div>
+          <div class="dropzone-actions">
+            <button type="button" id="pick-file-btn" class="btn btn-primary">Select Files</button>
+            <button type="button" id="sample-apk-btn" class="btn btn-secondary">Upload Sample .apk</button>
+            <button type="button" id="sample-zip-btn" class="btn btn-secondary">Upload Sample .zip</button>
+            <input id="file-picker" type="file" multiple accept=".apk,.xapk,.zip,*/*" hidden />
+          </div>
+        </div>
+      </section>
+
+      <!-- DARKRED_DB_URL Panel -->
+      <section class="panel" aria-label="Database connection">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">Cloud Storage Connection</h2>
+            <p class="panel-sub">Optional DARKRED_DB_URL remote bucket sync.</p>
+          </div>
+        </div>
+
+        <div id="db-status-text" class="db-state">Checking connection...</div>
+
+        <form id="connect-form">
+          <div class="field">
+            <label class="field-label" for="hosted-url">DARKRED_HOSTED_URL</label>
+            <input id="hosted-url" class="input mono" type="text" placeholder="https://example-darkred-host.onrender.com" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="db-url">DARKRED_DB_URL</label>
+            <input id="db-url" class="input mono" type="password" autocomplete="off" placeholder="Enter DARKRED_DB_URL connection string" />
+          </div>
+          <button type="submit" id="connect-btn" class="btn btn-secondary" style="width:100%;">Connect Database</button>
+        </form>
+      </section>
+    </div>
+
+    <!-- Uploaded Mods Management Table -->
+    <section class="panel" aria-label="Uploaded mods table">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">Uploaded Releases</h2>
+          <p class="panel-sub">Manage published store items, copy share links, or remove entries.</p>
+        </div>
+        <div class="search-wrap" style="max-width:300px;flex:1 1 220px;">
+          <label class="sr-only" for="admin-search">Filter uploaded releases</label>
+          <input id="admin-search" class="input" type="search" placeholder="Filter releases..." autocomplete="off" />
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Release</th>
+              <th>Type</th>
+              <th>Version</th>
+              <th class="num">Size</th>
+              <th class="num">Loves</th>
+              <th class="num">Downloads</th>
+              <th>Storage</th>
+              <th class="num">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="admin-mods-tbody">
+            <tr>
+              <td colspan="8" style="color:var(--text-muted);text-align:center;padding:28px;">Loading releases...</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/admin.js"></script>
+</body>
+</html>
