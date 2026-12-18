@@ -76,7 +76,7 @@
         });
         const data = await res.json();
         if (res.ok && data.ok) {
-          dlCountEl.textContent = String(Math.max(Number(dlCountEl.textContent) || 0, Number(data.downloadCount) || 0));
+          dlCountEl.textContent = String(Number(data.downloadCount) || 0);
           feedbackEl.textContent = data.alreadyDownloaded
             ? 'Download started (already counted for this device).'
             : 'Download started and counted for this device.';
@@ -84,6 +84,90 @@
       } catch {
         // Let file download continue normally
       }
+    });
+  }
+
+  function pulseEl(el) {
+    if (!el) return;
+    el.classList.remove('count-pulse');
+    void el.offsetWidth;
+    el.classList.add('count-pulse');
+  }
+
+  const pageModId =
+    (loveBtn && loveBtn.getAttribute('data-mod-id')) ||
+    (dlBtn && dlBtn.getAttribute('data-mod-id')) ||
+    '';
+
+  async function resyncShareCounts() {
+    if (!pageModId) return;
+    try {
+      const res = await fetch('/api/mods/' + encodeURIComponent(pageModId) + '/counts', {
+        headers: apiHeaders(),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data.ok) return;
+      if (loveCountEl) {
+        const nextLove = String(Number(data.loveCount) || 0);
+        if (loveCountEl.textContent !== nextLove) {
+          loveCountEl.textContent = nextLove;
+          pulseEl(loveCountEl);
+        }
+      }
+      if (dlCountEl) {
+        const nextDl = String(Number(data.downloadCount) || 0);
+        if (dlCountEl.textContent !== nextDl) {
+          dlCountEl.textContent = nextDl;
+          pulseEl(dlCountEl);
+        }
+      }
+    } catch {
+      // Silent retry on next event or reconnect
+    }
+  }
+
+  if (pageModId && typeof window.EventSource === 'function') {
+    let sawDisconnect = false;
+    const stream = new window.EventSource('/api/events');
+    stream.addEventListener('counts', (evt) => {
+      try {
+        const data = JSON.parse(evt.data);
+        if (!data || data.modId !== pageModId) return;
+        if (loveCountEl) {
+          const nextLove = String(Number(data.loveCount) || 0);
+          if (loveCountEl.textContent !== nextLove) {
+            loveCountEl.textContent = nextLove;
+            pulseEl(loveCountEl);
+          }
+        }
+        if (dlCountEl) {
+          const nextDl = String(Number(data.downloadCount) || 0);
+          if (dlCountEl.textContent !== nextDl) {
+            dlCountEl.textContent = nextDl;
+            pulseEl(dlCountEl);
+          }
+        }
+      } catch {
+        // Ignore malformed event payload
+      }
+    });
+    stream.onopen = () => {
+      if (sawDisconnect) {
+        sawDisconnect = false;
+        void resyncShareCounts();
+      }
+    };
+    stream.onerror = () => {
+      sawDisconnect = true;
+    };
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        void resyncShareCounts();
+      }
+    });
+    window.addEventListener('pagehide', () => {
+      stream.close();
     });
   }
 })();

@@ -9,6 +9,9 @@
   let stagedSeq = 0;
   let activeXhr = null;
   let isUploading = false;
+  let isAdminUnlocked = false;
+  let adminEventSource = null;
+  let adminStreamSawDisconnect = false;
   const MAX_STAGED_FILES = 20;
 
   function formatBytes(bytes) {
@@ -38,7 +41,7 @@
   }
 
   function authHeaders(extra) {
-    const h = Object.assign({}, extra || {});
+    const h = Object.assign({ 'X-Requested-With': 'DarkRedAdmin' }, extra || {});
     if (adminToken) h['Authorization'] = 'Bearer ' + adminToken;
     return h;
   }
@@ -68,10 +71,9 @@
   }
 
   function showAuthGate(mode) {
+    const topbar = document.getElementById('admin-topbar');
     const gate = document.getElementById('auth-gate');
     const dash = document.getElementById('admin-dashboard');
-    const topAuthBtn = document.getElementById('top-auth-btn');
-    const topStoreBtn = document.getElementById('top-store-btn');
     const heading = document.getElementById('auth-heading');
     const subtitle = document.getElementById('auth-subtitle');
     const confirmWrap = document.getElementById('auth-confirm-wrap');
@@ -79,39 +81,133 @@
     const hint = document.getElementById('auth-hint');
     const passInput = document.getElementById('auth-password');
 
+    topbar.hidden = true;
     gate.hidden = false;
     dash.hidden = true;
-    topAuthBtn.hidden = true;
-    topStoreBtn.hidden = false;
 
     authMode = mode === 'setup_required' ? 'setup' : 'login';
 
     if (authMode === 'setup') {
       heading.textContent = 'Create Admin Account';
-      subtitle.textContent = 'ADMIN_EMAIL and ADMIN_PASSWORD are not set yet. Claim the one-time admin password to lock this panel.';
+      heading.classList.add('has-sub');
+      subtitle.hidden = false;
+      subtitle.textContent = 'Set up your admin email and password to lock this panel.';
       confirmWrap.hidden = false;
       submitBtn.textContent = 'Save Admin Account';
       passInput.setAttribute('autocomplete', 'new-password');
-      hint.textContent = 'Setting ADMIN_EMAIL and ADMIN_PASSWORD on Render will always take priority over this setup account.';
+      hint.hidden = false;
+      hint.textContent = 'Setting ADMIN_EMAIL and ADMIN_PASSWORD on Render will always override this setup account.';
     } else {
       heading.textContent = 'Admin Sign In';
-      subtitle.textContent = 'Enter your admin email and password to unlock DarkRed MediaFire Vault.';
+      heading.classList.remove('has-sub');
+      subtitle.hidden = true;
+      subtitle.textContent = '';
       confirmWrap.hidden = true;
-      submitBtn.textContent = 'Unlock Admin Panel';
+      submitBtn.textContent = 'Login Admin Panel';
       passInput.setAttribute('autocomplete', 'current-password');
-      hint.textContent = mode === 'env'
-        ? 'Protected by server environment variables (ADMIN_EMAIL / ADMIN_PASSWORD).'
-        : 'Protected by your claimed admin account. Set ADMIN_EMAIL and ADMIN_PASSWORD on Render for production.';
+      hint.hidden = true;
+      hint.textContent = '';
     }
   }
 
+  function pulseEl(el) {
+    if (!el) return;
+    el.classList.remove('count-pulse');
+    void el.offsetWidth;
+    el.classList.add('count-pulse');
+  }
+
+  function setTextWithPulse(el, nextValue) {
+    if (!el) return;
+    const text = String(nextValue);
+    if (el.textContent !== text) {
+      el.textContent = text;
+      pulseEl(el);
+    }
+  }
+
+  function closeAdminLiveStream() {
+    if (adminEventSource) {
+      try { adminEventSource.close(); } catch {}
+      adminEventSource = null;
+    }
+    adminStreamSawDisconnect = false;
+  }
+
+  function openAdminLiveStream() {
+    closeAdminLiveStream();
+    if (typeof window.EventSource !== 'function') return;
+    const stream = new window.EventSource('/api/admin/events');
+    adminEventSource = stream;
+
+    stream.addEventListener('counts', (evt) => {
+      try {
+        const data = JSON.parse(evt.data);
+        if (!data) return;
+        if (data.totalVisits !== undefined) {
+          setTextWithPulse(document.getElementById('kpi-visits'), Number(data.totalVisits) || 0);
+        }
+        if (data.totalMods !== undefined) {
+          setTextWithPulse(document.getElementById('kpi-mods'), Number(data.totalMods) || 0);
+        }
+        if (data.totalLoves !== undefined) {
+          setTextWithPulse(document.getElementById('kpi-loves'), Number(data.totalLoves) || 0);
+        }
+        if (data.totalDownloads !== undefined) {
+          setTextWithPulse(document.getElementById('kpi-downloads'), Number(data.totalDownloads) || 0);
+        }
+        if (data.modId) {
+          const item = adminMods.find((m) => m.id === data.modId);
+          if (item) {
+            item.loveCount = Number(data.loveCount) || 0;
+            item.downloadCount = Number(data.downloadCount) || 0;
+          }
+          const tbody = document.getElementById('admin-mods-tbody');
+          const row = tbody ? Array.from(tbody.querySelectorAll('tr[data-mod-id]')).find((tr) => tr.getAttribute('data-mod-id') === data.modId) : null;
+          if (row) {
+            setTextWithPulse(row.querySelector('[data-col="loves"]'), Number(data.loveCount) || 0);
+            setTextWithPulse(row.querySelector('[data-col="downloads"]'), Number(data.downloadCount) || 0);
+          }
+        }
+      } catch {
+        // Ignore malformed event payload
+      }
+    });
+
+    stream.addEventListener('visit', (evt) => {
+      try {
+        const data = JSON.parse(evt.data);
+        if (!data || data.totalVisits === undefined) return;
+        setTextWithPulse(document.getElementById('kpi-visits'), Number(data.totalVisits) || 0);
+      } catch {
+        // Ignore malformed event payload
+      }
+    });
+
+    stream.addEventListener('catalog', () => {
+      if (isAdminUnlocked) void loadDashboardData();
+    });
+
+    stream.onopen = () => {
+      if (adminStreamSawDisconnect) {
+        adminStreamSawDisconnect = false;
+        if (isAdminUnlocked) void loadDashboardData();
+      }
+    };
+
+    stream.onerror = () => {
+      adminStreamSawDisconnect = true;
+    };
+  }
+
   function showDashboard(email) {
+    isAdminUnlocked = true;
+    document.getElementById('admin-topbar').hidden = false;
     document.getElementById('auth-gate').hidden = true;
     document.getElementById('admin-dashboard').hidden = false;
-    document.getElementById('top-auth-btn').hidden = false;
-    document.getElementById('top-store-btn').hidden = true;
     document.getElementById('admin-email-label').textContent = email || '';
     setBanner('auth-banner', '', '');
+    openAdminLiveStream();
   }
 
   function forceLockout(message) {
@@ -120,6 +216,8 @@
       activeXhr = null;
       xhr.abort();
     }
+    closeAdminLiveStream();
+    isAdminUnlocked = false;
     isUploading = false;
     adminToken = '';
     adminMods = [];
@@ -160,6 +258,7 @@
 
     for (const m of list) {
       const tr = document.createElement('tr');
+      tr.setAttribute('data-mod-id', m.id);
 
       const tdTitle = document.createElement('td');
       const titleDiv = document.createElement('div');
@@ -189,11 +288,13 @@
 
       const tdLoves = document.createElement('td');
       tdLoves.className = 'num';
+      tdLoves.setAttribute('data-col', 'loves');
       tdLoves.textContent = String(Number(m.loveCount) || 0);
       tr.appendChild(tdLoves);
 
       const tdDls = document.createElement('td');
       tdDls.className = 'num';
+      tdDls.setAttribute('data-col', 'downloads');
       tdDls.textContent = String(Number(m.downloadCount) || 0);
       tr.appendChild(tdDls);
 
@@ -278,11 +379,11 @@
   }
 
   async function loadDashboardData() {
-    if (!adminToken) return;
+    if (!isAdminUnlocked && !adminToken) return;
     try {
       const [statsRes, modsRes] = await Promise.all([
-        fetch('/api/admin/stats', { headers: authHeaders() }),
-        fetch('/api/admin/mods', { headers: authHeaders() }),
+        fetch('/api/admin/stats', { credentials: 'same-origin', headers: authHeaders() }),
+        fetch('/api/admin/mods', { credentials: 'same-origin', headers: authHeaders() }),
       ]);
 
       if (statsRes.status === 401 || modsRes.status === 401) {
@@ -772,6 +873,8 @@
     });
 
     xhr.open('POST', '/api/upload');
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('X-Requested-With', 'DarkRedAdmin');
     if (adminToken) {
       xhr.setRequestHeader('Authorization', 'Bearer ' + adminToken);
     }
@@ -806,7 +909,8 @@
       const endpoint = authMode === 'setup' ? '/api/admin/setup' : '/api/admin/login';
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'DarkRedAdmin' },
         body: JSON.stringify({ email, password }),
       });
       const data = await res.json();
@@ -814,7 +918,7 @@
         setBanner('auth-banner', data.error || 'Authentication failed.', 'err');
         return;
       }
-      adminToken = data.token;
+      adminToken = data.token || '';
       document.getElementById('auth-password').value = '';
       document.getElementById('auth-password-confirm').value = '';
       showDashboard(data.email || email);
@@ -828,12 +932,14 @@
   }
 
   async function handleLogout() {
-    if (adminToken) {
-      try {
-        await fetch('/api/admin/logout', { method: 'POST', headers: authHeaders() });
-      } catch {
-        // Proceed with client lockout
-      }
+    try {
+      await fetch('/api/admin/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      });
+    } catch {
+      // Proceed with client lockout
     }
     forceLockout('');
     showToast('Signed out.', 'ok');
@@ -878,7 +984,10 @@
 
   async function bootstrapAuth() {
     try {
-      const res = await fetch('/api/admin/auth-state', { headers: authHeaders() });
+      const res = await fetch('/api/admin/auth-state', {
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      });
       const data = await res.json();
       if (data.authenticated) {
         showDashboard(data.email || '');
@@ -933,6 +1042,16 @@
   document.getElementById('admin-search').addEventListener('input', (e) => {
     adminSearch = e.target.value || '';
     renderModsTable();
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && isAdminUnlocked) {
+      void loadDashboardData();
+    }
+  });
+
+  window.addEventListener('pagehide', () => {
+    closeAdminLiveStream();
   });
 
   bootstrapAuth();

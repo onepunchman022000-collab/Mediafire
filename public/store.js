@@ -219,6 +219,7 @@
   function buildModCard(mod) {
     const card = document.createElement('article');
     card.className = 'mod-card';
+    card.setAttribute('data-mod-id', mod.id);
 
     const art = document.createElement('div');
     art.className = 'mod-art mod-art-' + (mod.category || 'mod');
@@ -257,12 +258,12 @@
 
     const meta = document.createElement('div');
     meta.className = 'mod-meta';
-    const parts = [
-      formatBytes(mod.sizeBytes),
-      (Number(mod.loveCount) || 0) + ' loves',
-      (Number(mod.downloadCount) || 0) + ' downloads',
+    const metaDefs = [
+      { key: 'size', text: formatBytes(mod.sizeBytes) },
+      { key: 'loves', text: (Number(mod.loveCount) || 0) + ' loves' },
+      { key: 'downloads', text: (Number(mod.downloadCount) || 0) + ' downloads' },
     ];
-    parts.forEach((p, idx) => {
+    metaDefs.forEach((p, idx) => {
       if (idx > 0) {
         const sep = document.createElement('span');
         sep.setAttribute('aria-hidden', 'true');
@@ -270,7 +271,10 @@
         meta.appendChild(sep);
       }
       const span = document.createElement('span');
-      span.textContent = p;
+      if (p.key === 'loves' || p.key === 'downloads') {
+        span.setAttribute('data-count', p.key);
+      }
+      span.textContent = p.text;
       meta.appendChild(span);
     });
     body.appendChild(meta);
@@ -286,6 +290,7 @@
     loveBtn.appendChild(heartIcon(Boolean(mod.lovedByDevice)));
     const loveSpan = document.createElement('span');
     loveSpan.className = 'mono tabular';
+    loveSpan.setAttribute('data-love-btn-count', 'true');
     loveSpan.textContent = String(Number(mod.loveCount) || 0);
     loveBtn.appendChild(loveSpan);
     loveBtn.addEventListener('click', () => handleLove(mod.id));
@@ -340,15 +345,15 @@
       const p = document.createElement('p');
       p.className = 'state-text';
       p.textContent = state.mods.length === 0
-        ? 'Sign in to the Admin Panel to upload your first APK, ZIP archive, or mod file.'
+        ? 'Check back soon for new releases.'
         : 'Try clearing your search term or switching to a different file category.';
 
-      const cta = document.createElement(state.mods.length === 0 ? 'a' : 'button');
-      cta.className = 'btn btn-primary';
-      if (state.mods.length === 0) {
-        cta.href = '/admin';
-        cta.textContent = 'Open Admin Panel';
-      } else {
+      empty.appendChild(h);
+      empty.appendChild(p);
+
+      if (state.mods.length > 0) {
+        const cta = document.createElement('button');
+        cta.className = 'btn btn-primary';
         cta.type = 'button';
         cta.textContent = 'Reset Filters';
         cta.addEventListener('click', () => {
@@ -356,11 +361,9 @@
           document.getElementById('store-search').value = '';
           setFilter('all');
         });
+        empty.appendChild(cta);
       }
 
-      empty.appendChild(h);
-      empty.appendChild(p);
-      empty.appendChild(cta);
       grid.appendChild(empty);
       return;
     }
@@ -414,7 +417,7 @@
       });
       const data = await res.json();
       if (res.ok && data.ok) {
-        target.downloadCount = Math.max(Number(target.downloadCount) || 0, Number(data.downloadCount) || 0);
+        target.downloadCount = Number(data.downloadCount) || 0;
         target.downloadedByDevice = true;
         updateSummary();
         renderGrid();
@@ -441,12 +444,31 @@
     }
   }
 
-  async function loadMods() {
+  function pulseEl(el) {
+    if (!el) return;
+    el.classList.remove('count-pulse');
+    void el.offsetWidth;
+    el.classList.add('count-pulse');
+  }
+
+  function setTextWithPulse(el, nextValue) {
+    if (!el) return;
+    const text = String(nextValue);
+    if (el.textContent !== text) {
+      el.textContent = text;
+      pulseEl(el);
+    }
+  }
+
+  async function loadMods(options) {
+    const silent = Boolean(options && options.silent);
     const errBox = document.getElementById('store-error');
-    errBox.className = 'banner banner-err';
-    errBox.textContent = '';
-    state.loading = true;
-    renderGrid();
+    if (!silent) {
+      errBox.className = 'banner banner-err';
+      errBox.textContent = '';
+      state.loading = true;
+      renderGrid();
+    }
     try {
       const res = await fetch('/api/store/mods', { headers: apiHeaders() });
       const data = await res.json();
@@ -458,13 +480,79 @@
       }
       state.mods = Array.isArray(data.mods) ? data.mods : [];
       updateSummary();
-    } catch (err) {
-      errBox.textContent = err instanceof Error ? err.message : 'Unable to load store items.';
-      errBox.className = 'banner banner-err is-visible';
-    } finally {
-      state.loading = false;
       renderGrid();
+    } catch (err) {
+      if (!silent) {
+        errBox.textContent = err instanceof Error ? err.message : 'Unable to load store items.';
+        errBox.className = 'banner banner-err is-visible';
+      }
+    } finally {
+      if (!silent) {
+        state.loading = false;
+        renderGrid();
+      }
     }
+  }
+
+  function applyLiveCounts(data) {
+    if (!data || !data.modId) return;
+    const mod = state.mods.find((m) => m.id === data.modId);
+    const nextLove = Number(data.loveCount) || 0;
+    const nextDl = Number(data.downloadCount) || 0;
+    if (mod) {
+      mod.loveCount = nextLove;
+      mod.downloadCount = nextDl;
+    }
+
+    const grid = document.getElementById('mod-grid');
+    const card = grid ? Array.from(grid.querySelectorAll('.mod-card[data-mod-id]')).find((el) => el.getAttribute('data-mod-id') === data.modId) : null;
+    if (card) {
+      setTextWithPulse(card.querySelector('[data-count="loves"]'), nextLove + ' loves');
+      setTextWithPulse(card.querySelector('[data-count="downloads"]'), nextDl + ' downloads');
+      setTextWithPulse(card.querySelector('[data-love-btn-count]'), nextLove);
+    }
+
+    if (data.totalLoves !== undefined) {
+      setTextWithPulse(document.getElementById('stat-loves'), Number(data.totalLoves) || 0);
+    } else if (mod) {
+      updateSummary();
+    }
+    if (data.totalDownloads !== undefined) {
+      setTextWithPulse(document.getElementById('stat-downloads'), Number(data.totalDownloads) || 0);
+    }
+  }
+
+  function connectLiveStream() {
+    if (typeof window.EventSource !== 'function') return;
+    let sawDisconnect = false;
+    const stream = new window.EventSource('/api/events');
+    stream.addEventListener('counts', (evt) => {
+      try {
+        applyLiveCounts(JSON.parse(evt.data));
+      } catch {
+        // Ignore malformed event payload
+      }
+    });
+    stream.addEventListener('catalog', () => {
+      void loadMods({ silent: true });
+    });
+    stream.onopen = () => {
+      if (sawDisconnect) {
+        sawDisconnect = false;
+        void loadMods({ silent: true });
+      }
+    };
+    stream.onerror = () => {
+      sawDisconnect = true;
+    };
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        void loadMods({ silent: true });
+      }
+    });
+    window.addEventListener('pagehide', () => {
+      stream.close();
+    });
   }
 
   document.getElementById('store-search').addEventListener('input', (e) => {
@@ -491,4 +579,5 @@
 
   recordVisit();
   loadMods();
+  connectLiveStream();
 })();

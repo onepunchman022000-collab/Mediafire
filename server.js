@@ -15,9 +15,14 @@ const PORT = Number(process.env.PORT) || 3000;
 const SITE_NAME = (process.env.SITE_NAME || 'DarkRed MediaFire').trim();
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const DEVICE_COOKIE = 'mf_device_id';
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const DEVICE_COOKIE_MAX_AGE = 10 * 365 * 24 * 60 * 60;
+const ADMIN_SESSION_COOKIE = 'mf_admin_session';
+const ADMIN_COOKIE_MAX_AGE = 10 * 365 * 24 * 60 * 60;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_LOGIN_ATTEMPTS = 10;
+const MAX_PUBLIC_SSE_CLIENTS = 200;
+const MAX_ADMIN_SSE_CLIENTS = 25;
+const SSE_HEARTBEAT_MS = 25000;
 
 let DARKRED_HOSTED_URL = (process.env.DARKRED_HOSTED_URL || '').trim().replace(/\/+$/, '');
 let DARKRED_DB_URL = (process.env.DARKRED_DB_URL || '').trim();
@@ -27,15 +32,34 @@ const FILES_DIR = path.join(DATA_DIR, 'files');
 const INDEX_FILE = path.join(DATA_DIR, 'mediafire_files.json');
 const ANALYTICS_FILE = path.join(DATA_DIR, 'store_analytics.json');
 const ADMIN_AUTH_FILE = path.join(DATA_DIR, 'admin_auth.json');
+const ADMIN_SESSIONS_FILE = path.join(DATA_DIR, 'admin_sessions.json');
+const DEVICE_SALT_FILE = path.join(DATA_DIR, 'device_salt.txt');
 
 fs.mkdirSync(FILES_DIR, { recursive: true });
+
+function loadOrCreateDeviceSalt() {
+  const fromEnv = String(process.env.DEVICE_SALT || '').trim();
+  if (fromEnv) return fromEnv;
+  try {
+    if (fs.existsSync(DEVICE_SALT_FILE)) {
+      const existing = fs.readFileSync(DEVICE_SALT_FILE, 'utf8').trim();
+      if (existing.length >= 32) return existing;
+    }
+  } catch {}
+  const generated = crypto.randomBytes(32).toString('hex');
+  try {
+    fs.writeFileSync(DEVICE_SALT_FILE, generated, 'utf8');
+  } catch {}
+  return generated;
+}
+
+const DEVICE_SALT = loadOrCreateDeviceSalt();
 
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 250 * 1024 * 1024 },
 });
 
-const sessions = new Map();
 const loginAttempts = new Map();
 
 const ALLOWED_CATEGORIES = new Set(['apk', 'zip', 'mod']);
@@ -66,7 +90,7 @@ function saveLocalIndex(items) {
   atomicWriteJson(INDEX_FILE, items);
 }
 
-function loadAnalytics() {
+function loadAnalyticsFromDisk() {
   const raw = loadJson(ANALYTICS_FILE, {});
   return {
     visits: Array.isArray(raw.visits) ? raw.visits : [],
@@ -77,8 +101,209 @@ function loadAnalytics() {
   };
 }
 
-function saveAnalytics(analytics) {
-  atomicWriteJson(ANALYTICS_FILE, analytics);
+function buildTokenIndex(list) {
+  const index = new Map();
+  if (!Array.isArray(list)) return index;
+  for (let i = 0; i < list.length; i += 1) {
+    const entry = list[i];
+    if (typeof entry === 'string' && entry) {
+      if (!index.has(entry)) index.set(entry, i);
+    } else if (entry && typeof entry === 'object' && Array.isArray(entry.tokens)) {
+      for (const t of entry.tokens) {
+        if (typeof t === 'string' && t && !index.has(t)) {
+          index.set(t, i);
+        }
+      }
+    }
+  }
+  return index;
+}
+
+const analyticsState = loadAnalyticsFromDisk();
+let visitIndex = buildTokenIndex(analyticsState.visits);
+const loveIndexes = new Map();
+const downloadIndexes = new Map();
+const knownVisibleModIds = new Set();
+
+for (const [modId, list] of Object.entries(analyticsState.loves)) {
+  if (Array.isArray(list)) loveIndexes.set(modId, buildTokenIndex(list));
+}
+for (const [modId, list] of Object.entries(analyticsState.downloads)) {
+  if (Array.isArray(list)) downloadIndexes.set(modId, buildTokenIndex(list));
+}
+
+function getOrBuildModIndex(indexMap, modId, list) {
+  let idx = indexMap.get(modId);
+  if (!idx) {
+    idx = buildTokenIndex(list);
+    indexMap.set(modId, idx);
+  }
+  return idx;
+}
+
+let analyticsDirty = false;
+let analyticsWriteInFlight = false;
+let analyticsFlushTimer = null;
+
+async function writeAnalyticsSnapshotAsync() {
+  if (analyticsWriteInFlight) return;
+  if (!analyticsDirty) return;
+  analyticsWriteInFlight = true;
+  try {
+    while (analyticsDirty) {
+      analyticsDirty = false;
+      const payload = JSON.stringify(analyticsState);
+      const tmpPath = `${ANALYTICS_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+      await fs.promises.writeFile(tmpPath, payload, 'utf8');
+      await fs.promises.rename(tmpPath, ANALYTICS_FILE);
+    }
+  } catch {
+    analyticsDirty = true;
+  } finally {
+    analyticsWriteInFlight = false;
+  }
+}
+
+function scheduleAnalyticsSave() {
+  analyticsDirty = true;
+  if (analyticsFlushTimer) return;
+  analyticsFlushTimer = setTimeout(() => {
+    analyticsFlushTimer = null;
+    void writeAnalyticsSnapshotAsync();
+  }, 50);
+  if (typeof analyticsFlushTimer.unref === 'function') {
+    analyticsFlushTimer.unref();
+  }
+}
+
+function flushAnalyticsSync() {
+  if (analyticsFlushTimer) {
+    clearTimeout(analyticsFlushTimer);
+    analyticsFlushTimer = null;
+  }
+  if (!analyticsDirty) return;
+  try {
+    const tmpPath = `${ANALYTICS_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(analyticsState), 'utf8');
+    fs.renameSync(tmpPath, ANALYTICS_FILE);
+    analyticsDirty = false;
+  } catch {
+    // Best-effort flush on exit
+  }
+}
+
+function loadAnalytics() {
+  return analyticsState;
+}
+
+function saveAnalytics(_analytics) {
+  scheduleAnalyticsSave();
+}
+
+const publicSseClients = new Set();
+const adminSseClients = new Set();
+
+function sendSseEvent(res, eventName, data) {
+  try {
+    res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function broadcastToSet(clientSet, eventName, data) {
+  for (const res of clientSet) {
+    if (!sendSseEvent(res, eventName, data)) {
+      clientSet.delete(res);
+    }
+  }
+}
+
+function computeKnownTotals() {
+  const hidden = new Set(analyticsState.hiddenRemoteIds);
+  const localIds = new Set(loadLocalIndex().map((f) => String(f.id)));
+  const activeIds = new Set([...knownVisibleModIds, ...localIds]);
+  let totalLoves = 0;
+  let totalDownloads = 0;
+  for (const id of activeIds) {
+    if (hidden.has(id)) continue;
+    const loves = analyticsState.loves[id];
+    const dls = analyticsState.downloads[id];
+    if (Array.isArray(loves)) totalLoves += loves.length;
+    if (Array.isArray(dls)) totalDownloads += dls.length;
+  }
+  return {
+    totalVisits: analyticsState.visits.length,
+    totalMods: [...activeIds].filter((id) => !hidden.has(id)).length,
+    totalLoves,
+    totalDownloads,
+  };
+}
+
+function broadcastCountsUpdate(modId) {
+  const loveList = Array.isArray(analyticsState.loves[modId]) ? analyticsState.loves[modId] : [];
+  const dlList = Array.isArray(analyticsState.downloads[modId]) ? analyticsState.downloads[modId] : [];
+  const totals = computeKnownTotals();
+  broadcastToSet(publicSseClients, 'counts', {
+    modId,
+    loveCount: loveList.length,
+    downloadCount: dlList.length,
+    totalLoves: totals.totalLoves,
+    totalDownloads: totals.totalDownloads,
+  });
+  broadcastToSet(adminSseClients, 'counts', {
+    modId,
+    loveCount: loveList.length,
+    downloadCount: dlList.length,
+    totalVisits: totals.totalVisits,
+    totalMods: totals.totalMods,
+    totalLoves: totals.totalLoves,
+    totalDownloads: totals.totalDownloads,
+  });
+}
+
+function broadcastVisitUpdate() {
+  broadcastToSet(adminSseClients, 'visit', {
+    totalVisits: analyticsState.visits.length,
+  });
+}
+
+function broadcastCatalogUpdate(action, modId) {
+  const payload = { action, modId: modId || '' };
+  broadcastToSet(publicSseClients, 'catalog', payload);
+  broadcastToSet(adminSseClients, 'catalog', payload);
+}
+
+function attachSseStream(req, res, clientSet, maxClients) {
+  if (clientSet.size >= maxClients) {
+    return res.status(503).json({ ok: false, error: 'Too many active live streams.' });
+  }
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+  res.write(': connected\n\n');
+
+  clientSet.add(res);
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      clearInterval(heartbeat);
+      clientSet.delete(res);
+    }
+  }, SSE_HEARTBEAT_MS);
+  if (typeof heartbeat.unref === 'function') heartbeat.unref();
+
+  const cleanup = () => {
+    clearInterval(heartbeat);
+    clientSet.delete(res);
+  };
+  req.on('close', cleanup);
+  req.on('error', cleanup);
+  return undefined;
 }
 
 function loadClaimedAdmin() {
@@ -277,7 +502,7 @@ function setDeviceCookie(req, res, rawDeviceId) {
     `${DEVICE_COOKIE}=${encodeURIComponent(rawDeviceId)}`,
     'Path=/',
     'HttpOnly',
-    'Max-Age=31536000',
+    `Max-Age=${DEVICE_COOKIE_MAX_AGE}`,
   ];
   if (isHttpsRequest(req)) {
     attrs.push('Secure', 'SameSite=None', 'Partitioned');
@@ -287,37 +512,171 @@ function setDeviceCookie(req, res, rawDeviceId) {
   res.append('Set-Cookie', attrs.join('; '));
 }
 
-function getOrCreateDeviceKey(req, res) {
-  const cookies = parseCookies(req);
-  let rawId = cookies[DEVICE_COOKIE] || '';
-  if (!rawId || !/^[a-zA-Z0-9_-]{16,128}$/.test(rawId)) {
-    const headerId = String(req.headers['x-device-id'] || '').trim();
-    if (/^[a-zA-Z0-9_-]{16,128}$/.test(headerId)) {
-      rawId = headerId;
-    } else {
-      rawId = crypto.randomBytes(24).toString('base64url');
-    }
-    setDeviceCookie(req, res, rawId);
-  }
-  return crypto.createHmac('sha256', SESSION_SECRET).update(rawId).digest('hex').slice(0, 32);
+function hmacDeviceToken(prefix, value) {
+  return prefix + ':' + crypto.createHmac('sha256', DEVICE_SALT).update(String(value)).digest('hex').slice(0, 32);
 }
 
-function checkExistingDeviceKey(req) {
+function getDeviceTokens(req, res, allowCreateCookie = true) {
   const cookies = parseCookies(req);
-  const rawId = cookies[DEVICE_COOKIE] || String(req.headers['x-device-id'] || '').trim();
-  if (!rawId || !/^[a-zA-Z0-9_-]{16,128}$/.test(rawId)) return null;
-  return crypto.createHmac('sha256', SESSION_SECRET).update(rawId).digest('hex').slice(0, 32);
+  const rawCookie = String(cookies[DEVICE_COOKIE] || '').trim();
+  const validCookie = /^[a-zA-Z0-9_-]{16,128}$/.test(rawCookie) ? rawCookie : '';
+
+  const rawHeader = String(req.headers['x-device-id'] || '').trim();
+  const validHeader = /^[a-zA-Z0-9_-]{16,128}$/.test(rawHeader) ? rawHeader : '';
+
+  let cookieIdToUse = validCookie;
+  if (!cookieIdToUse && allowCreateCookie && res) {
+    cookieIdToUse = validHeader || crypto.randomBytes(24).toString('base64url');
+    setDeviceCookie(req, res, cookieIdToUse);
+  }
+
+  const tokens = [];
+  if (cookieIdToUse) tokens.push(hmacDeviceToken('cid', cookieIdToUse));
+  if (validHeader && validHeader !== cookieIdToUse) {
+    tokens.push(hmacDeviceToken('cid', validHeader));
+  }
+
+  return Array.from(new Set(tokens));
+}
+
+function listMatchesDevice(list, deviceTokens, indexMap) {
+  if (!Array.isArray(list) || !Array.isArray(deviceTokens) || deviceTokens.length === 0) return false;
+  if (indexMap) {
+    for (const t of deviceTokens) {
+      if (indexMap.has(t)) return true;
+    }
+    return false;
+  }
+  const tokenSet = new Set(deviceTokens);
+  return list.some((entry) => {
+    if (typeof entry === 'string') return tokenSet.has(entry);
+    if (entry && typeof entry === 'object' && Array.isArray(entry.tokens)) {
+      return entry.tokens.some((t) => tokenSet.has(t));
+    }
+    return false;
+  });
+}
+
+function recordUniqueDevice(list, deviceTokens, indexMap) {
+  if (!Array.isArray(deviceTokens) || deviceTokens.length === 0) {
+    return { added: false, changed: false, count: list.length };
+  }
+  let existingIdx = -1;
+  if (indexMap) {
+    for (const t of deviceTokens) {
+      const found = indexMap.get(t);
+      if (found !== undefined) {
+        existingIdx = found;
+        break;
+      }
+    }
+  } else {
+    const tokenSet = new Set(deviceTokens);
+    existingIdx = list.findIndex((entry) => {
+      if (typeof entry === 'string') return tokenSet.has(entry);
+      if (entry && typeof entry === 'object' && Array.isArray(entry.tokens)) {
+        return entry.tokens.some((t) => tokenSet.has(t));
+      }
+      return false;
+    });
+  }
+
+  if (existingIdx !== -1) {
+    const existing = list[existingIdx];
+    let changed = false;
+    if (typeof existing === 'string') {
+      const merged = Array.from(new Set([existing, ...deviceTokens]));
+      list[existingIdx] = { tokens: merged, at: new Date().toISOString() };
+      if (indexMap) {
+        for (const t of merged) indexMap.set(t, existingIdx);
+      }
+      changed = true;
+    } else if (existing && Array.isArray(existing.tokens)) {
+      const existingSet = new Set(existing.tokens);
+      const addedTokens = [];
+      for (const t of deviceTokens) {
+        if (!existingSet.has(t)) {
+          existing.tokens.push(t);
+          existingSet.add(t);
+          addedTokens.push(t);
+          if (indexMap) indexMap.set(t, existingIdx);
+        }
+      }
+      if (addedTokens.length > 0) changed = true;
+    }
+    return { added: false, changed, count: list.length };
+  }
+
+  const newTokens = Array.from(new Set(deviceTokens));
+  const newIdx = list.length;
+  list.push({ tokens: newTokens, at: new Date().toISOString() });
+  if (indexMap) {
+    for (const t of newTokens) indexMap.set(t, newIdx);
+  }
+  return { added: true, changed: true, count: list.length };
+}
+
+function loadAdminSessions() {
+  const raw = loadJson(ADMIN_SESSIONS_FILE, []);
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((s) => s && typeof s.tokenHash === 'string' && typeof s.email === 'string');
+}
+
+function saveAdminSessions(list) {
+  atomicWriteJson(ADMIN_SESSIONS_FILE, list);
+}
+
+function setAdminSessionCookie(req, res, rawToken) {
+  const attrs = [
+    `${ADMIN_SESSION_COOKIE}=${encodeURIComponent(rawToken)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${ADMIN_COOKIE_MAX_AGE}`,
+  ];
+  if (isHttpsRequest(req)) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', attrs.join('; '));
+}
+
+function clearAdminSessionCookie(req, res) {
+  const attrs = [
+    `${ADMIN_SESSION_COOKIE}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+  ];
+  if (isHttpsRequest(req)) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', attrs.join('; '));
 }
 
 function createSession(email) {
   const token = crypto.randomBytes(32).toString('hex');
-  const now = Date.now();
-  sessions.set(token, {
+  const tokenHash = sha256Hex(token);
+  const list = loadAdminSessions();
+  list.push({
+    tokenHash,
     email,
-    createdAt: now,
-    expiresAt: now + SESSION_TTL_MS,
+    createdAt: new Date().toISOString(),
   });
+  saveAdminSessions(list);
   return token;
+}
+
+function deleteSessionByToken(token) {
+  if (!token) return;
+  const targetHash = sha256Hex(token);
+  const list = loadAdminSessions();
+  const next = list.filter((s) => !timingSafeTextEqual(s.tokenHash, targetHash));
+  if (next.length !== list.length) {
+    saveAdminSessions(next);
+  }
 }
 
 function getBearerToken(req) {
@@ -326,22 +685,63 @@ function getBearerToken(req) {
   return auth.slice(7).trim();
 }
 
-function getValidSession(req) {
-  const token = getBearerToken(req);
+function getCookieAdminToken(req) {
+  const cookies = parseCookies(req);
+  const raw = String(cookies[ADMIN_SESSION_COOKIE] || '').trim();
+  return /^[a-f0-9]{64}$/i.test(raw) ? raw : '';
+}
+
+function findSessionRecord(token) {
   if (!token) return null;
-  const session = sessions.get(token);
-  if (!session) return null;
-  if (Date.now() > session.expiresAt) {
-    sessions.delete(token);
-    return null;
+  const candidateHash = sha256Hex(token);
+  const list = loadAdminSessions();
+  for (const s of list) {
+    if (timingSafeTextEqual(s.tokenHash, candidateHash)) {
+      return s;
+    }
   }
-  return { token, ...session };
+  return null;
+}
+
+function getValidSession(req) {
+  const bearer = getBearerToken(req);
+  if (bearer) {
+    const rec = findSessionRecord(bearer);
+    if (rec) return { token: bearer, ...rec, viaCookie: false };
+  }
+  const cookieToken = getCookieAdminToken(req);
+  if (cookieToken) {
+    const rec = findSessionRecord(cookieToken);
+    if (rec) return { token: cookieToken, ...rec, viaCookie: true };
+  }
+  return null;
+}
+
+function isSameOriginMutationAllowed(req) {
+  const method = String(req.method || 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+  const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+  const origin = String(req.headers.origin || '').trim();
+  if (origin) {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      if (expectedHost && originHost === expectedHost) return true;
+      return false;
+    } catch {
+      return false;
+    }
+  }
+  const xrw = String(req.headers['x-requested-with'] || '').trim();
+  return xrw === 'DarkRedAdmin';
 }
 
 function requireAdmin(req, res, next) {
   const session = getValidSession(req);
   if (!session) {
     return res.status(401).json({ ok: false, error: 'Admin sign-in required.' });
+  }
+  if (session.viaCookie && !isSameOriginMutationAllowed(req)) {
+    return res.status(403).json({ ok: false, error: 'Cross-origin request rejected.' });
   }
   req.adminSession = session;
   return next();
@@ -395,7 +795,7 @@ async function fetchRemoteObjects() {
   return [];
 }
 
-async function getMergedMods(deviceKey, includeAdminFields = false) {
+async function getMergedMods(deviceTokens, includeAdminFields = false) {
   const analytics = loadAnalytics();
   const hidden = new Set(analytics.hiddenRemoteIds);
   const remoteRaw = await fetchRemoteObjects();
@@ -421,9 +821,9 @@ async function getMergedMods(deviceKey, includeAdminFields = false) {
         uploadedAt: o.uploadedAt || new Date().toISOString(),
         storage: 'DARKRED_DB_URL',
         loveCount: loveList.length,
-        downloadCount: Math.max(dlList.length, Number(o.downloadCount) || 0),
-        lovedByDevice: deviceKey ? loveList.includes(deviceKey) : false,
-        downloadedByDevice: deviceKey ? dlList.includes(deviceKey) : false,
+        downloadCount: dlList.length,
+        lovedByDevice: listMatchesDevice(loveList, deviceTokens, loveIndexes.get(o.id)),
+        downloadedByDevice: listMatchesDevice(dlList, deviceTokens, downloadIndexes.get(o.id)),
         shareUrl: '/share/' + encodeURIComponent(o.id),
         downloadUrl: '/download/' + encodeURIComponent(o.id),
       };
@@ -450,8 +850,8 @@ async function getMergedMods(deviceKey, includeAdminFields = false) {
       storage: 'LOCAL_FALLBACK',
       loveCount: loveList.length,
       downloadCount: dlList.length,
-      lovedByDevice: deviceKey ? loveList.includes(deviceKey) : false,
-      downloadedByDevice: deviceKey ? dlList.includes(deviceKey) : false,
+      lovedByDevice: listMatchesDevice(loveList, deviceTokens, loveIndexes.get(f.id)),
+      downloadedByDevice: listMatchesDevice(dlList, deviceTokens, downloadIndexes.get(f.id)),
       shareUrl: '/share/' + encodeURIComponent(f.id),
       downloadUrl: '/download/' + encodeURIComponent(f.id),
     };
@@ -465,6 +865,8 @@ async function getMergedMods(deviceKey, includeAdminFields = false) {
   const seen = new Set(remoteMods.map((m) => m.id));
   const merged = [...localMods.filter((m) => !seen.has(m.id)), ...remoteMods];
   merged.sort((a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime());
+  knownVisibleModIds.clear();
+  for (const m of merged) knownVisibleModIds.add(m.id);
   return { merged, analytics, localCount: localMods.length, remoteCount: remoteMods.length };
 }
 
@@ -545,8 +947,8 @@ app.get('/api/health', (_req, res) => {
 
 app.get('/api/store/mods', async (req, res) => {
   try {
-    const deviceKey = getOrCreateDeviceKey(req, res);
-    const { merged } = await getMergedMods(deviceKey, false);
+    const deviceTokens = getDeviceTokens(req, res, true);
+    const { merged } = await getMergedMods(deviceTokens, false);
     let totalLoves = 0;
     let totalDownloads = 0;
     for (const m of merged) {
@@ -568,17 +970,30 @@ app.get('/api/store/mods', async (req, res) => {
   }
 });
 
+app.get('/api/events', (req, res) => {
+  attachSseStream(req, res, publicSseClients, MAX_PUBLIC_SSE_CLIENTS);
+});
+
+app.get('/api/mods/:id/counts', (req, res) => {
+  const modId = String(req.params.id || '').trim();
+  if (!modId) return res.status(400).json({ ok: false, error: 'Invalid mod id.' });
+  const loveList = Array.isArray(analyticsState.loves[modId]) ? analyticsState.loves[modId] : [];
+  const dlList = Array.isArray(analyticsState.downloads[modId]) ? analyticsState.downloads[modId] : [];
+  return res.json({
+    ok: true,
+    id: modId,
+    loveCount: loveList.length,
+    downloadCount: dlList.length,
+  });
+});
+
 app.post('/api/store/visit', (req, res) => {
   try {
-    const deviceKey = getOrCreateDeviceKey(req, res);
-    const analytics = loadAnalytics();
-    let counted = false;
-    if (!analytics.visits.includes(deviceKey)) {
-      analytics.visits.push(deviceKey);
-      saveAnalytics(analytics);
-      counted = true;
-    }
-    return res.json({ ok: true, counted });
+    const deviceTokens = getDeviceTokens(req, res, true);
+    const result = recordUniqueDevice(analyticsState.visits, deviceTokens, visitIndex);
+    if (result.changed) scheduleAnalyticsSave();
+    if (result.added) broadcastVisitUpdate();
+    return res.json({ ok: true, counted: result.added });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to record visit.' });
   }
@@ -589,28 +1004,28 @@ app.post('/api/mods/:id/love', async (req, res) => {
     const modId = String(req.params.id || '').trim();
     if (!modId) return res.status(400).json({ ok: false, error: 'Invalid mod id.' });
 
-    const deviceKey = getOrCreateDeviceKey(req, res);
-    const { merged, analytics } = await getMergedMods(deviceKey, false);
-    const target = merged.find((m) => m.id === modId);
-    if (!target) {
-      return res.status(404).json({ ok: false, error: 'Mod not found.' });
+    const deviceTokens = getDeviceTokens(req, res, true);
+    if (!knownVisibleModIds.has(modId)) {
+      const { merged } = await getMergedMods(deviceTokens, false);
+      if (!merged.some((m) => m.id === modId)) {
+        return res.status(404).json({ ok: false, error: 'Mod not found.' });
+      }
     }
 
-    if (!Array.isArray(analytics.loves[modId])) {
-      analytics.loves[modId] = [];
+    if (!Array.isArray(analyticsState.loves[modId])) {
+      analyticsState.loves[modId] = [];
     }
-    let alreadyLoved = true;
-    if (!analytics.loves[modId].includes(deviceKey)) {
-      analytics.loves[modId].push(deviceKey);
-      saveAnalytics(analytics);
-      alreadyLoved = false;
-    }
+    const list = analyticsState.loves[modId];
+    const idxMap = getOrBuildModIndex(loveIndexes, modId, list);
+    const result = recordUniqueDevice(list, deviceTokens, idxMap);
+    if (result.changed) scheduleAnalyticsSave();
+    if (result.added) broadcastCountsUpdate(modId);
     return res.json({
       ok: true,
       id: modId,
-      loveCount: analytics.loves[modId].length,
+      loveCount: result.count,
       lovedByDevice: true,
-      alreadyLoved,
+      alreadyLoved: !result.added,
     });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to record love.' });
@@ -622,27 +1037,28 @@ app.post('/api/mods/:id/download-track', async (req, res) => {
     const modId = String(req.params.id || '').trim();
     if (!modId) return res.status(400).json({ ok: false, error: 'Invalid mod id.' });
 
-    const deviceKey = getOrCreateDeviceKey(req, res);
-    const { merged, analytics } = await getMergedMods(deviceKey, false);
-    const target = merged.find((m) => m.id === modId);
-    if (!target) {
-      return res.status(404).json({ ok: false, error: 'Mod not found.' });
+    const deviceTokens = getDeviceTokens(req, res, true);
+    if (!knownVisibleModIds.has(modId)) {
+      const { merged } = await getMergedMods(deviceTokens, false);
+      if (!merged.some((m) => m.id === modId)) {
+        return res.status(404).json({ ok: false, error: 'Mod not found.' });
+      }
     }
-    if (!Array.isArray(analytics.downloads[modId])) {
-      analytics.downloads[modId] = [];
+
+    if (!Array.isArray(analyticsState.downloads[modId])) {
+      analyticsState.downloads[modId] = [];
     }
-    let alreadyDownloaded = true;
-    if (!analytics.downloads[modId].includes(deviceKey)) {
-      analytics.downloads[modId].push(deviceKey);
-      saveAnalytics(analytics);
-      alreadyDownloaded = false;
-    }
+    const list = analyticsState.downloads[modId];
+    const idxMap = getOrBuildModIndex(downloadIndexes, modId, list);
+    const result = recordUniqueDevice(list, deviceTokens, idxMap);
+    if (result.changed) scheduleAnalyticsSave();
+    if (result.added) broadcastCountsUpdate(modId);
     return res.json({
       ok: true,
       id: modId,
-      downloadCount: analytics.downloads[modId].length,
+      downloadCount: result.count,
       downloadedByDevice: true,
-      alreadyDownloaded,
+      alreadyDownloaded: !result.added,
     });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to track download.' });
@@ -652,8 +1068,7 @@ app.post('/api/mods/:id/download-track', async (req, res) => {
 app.get('/download/:id', async (req, res) => {
   try {
     const modId = String(req.params.id || '').trim();
-    const deviceKey = getOrCreateDeviceKey(req, res);
-    const analytics = loadAnalytics();
+    const deviceTokens = getDeviceTokens(req, res, true);
 
     const localItem = loadLocalIndex().find((f) => f.id === modId);
     if (localItem) {
@@ -661,13 +1076,15 @@ app.get('/download/:id', async (req, res) => {
       if (!fullPath || !fs.existsSync(fullPath)) {
         return res.status(404).send('File missing on disk.');
       }
-      if (!Array.isArray(analytics.downloads[modId])) {
-        analytics.downloads[modId] = [];
+      if (!Array.isArray(analyticsState.downloads[modId])) {
+        analyticsState.downloads[modId] = [];
       }
-      if (!analytics.downloads[modId].includes(deviceKey)) {
-        analytics.downloads[modId].push(deviceKey);
-        saveAnalytics(analytics);
-      }
+      const list = analyticsState.downloads[modId];
+      const idxMap = getOrBuildModIndex(downloadIndexes, modId, list);
+      const result = recordUniqueDevice(list, deviceTokens, idxMap);
+      knownVisibleModIds.add(modId);
+      if (result.changed) scheduleAnalyticsSave();
+      if (result.added) broadcastCountsUpdate(modId);
       return res.download(fullPath, localItem.originalName);
     }
 
@@ -681,13 +1098,15 @@ app.get('/download/:id', async (req, res) => {
       if (!isSafeHref(rawUrl)) {
         return res.status(400).send('Invalid remote download link.');
       }
-      if (!Array.isArray(analytics.downloads[modId])) {
-        analytics.downloads[modId] = [];
+      if (!Array.isArray(analyticsState.downloads[modId])) {
+        analyticsState.downloads[modId] = [];
       }
-      if (!analytics.downloads[modId].includes(deviceKey)) {
-        analytics.downloads[modId].push(deviceKey);
-        saveAnalytics(analytics);
-      }
+      const list = analyticsState.downloads[modId];
+      const idxMap = getOrBuildModIndex(downloadIndexes, modId, list);
+      const result = recordUniqueDevice(list, deviceTokens, idxMap);
+      knownVisibleModIds.add(modId);
+      if (result.changed) scheduleAnalyticsSave();
+      if (result.added) broadcastCountsUpdate(modId);
       return res.redirect(302, rawUrl);
     }
 
@@ -700,8 +1119,8 @@ app.get('/download/:id', async (req, res) => {
 app.get('/share/:id', async (req, res) => {
   try {
     const modId = String(req.params.id || '').trim();
-    const deviceKey = checkExistingDeviceKey(req) || getOrCreateDeviceKey(req, res);
-    const { merged } = await getMergedMods(deviceKey, false);
+    const deviceTokens = getDeviceTokens(req, res, true);
+    const { merged } = await getMergedMods(deviceTokens, false);
     const mod = merged.find((m) => m.id === modId);
     if (!mod) {
       return res.status(404).send('Shared file not found.');
@@ -822,6 +1241,7 @@ app.post('/api/admin/setup', (req, res) => {
   });
 
   const token = createSession(email);
+  setAdminSessionCookie(req, res, token);
   return res.status(201).json({ ok: true, token, email, mode: 'claimed' });
 });
 
@@ -847,6 +1267,7 @@ app.post('/api/admin/login', (req, res) => {
     }
     clearFailedLogin(ip);
     const token = createSession(envCreds.email);
+    setAdminSessionCookie(req, res, token);
     return res.json({ ok: true, token, email: envCreds.email, mode: 'env' });
   }
 
@@ -864,13 +1285,20 @@ app.post('/api/admin/login', (req, res) => {
 
   clearFailedLogin(ip);
   const token = createSession(claimed.email);
+  setAdminSessionCookie(req, res, token);
   return res.json({ ok: true, token, email: claimed.email, mode: 'claimed' });
 });
 
 app.post('/api/admin/logout', (req, res) => {
-  const token = getBearerToken(req);
-  if (token) sessions.delete(token);
-  res.json({ ok: true });
+  const bearer = getBearerToken(req);
+  const cookieToken = getCookieAdminToken(req);
+  if (!bearer && cookieToken && !isSameOriginMutationAllowed(req)) {
+    return res.status(403).json({ ok: false, error: 'Cross-origin request rejected.' });
+  }
+  if (bearer) deleteSessionByToken(bearer);
+  if (cookieToken) deleteSessionByToken(cookieToken);
+  clearAdminSessionCookie(req, res);
+  return res.json({ ok: true });
 });
 
 // ========================
@@ -898,6 +1326,10 @@ app.get('/api/admin/stats', requireAdmin, async (_req, res) => {
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to load admin statistics.' });
   }
+});
+
+app.get('/api/admin/events', requireAdmin, (req, res) => {
+  attachSseStream(req, res, adminSseClients, MAX_ADMIN_SSE_CLIENTS);
 });
 
 app.get('/api/admin/mods', requireAdmin, async (_req, res) => {
@@ -931,7 +1363,11 @@ app.delete('/api/admin/mods/:id', requireAdmin, (req, res) => {
       }
       delete analytics.loves[modId];
       delete analytics.downloads[modId];
+      loveIndexes.delete(modId);
+      downloadIndexes.delete(modId);
+      knownVisibleModIds.delete(modId);
       saveAnalytics(analytics);
+      broadcastCatalogUpdate('delete', modId);
       return res.json({ ok: true, deletedId: modId, scope: 'local' });
     }
 
@@ -940,7 +1376,11 @@ app.delete('/api/admin/mods/:id', requireAdmin, (req, res) => {
       delete analytics.loves[modId];
       delete analytics.downloads[modId];
       delete analytics.remoteMeta[modId];
+      loveIndexes.delete(modId);
+      downloadIndexes.delete(modId);
+      knownVisibleModIds.delete(modId);
       saveAnalytics(analytics);
+      broadcastCatalogUpdate('delete', modId);
     }
     return res.json({ ok: true, deletedId: modId, scope: 'remote_hidden' });
   } catch {
@@ -1058,9 +1498,11 @@ app.post('/api/upload', requireAdmin, upload.array('files', 20), async (req, res
           if (u && u.id) {
             const meta = getFileMeta(idx, u.originalName || files[idx]?.originalname || u.id);
             analytics.remoteMeta[u.id] = meta;
+            knownVisibleModIds.add(String(u.id));
           }
         });
         saveAnalytics(analytics);
+        broadcastCatalogUpdate('upload', j.uploaded[0]?.id || '');
         return res.status(201).json({
           ok: true,
           mode: 'DARKRED_DB_URL',
@@ -1099,8 +1541,10 @@ app.post('/api/upload', requireAdmin, upload.array('files', 20), async (req, res
     };
     index.unshift(item);
     saved.push(item);
+    knownVisibleModIds.add(id);
   }
   saveLocalIndex(index);
+  if (saved.length > 0) broadcastCatalogUpdate('upload', saved[0].id);
   return res.status(201).json({ ok: true, mode: 'LOCAL_FALLBACK', uploaded: saved });
 });
 
@@ -1110,6 +1554,22 @@ app.use((err, _req, res, _next) => {
   }
   return res.status(500).json({ ok: false, error: 'Internal server error.' });
 });
+
+function handleShutdown() {
+  flushAnalyticsSync();
+  for (const res of publicSseClients) {
+    try { res.end(); } catch {}
+  }
+  for (const res of adminSseClients) {
+    try { res.end(); } catch {}
+  }
+  publicSseClients.clear();
+  adminSseClients.clear();
+  process.exit(0);
+}
+
+process.on('SIGINT', handleShutdown);
+process.on('SIGTERM', handleShutdown);
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`${SITE_NAME} running on http://0.0.0.0:${PORT}`);

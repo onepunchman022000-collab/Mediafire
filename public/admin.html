@@ -11,42 +11,43 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <header class="topbar">
+  <header id="admin-topbar" class="topbar" hidden>
     <div class="topbar-inner">
-      <a href="/" class="brand-wordmark">DarkRed <span>MediaFire</span></a>
+      <a href="/" id="admin-home-link" class="brand-wordmark">DarkRed <span>MediaFire</span></a>
       <nav class="nav-links" aria-label="Admin navigation">
-        <a href="/" class="nav-link">Public Store</a>
+        <a href="/" id="admin-public-link" class="nav-link">Public Store</a>
       </nav>
-      <button type="button" id="top-auth-btn" class="topbar-cta" hidden>Sign Out</button>
-      <a href="/" id="top-store-btn" class="topbar-cta">View Store</a>
+      <button type="button" id="top-auth-btn" class="topbar-cta">Sign Out</button>
     </div>
   </header>
 
-  <!-- Auth Gate (Login / One-Time First-Run Setup) -->
-  <section id="auth-gate" class="auth-shell" aria-label="Admin authentication">
+  <!-- Auth Gate (Minimal Full-Page Email & Password Screen) -->
+  <section id="auth-gate" class="auth-shell" aria-label="Admin authentication" hidden>
     <div class="auth-card">
       <h1 id="auth-heading" class="auth-title">Admin Sign In</h1>
-      <p id="auth-subtitle" class="auth-sub">Enter your Render admin email and password to unlock DarkRed MediaFire Vault.</p>
+      <p id="auth-subtitle" class="auth-sub" hidden></p>
 
       <div id="auth-banner" class="banner" role="alert"></div>
 
       <form id="auth-form" novalidate>
         <div class="field">
-          <label class="field-label" for="auth-email">Admin Email</label>
-          <input id="auth-email" class="input" type="email" autocomplete="username" placeholder="admin@example.com" required />
+          <label class="field-label" for="auth-email">Email</label>
+          <input id="auth-email" class="input" type="email" autocomplete="username" placeholder="Email address" required />
         </div>
         <div class="field">
           <label class="field-label" for="auth-password">Password</label>
-          <input id="auth-password" class="input" type="password" autocomplete="current-password" placeholder="Enter password" required />
+          <input id="auth-password" class="input" type="password" autocomplete="current-password" placeholder="Password" required />
         </div>
         <div class="field" id="auth-confirm-wrap" hidden>
           <label class="field-label" for="auth-password-confirm">Confirm Password</label>
           <input id="auth-password-confirm" class="input" type="password" autocomplete="new-password" placeholder="Re-enter password (min 8 chars)" />
         </div>
-        <button id="auth-submit" type="submit" class="btn btn-primary" style="width:100%;">Unlock Admin Panel</button>
+        <button id="auth-submit" type="submit" class="btn btn-primary" style="width:100%;margin-top:8px;">Login Admin Panel</button>
       </form>
 
-      <p id="auth-hint" class="auth-hint">Configure ADMIN_EMAIL and ADMIN_PASSWORD on Render to manage access centrally.</p>
+      <a href="/" class="auth-back-link">Back to Store</a>
+
+      <p id="auth-hint" class="auth-hint" hidden></p>
     </div>
   </section>
 
@@ -59,6 +60,7 @@
       </div>
       <div class="admin-header-actions">
         <span id="admin-email-label" class="mono" style="font-size:12px;color:var(--text-muted);"></span>
+        <a href="/" class="btn btn-secondary">Back to Store</a>
         <button type="button" id="refresh-admin-btn" class="btn btn-secondary">Refresh</button>
         <button type="button" id="signout-btn" class="btn btn-ghost">Sign Out</button>
       </div>

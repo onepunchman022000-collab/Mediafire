@@ -35,6 +35,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html, body {
   margin: 0;
   padding: 0;
@@ -705,16 +709,16 @@ button, input, select, textarea {
 
 /* ================= Admin Auth Gate ================= */
 .auth-shell {
-  min-height: calc(100vh - 70px);
+  min-height: 100vh;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 40px 24px;
+  padding: 24px;
 }
 
 .auth-card {
   width: 100%;
-  max-width: 440px;
+  max-width: 420px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-outer);
@@ -722,11 +726,15 @@ button, input, select, textarea {
 }
 
 .auth-title {
-  margin: 0 0 6px;
+  margin: 0 0 24px;
   font-family: var(--font-display);
   font-size: 24px;
   font-weight: 800;
   letter-spacing: -0.02em;
+}
+
+.auth-title.has-sub {
+  margin-bottom: 6px;
 }
 
 .auth-sub {
@@ -753,6 +761,24 @@ button, input, select, textarea {
   border-top: 1px solid var(--border);
   font-size: 12px;
   color: var(--text-dim);
+}
+
+.auth-back-link {
+  display: block;
+  width: 100%;
+  text-align: center;
+  margin-top: 14px;
+  padding: 10px 14px;
+  border-radius: var(--radius-control);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-muted);
+  transition: color 150ms var(--ease), background-color 150ms var(--ease);
+}
+
+.auth-back-link:hover {
+  color: var(--text);
+  background: var(--surface-elevated);
 }
 
 /* ================= Admin Dashboard ================= */
@@ -1337,5 +1363,27 @@ button, input, select, textarea {
   .panel,
   .share-card {
     padding: 20px;
+  }
+}
+
+@keyframes countPulse {
+  0% {
+    color: var(--accent);
+    transform: scale(1.08);
+  }
+  100% {
+    color: inherit;
+    transform: scale(1);
+  }
+}
+
+.count-pulse {
+  display: inline-block;
+  animation: countPulse 420ms var(--ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .count-pulse {
+    animation: none;
   }
 }
