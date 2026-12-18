@@ -30,9 +30,23 @@
   const feedbackEl = document.getElementById('share-feedback');
   const shareCoverImg = document.getElementById('share-cover-img');
   if (shareCoverImg) {
+    const syncShareAspect = () => {
+      const wrap = shareCoverImg.closest('.share-cover-wrap');
+      if (wrap && !wrap.style.aspectRatio && shareCoverImg.naturalWidth > 0 && shareCoverImg.naturalHeight > 0) {
+        wrap.style.aspectRatio = shareCoverImg.naturalWidth + ' / ' + shareCoverImg.naturalHeight;
+      }
+    };
+    if (shareCoverImg.complete && shareCoverImg.naturalWidth > 0) {
+      syncShareAspect();
+    } else {
+      shareCoverImg.addEventListener('load', syncShareAspect);
+    }
     shareCoverImg.addEventListener('error', () => {
       const wrap = shareCoverImg.closest('.share-cover-wrap');
-      if (wrap) wrap.hidden = true;
+      if (wrap) {
+        wrap.style.aspectRatio = '';
+        wrap.hidden = true;
+      }
       const card = shareCoverImg.closest('.share-card');
       if (card) card.classList.remove('has-cover');
     });

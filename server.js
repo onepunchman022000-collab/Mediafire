@@ -487,6 +487,84 @@ function resolveSafeCoverPath(fileName) {
   return resolved;
 }
 
+const coverDimensionsCache = new Map();
+
+function sanitizeDimension(val) {
+  const n = Math.round(Number(val));
+  return Number.isFinite(n) && n >= 1 && n <= 20000 ? n : 0;
+}
+
+function extractImageDimensions(buffer, mime) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 10) return { width: 0, height: 0 };
+  try {
+    if (mime === 'image/png' && buffer.length >= 24) {
+      const width = buffer.readUInt32BE(16);
+      const height = buffer.readUInt32BE(20);
+      return { width: sanitizeDimension(width), height: sanitizeDimension(height) };
+    }
+    if (mime === 'image/gif' && buffer.length >= 10) {
+      const width = buffer.readUInt16LE(6);
+      const height = buffer.readUInt16LE(8);
+      return { width: sanitizeDimension(width), height: sanitizeDimension(height) };
+    }
+    if (mime === 'image/jpeg') {
+      let offset = 2;
+      while (offset + 4 < buffer.length) {
+        if (buffer[offset] !== 0xff) {
+          offset += 1;
+          continue;
+        }
+        while (offset < buffer.length && buffer[offset] === 0xff) offset += 1;
+        if (offset >= buffer.length) break;
+        const marker = buffer[offset];
+        offset += 1;
+        if (marker === 0xd9 || marker === 0xda) break;
+        if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+        if (offset + 2 > buffer.length) break;
+        const segLen = buffer.readUInt16BE(offset);
+        if (segLen < 2 || offset + segLen > buffer.length) break;
+        if (
+          marker >= 0xc0 && marker <= 0xcf &&
+          marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc &&
+          segLen >= 7
+        ) {
+          const height = buffer.readUInt16BE(offset + 3);
+          const width = buffer.readUInt16BE(offset + 5);
+          return { width: sanitizeDimension(width), height: sanitizeDimension(height) };
+        }
+        offset += segLen;
+      }
+      return { width: 0, height: 0 };
+    }
+    if (mime === 'image/webp' && buffer.length >= 25) {
+      const chunk = buffer.toString('ascii', 12, 16);
+      if (chunk === 'VP8X' && buffer.length >= 30) {
+        const width = 1 + buffer.readUIntLE(24, 3);
+        const height = 1 + buffer.readUIntLE(27, 3);
+        return { width: sanitizeDimension(width), height: sanitizeDimension(height) };
+      }
+      if (chunk === 'VP8 ' && buffer.length >= 30) {
+        if (buffer[23] === 0x9d && buffer[24] === 0x01 && buffer[25] === 0x2a) {
+          const width = buffer.readUInt16LE(26) & 0x3fff;
+          const height = buffer.readUInt16LE(28) & 0x3fff;
+          return { width: sanitizeDimension(width), height: sanitizeDimension(height) };
+        }
+      }
+      if (chunk === 'VP8L' && buffer.length >= 25) {
+        if (buffer[20] === 0x2f) {
+          const bits = buffer.readUInt32LE(21);
+          const width = 1 + (bits & 0x3fff);
+          const height = 1 + ((bits >> 14) & 0x3fff);
+          return { width: sanitizeDimension(width), height: sanitizeDimension(height) };
+        }
+      }
+    }
+  } catch {
+    return { width: 0, height: 0 };
+  }
+  return { width: 0, height: 0 };
+}
+
 function saveCoverBuffer(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
     return { ok: false, error: 'Empty image file.' };
@@ -498,14 +576,19 @@ function saveCoverBuffer(buffer) {
   if (!fmt) {
     return { ok: false, error: 'Cover photo must be a valid PNG, JPG, WebP, or GIF image.' };
   }
+  const dims = extractImageDimensions(buffer, fmt.mime);
   const fileName = `cover-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.${fmt.ext}`;
   const target = resolveSafeCoverPath(fileName);
   if (!target) return { ok: false, error: 'Could not save cover photo.' };
   fs.writeFileSync(target, buffer);
-  return { ok: true, fileName, mime: fmt.mime };
+  if (dims.width > 0 && dims.height > 0) {
+    coverDimensionsCache.set(fileName, dims);
+  }
+  return { ok: true, fileName, mime: fmt.mime, width: dims.width, height: dims.height };
 }
 
 function unlinkCoverSafely(fileName) {
+  coverDimensionsCache.delete(fileName);
   const safe = resolveSafeCoverPath(fileName);
   if (safe && fs.existsSync(safe)) {
     try {
@@ -517,9 +600,39 @@ function unlinkCoverSafely(fileName) {
 }
 
 function buildCoverUrl(fileName) {
-  return resolveSafeCoverPath(fileName) && fs.existsSync(resolveSafeCoverPath(fileName))
+  const safe = resolveSafeCoverPath(fileName);
+  return safe && fs.existsSync(safe)
     ? '/covers/' + encodeURIComponent(fileName)
     : '';
+}
+
+function getCoverInfo(fileName, storedWidth, storedHeight) {
+  const safe = resolveSafeCoverPath(fileName);
+  if (!safe || !fs.existsSync(safe)) {
+    return { url: '', width: 0, height: 0 };
+  }
+  let width = sanitizeDimension(storedWidth);
+  let height = sanitizeDimension(storedHeight);
+  if (!width || !height) {
+    const cached = coverDimensionsCache.get(fileName);
+    if (cached) {
+      width = cached.width;
+      height = cached.height;
+    } else {
+      try {
+        const buf = fs.readFileSync(safe);
+        const fmt = detectImageFormat(buf);
+        const parsed = fmt ? extractImageDimensions(buf, fmt.mime) : { width: 0, height: 0 };
+        coverDimensionsCache.set(fileName, parsed);
+        width = parsed.width;
+        height = parsed.height;
+      } catch {
+        width = 0;
+        height = 0;
+      }
+    }
+  }
+  return { url: '/covers/' + encodeURIComponent(fileName), width, height };
 }
 
 function isPrivateIpAddress(ip) {
@@ -927,6 +1040,7 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
         ? remoteDownloadPath
         : o._safeBase + remoteDownloadPath;
       const safeVideo = cleanYouTubeUrl(overlay.videoUrl);
+      const cover = getCoverInfo(overlay.photoFileName, overlay.photoWidth, overlay.photoHeight);
       const baseRecord = {
         id: String(o.id),
         title: cleanDisplayTitle(overlay.title, o.originalName),
@@ -936,7 +1050,9 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
         description: cleanDescription(overlay.description),
         owner: cleanOwner(overlay.owner),
         videoUrl: safeVideo.valid ? safeVideo.url : '',
-        photoUrl: buildCoverUrl(overlay.photoFileName),
+        photoUrl: cover.url,
+        photoWidth: cover.width,
+        photoHeight: cover.height,
         sizeBytes: Number(o.sizeBytes) || 0,
         uploadedAt: o.uploadedAt || new Date().toISOString(),
         storage: 'DARKRED_DB_URL',
@@ -959,6 +1075,7 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
     const loveList = Array.isArray(analytics.loves[f.id]) ? analytics.loves[f.id] : [];
     const dlList = Array.isArray(analytics.downloads[f.id]) ? analytics.downloads[f.id] : [];
     const safeVideo = cleanYouTubeUrl(f.videoUrl);
+    const cover = getCoverInfo(f.photoFileName, f.photoWidth, f.photoHeight);
     const baseRecord = {
       id: String(f.id),
       title: cleanDisplayTitle(f.title, f.originalName),
@@ -968,7 +1085,9 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
       description: cleanDescription(f.description),
       owner: cleanOwner(f.owner),
       videoUrl: safeVideo.valid ? safeVideo.url : '',
-      photoUrl: buildCoverUrl(f.photoFileName),
+      photoUrl: cover.url,
+      photoWidth: cover.width,
+      photoHeight: cover.height,
       sizeBytes: Number(f.sizeBytes) || 0,
       uploadedAt: f.uploadedAt || new Date().toISOString(),
       storage: 'LOCAL_FALLBACK',
@@ -1273,6 +1392,9 @@ app.get('/share/:id', async (req, res) => {
     const loveLabel = mod.lovedByDevice ? 'Loved' : 'Love';
     const hasPhoto = Boolean(mod.photoUrl);
     const hasVideo = Boolean(mod.videoUrl && isSafeHref(mod.videoUrl));
+    const coverAspectAttr = mod.photoWidth > 0 && mod.photoHeight > 0
+      ? ` style="aspect-ratio:${Math.round(mod.photoWidth)} / ${Math.round(mod.photoHeight)};"`
+      : '';
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     return res.send(`<!doctype html>
@@ -1290,7 +1412,7 @@ app.get('/share/:id', async (req, res) => {
   <main class="share-shell">
     <a class="share-back" href="/">Back to ${escapeHtml(SITE_NAME)} Store</a>
     <article class="share-card${hasPhoto ? ' has-cover' : ''}">
-      ${hasPhoto ? `<div class="share-cover-wrap"><img id="share-cover-img" class="share-cover-img" src="${escapeHtml(mod.photoUrl)}" alt="${escapeHtml(mod.title)}" referrerpolicy="no-referrer" /><div class="mod-art-scrim"></div><span class="share-cover-kicker mono">${escapeHtml(catLabel)} · v${escapeHtml(mod.version)}</span></div>` : ''}
+      ${hasPhoto ? `<div class="share-cover-wrap"${coverAspectAttr}><img id="share-cover-img" class="share-cover-img" src="${escapeHtml(mod.photoUrl)}" alt="${escapeHtml(mod.title)}" referrerpolicy="no-referrer" /><div class="mod-art-scrim"></div><span class="share-cover-kicker mono">${escapeHtml(catLabel)} · v${escapeHtml(mod.version)}</span></div>` : ''}
       <div class="share-card-inner">
         ${!hasPhoto ? `<div class="share-icon share-icon-${escapeHtml(mod.category)}">${escapeHtml(catLabel)}</div>` : ''}
         <h1 class="share-title">${escapeHtml(mod.title)}</h1>
@@ -1503,12 +1625,16 @@ app.put('/api/admin/mods/:id', requireAdmin, upload.single('photo'), (req, res) 
 
     const removePhoto = String(req.body?.removePhoto || '').toLowerCase() === 'true';
     let newPhotoFileName = '';
+    let newPhotoWidth = 0;
+    let newPhotoHeight = 0;
     if (req.file) {
       const savedPhoto = saveCoverBuffer(req.file.buffer);
       if (!savedPhoto.ok) {
         return res.status(400).json({ ok: false, error: savedPhoto.error });
       }
       newPhotoFileName = savedPhoto.fileName;
+      newPhotoWidth = savedPhoto.width;
+      newPhotoHeight = savedPhoto.height;
     }
 
     const index = loadLocalIndex();
@@ -1517,6 +1643,8 @@ app.put('/api/admin/mods/:id', requireAdmin, upload.single('photo'), (req, res) 
       const existing = index[itemIdx];
       const oldPhoto = existing.photoFileName || '';
       const nextPhoto = newPhotoFileName ? newPhotoFileName : (removePhoto ? '' : oldPhoto);
+      const nextWidth = newPhotoFileName ? newPhotoWidth : (removePhoto ? 0 : sanitizeDimension(existing.photoWidth));
+      const nextHeight = newPhotoFileName ? newPhotoHeight : (removePhoto ? 0 : sanitizeDimension(existing.photoHeight));
 
       existing.title = cleanDisplayTitle(req.body?.title, existing.originalName);
       existing.version = cleanVersion(req.body?.version);
@@ -1525,15 +1653,20 @@ app.put('/api/admin/mods/:id', requireAdmin, upload.single('photo'), (req, res) 
       existing.owner = cleanOwner(req.body?.owner);
       existing.videoUrl = videoCheck.url;
       existing.photoFileName = nextPhoto;
+      existing.photoWidth = nextWidth;
+      existing.photoHeight = nextHeight;
 
       saveLocalIndex(index);
       if (oldPhoto && oldPhoto !== nextPhoto) unlinkCoverSafely(oldPhoto);
       broadcastCatalogUpdate('edit', modId);
+      const cover = getCoverInfo(nextPhoto, nextWidth, nextHeight);
       return res.json({
         ok: true,
         id: modId,
         scope: 'local',
-        photoUrl: buildCoverUrl(nextPhoto),
+        photoUrl: cover.url,
+        photoWidth: cover.width,
+        photoHeight: cover.height,
       });
     }
 
@@ -1541,6 +1674,8 @@ app.put('/api/admin/mods/:id', requireAdmin, upload.single('photo'), (req, res) 
     const existingOverlay = analytics.remoteMeta[modId] || {};
     const oldPhoto = existingOverlay.photoFileName || '';
     const nextPhoto = newPhotoFileName ? newPhotoFileName : (removePhoto ? '' : oldPhoto);
+    const nextWidth = newPhotoFileName ? newPhotoWidth : (removePhoto ? 0 : sanitizeDimension(existingOverlay.photoWidth));
+    const nextHeight = newPhotoFileName ? newPhotoHeight : (removePhoto ? 0 : sanitizeDimension(existingOverlay.photoHeight));
 
     analytics.remoteMeta[modId] = {
       title: String(req.body?.title || existingOverlay.title || '').trim().slice(0, 120),
@@ -1552,15 +1687,20 @@ app.put('/api/admin/mods/:id', requireAdmin, upload.single('photo'), (req, res) 
       owner: cleanOwner(req.body?.owner ?? existingOverlay.owner),
       videoUrl: videoCheck.url,
       photoFileName: nextPhoto,
+      photoWidth: nextWidth,
+      photoHeight: nextHeight,
     };
     saveAnalytics(analytics);
     if (oldPhoto && oldPhoto !== nextPhoto) unlinkCoverSafely(oldPhoto);
     broadcastCatalogUpdate('edit', modId);
+    const cover = getCoverInfo(nextPhoto, nextWidth, nextHeight);
     return res.json({
       ok: true,
       id: modId,
       scope: 'remote',
-      photoUrl: buildCoverUrl(nextPhoto),
+      photoUrl: cover.url,
+      photoWidth: cover.width,
+      photoHeight: cover.height,
     });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to update release.' });
@@ -1716,7 +1856,7 @@ app.post(
 
     // Validate & store any attached cover photos
     const savedCoverNames = [];
-    const photoNameByIdx = new Map();
+    const photoMetaByIdx = new Map();
     for (let idx = 0; idx < files.length; idx += 1) {
       const raw = itemsMeta[idx] && typeof itemsMeta[idx] === 'object' ? itemsMeta[idx] : {};
       const pIdx = Number.isInteger(raw.photoIndex) ? raw.photoIndex : -1;
@@ -1727,7 +1867,7 @@ app.post(
           return res.status(400).json({ ok: false, error: saved.error });
         }
         savedCoverNames.push(saved.fileName);
-        photoNameByIdx.set(idx, saved.fileName);
+        photoMetaByIdx.set(idx, { fileName: saved.fileName, width: saved.width, height: saved.height });
       }
     }
 
@@ -1740,6 +1880,7 @@ app.post(
       const rawOwner = typeof raw.owner === 'string' ? raw.owner : fallbackOwner;
       const rawVideo = typeof raw.videoUrl === 'string' ? raw.videoUrl : fallbackVideo;
       const videoCheck = cleanYouTubeUrl(rawVideo);
+      const pm = photoMetaByIdx.get(idx) || { fileName: '', width: 0, height: 0 };
       return {
         title: cleanDisplayTitle(rawTitle || (files.length === 1 ? fallbackTitle : ''), originalName),
         category: detectCategory(originalName, rawCat),
@@ -1747,7 +1888,9 @@ app.post(
         description: cleanDescription(rawDesc),
         owner: cleanOwner(rawOwner),
         videoUrl: videoCheck.valid ? videoCheck.url : '',
-        photoFileName: photoNameByIdx.get(idx) || '',
+        photoFileName: pm.fileName,
+        photoWidth: pm.width,
+        photoHeight: pm.height,
       };
     };
 
@@ -1815,6 +1958,8 @@ app.post(
         owner: meta.owner,
         videoUrl: meta.videoUrl,
         photoFileName: meta.photoFileName,
+        photoWidth: meta.photoWidth,
+        photoHeight: meta.photoHeight,
         sizeBytes: f.size,
         sha256: sha256Hex(f.buffer),
         uploadedAt: new Date().toISOString(),

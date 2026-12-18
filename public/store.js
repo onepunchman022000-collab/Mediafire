@@ -271,6 +271,11 @@
     glyph.appendChild(fileGlyphIcon(mod.category));
 
     if (hasPhoto) {
+      const pw = Math.round(Number(mod.photoWidth) || 0);
+      const ph = Math.round(Number(mod.photoHeight) || 0);
+      if (pw > 0 && ph > 0) {
+        art.style.aspectRatio = pw + ' / ' + ph;
+      }
       const img = document.createElement('img');
       img.className = 'mod-art-img';
       img.src = mod.photoUrl;
@@ -280,10 +285,16 @@
       const scrim = document.createElement('div');
       scrim.className = 'mod-art-scrim';
       glyph.hidden = true;
+      img.addEventListener('load', () => {
+        if (!art.style.aspectRatio && img.naturalWidth > 0 && img.naturalHeight > 0) {
+          art.style.aspectRatio = img.naturalWidth + ' / ' + img.naturalHeight;
+        }
+      });
       img.addEventListener('error', () => {
         img.remove();
         scrim.remove();
         art.classList.remove('has-photo');
+        art.style.aspectRatio = '';
         glyph.hidden = false;
       });
       art.appendChild(img);

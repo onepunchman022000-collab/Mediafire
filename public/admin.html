@@ -270,8 +270,9 @@
             <div class="photo-field-actions">
               <input id="edit-photo-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
               <button type="button" id="edit-pick-photo-btn" class="btn btn-secondary" style="min-height:38px;padding:6px 12px;">Choose Photo</button>
+              <button type="button" id="edit-crop-photo-btn" class="btn btn-secondary" style="min-height:38px;padding:6px 12px;" hidden>Edit Photo</button>
               <button type="button" id="edit-remove-photo-btn" class="btn btn-danger" style="min-height:38px;padding:6px 12px;" hidden>Remove Photo</button>
-              <span class="photo-hint">PNG, JPG, WebP, or GIF (max 8 MB)</span>
+              <span id="edit-photo-hint" class="photo-hint">PNG, JPG, WebP, or GIF (max 8 MB)</span>
             </div>
           </div>
         </div>
@@ -284,7 +285,74 @@
     </div>
   </div>
 
+  <!-- Interactive Photo Crop & Edit Studio Modal -->
+  <div id="crop-modal" class="crop-backdrop" hidden>
+    <div class="crop-dialog" role="dialog" aria-modal="true" aria-labelledby="crop-modal-title">
+      <div class="crop-header">
+        <div class="crop-title-group">
+          <h2 id="crop-modal-title" class="crop-title">Edit Photo</h2>
+          <span id="crop-dims-label" class="crop-dims mono tabular">0 × 0 px</span>
+        </div>
+        <button type="button" id="crop-close-x" class="btn btn-ghost crop-close-btn" aria-label="Close crop editor">Close</button>
+      </div>
+
+      <div class="crop-zoom-bar" aria-label="Zoom controls">
+        <button type="button" id="crop-zoom-out" class="crop-zoom-btn" aria-label="Zoom out">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+        </button>
+        <input id="crop-zoom-slider" class="crop-zoom-slider" type="range" min="100" max="300" step="5" value="100" aria-label="Zoom level" />
+        <button type="button" id="crop-zoom-in" class="crop-zoom-btn" aria-label="Zoom in">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+        </button>
+        <span id="crop-zoom-value" class="crop-zoom-value mono tabular">100%</span>
+      </div>
+
+      <div id="crop-error" class="banner" role="alert"></div>
+
+      <div id="crop-stage" class="crop-stage">
+        <canvas id="crop-canvas" class="crop-canvas" aria-label="Interactive photo crop canvas"></canvas>
+      </div>
+
+      <div class="crop-controls">
+        <div id="crop-presets" class="crop-presets" aria-label="Aspect ratio presets"></div>
+
+        <div class="crop-tool-row" aria-label="Transform tools">
+          <button type="button" id="crop-rot-left" class="crop-tool-btn" title="Rotate Left 90°" aria-label="Rotate left 90 degrees">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+            <span>Left</span>
+          </button>
+          <button type="button" id="crop-rot-right" class="crop-tool-btn" title="Rotate Right 90°" aria-label="Rotate right 90 degrees">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
+            <span>Right</span>
+          </button>
+          <button type="button" id="crop-fit-btn" class="crop-tool-btn" title="Fit Full Image" aria-label="Fit full image">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+            <span>Fit</span>
+          </button>
+          <button type="button" id="crop-lock-btn" class="crop-tool-btn" title="Lock Aspect Ratio" aria-label="Lock aspect ratio" aria-pressed="false">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            <span>Lock</span>
+          </button>
+          <button type="button" id="crop-flip-h" class="crop-tool-btn" title="Flip Horizontal" aria-label="Flip horizontal">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v18"/><polygon points="8 7 3 12 8 17 8 7"/><polygon points="16 7 21 12 16 17 16 7"/></svg>
+            <span>Flip H</span>
+          </button>
+          <button type="button" id="crop-flip-v" class="crop-tool-btn" title="Flip Vertical" aria-label="Flip vertical">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h18"/><polygon points="7 8 12 3 17 8 7 8"/><polygon points="7 16 12 21 17 16 7 16"/></svg>
+            <span>Flip V</span>
+          </button>
+        </div>
+
+        <div class="crop-action-row">
+          <button type="button" id="crop-cancel-btn" class="btn btn-ghost">Cancel</button>
+          <button type="button" id="crop-apply-btn" class="btn btn-primary">Apply</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/cropper.js"></script>
   <script src="/admin.js"></script>
 </body>
 </html>

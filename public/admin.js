@@ -15,8 +15,13 @@
   let editState = {
     modId: '',
     photoFile: null,
+    originalPhotoFile: null,
     previewUrl: '',
     existingPhotoUrl: '',
+    existingPhotoWidth: 0,
+    existingPhotoHeight: 0,
+    photoWidth: 0,
+    photoHeight: 0,
     removePhoto: false,
   };
   const MAX_STAGED_FILES = 20;
@@ -267,6 +272,9 @@
     isUploading = false;
     adminToken = '';
     adminMods = [];
+    if (window.DarkRedCropper && window.DarkRedCropper.close) {
+      window.DarkRedCropper.close();
+    }
     closeEditModal();
     clearStagedFiles();
     pendingDeleteId = '';
@@ -583,10 +591,12 @@
     const pickBtn = document.getElementById('pick-file-btn');
     const sampleApkBtn = document.getElementById('sample-apk-btn');
     const sampleZipBtn = document.getElementById('sample-zip-btn');
+    const sampleLuaBtn = document.getElementById('sample-lua-btn');
 
     if (pickBtn) pickBtn.disabled = isUploading;
     if (sampleApkBtn) sampleApkBtn.disabled = isUploading;
     if (sampleZipBtn) sampleZipBtn.disabled = isUploading;
+    if (sampleLuaBtn) sampleLuaBtn.disabled = isUploading;
 
     if (!wrap || !list) return;
     if (stagedFiles.length === 0) {
@@ -827,10 +837,32 @@
           photoInput.value = '';
           return;
         }
-        revokeUrlSafe(item.photoPreviewUrl);
-        item.photoFile = picked;
-        item.photoPreviewUrl = URL.createObjectURL(picked);
-        renderStagedQueue();
+        photoInput.value = '';
+        if (window.DarkRedCropper) {
+          window.DarkRedCropper.open({
+            source: picked,
+            fileName: picked.name,
+            mime: picked.type,
+            onApply: (result) => {
+              revokeUrlSafe(item.photoPreviewUrl);
+              item.originalPhotoFile = picked;
+              item.photoFile = result.file;
+              item.photoPreviewUrl = result.previewUrl;
+              item.photoWidth = result.width;
+              item.photoHeight = result.height;
+              renderStagedQueue();
+            },
+            onError: (msg) => showToast(msg, 'err'),
+          });
+        } else {
+          revokeUrlSafe(item.photoPreviewUrl);
+          item.originalPhotoFile = picked;
+          item.photoFile = picked;
+          item.photoPreviewUrl = URL.createObjectURL(picked);
+          item.photoWidth = 0;
+          item.photoHeight = 0;
+          renderStagedQueue();
+        }
       });
 
       const pickPhotoBtn = document.createElement('button');
@@ -846,6 +878,33 @@
       photoActions.appendChild(pickPhotoBtn);
 
       if (item.photoFile) {
+        const cropPhotoBtn = document.createElement('button');
+        cropPhotoBtn.type = 'button';
+        cropPhotoBtn.className = 'btn btn-secondary';
+        cropPhotoBtn.style.minHeight = '36px';
+        cropPhotoBtn.style.padding = '6px 12px';
+        cropPhotoBtn.textContent = 'Edit Photo';
+        cropPhotoBtn.disabled = isUploading;
+        cropPhotoBtn.addEventListener('click', () => {
+          const src = item.originalPhotoFile || item.photoFile;
+          if (!src || !window.DarkRedCropper) return;
+          window.DarkRedCropper.open({
+            source: src,
+            fileName: src.name,
+            mime: src.type,
+            onApply: (result) => {
+              revokeUrlSafe(item.photoPreviewUrl);
+              item.photoFile = result.file;
+              item.photoPreviewUrl = result.previewUrl;
+              item.photoWidth = result.width;
+              item.photoHeight = result.height;
+              renderStagedQueue();
+            },
+            onError: (msg) => showToast(msg, 'err'),
+          });
+        });
+        photoActions.appendChild(cropPhotoBtn);
+
         const rmPhotoBtn = document.createElement('button');
         rmPhotoBtn.type = 'button';
         rmPhotoBtn.className = 'btn btn-danger';
@@ -856,7 +915,10 @@
         rmPhotoBtn.addEventListener('click', () => {
           revokeUrlSafe(item.photoPreviewUrl);
           item.photoFile = null;
+          item.originalPhotoFile = null;
           item.photoPreviewUrl = '';
+          item.photoWidth = 0;
+          item.photoHeight = 0;
           renderStagedQueue();
         });
         photoActions.appendChild(rmPhotoBtn);
@@ -864,7 +926,14 @@
 
       const photoHint = document.createElement('span');
       photoHint.className = 'photo-hint';
-      photoHint.textContent = item.photoFile ? item.photoFile.name : 'PNG, JPG, WebP, or GIF (optional, max 8 MB)';
+      if (item.photoFile) {
+        const dimText = item.photoWidth > 0 && item.photoHeight > 0
+          ? ' · ' + item.photoWidth + ' × ' + item.photoHeight + ' px'
+          : '';
+        photoHint.textContent = item.photoFile.name + dimText;
+      } else {
+        photoHint.textContent = 'PNG, JPG, WebP, or GIF (optional, max 8 MB)';
+      }
       photoActions.appendChild(photoHint);
 
       photoRow.appendChild(previewBox);
@@ -901,7 +970,10 @@
         owner: '',
         videoUrl: '',
         photoFile: null,
+        originalPhotoFile: null,
         photoPreviewUrl: '',
+        photoWidth: 0,
+        photoHeight: 0,
       });
       added += 1;
     }
@@ -1236,17 +1308,28 @@
     const img = document.getElementById('edit-photo-preview');
     const empty = document.getElementById('edit-photo-empty');
     const rmBtn = document.getElementById('edit-remove-photo-btn');
+    const cropBtn = document.getElementById('edit-crop-photo-btn');
+    const hint = document.getElementById('edit-photo-hint');
     const activeSrc = editState.previewUrl || (!editState.removePhoto ? editState.existingPhotoUrl : '');
     if (activeSrc) {
       img.src = activeSrc;
       img.hidden = false;
       empty.hidden = true;
       rmBtn.hidden = false;
+      if (cropBtn) cropBtn.hidden = false;
+      if (hint) {
+        const w = editState.photoFile ? editState.photoWidth : editState.existingPhotoWidth;
+        const h = editState.photoFile ? editState.photoHeight : editState.existingPhotoHeight;
+        const dimText = w > 0 && h > 0 ? ' · ' + w + ' × ' + h + ' px' : '';
+        hint.textContent = (editState.photoFile ? editState.photoFile.name : 'Current cover photo') + dimText;
+      }
     } else {
       img.removeAttribute('src');
       img.hidden = true;
       empty.hidden = false;
       rmBtn.hidden = true;
+      if (cropBtn) cropBtn.hidden = true;
+      if (hint) hint.textContent = 'PNG, JPG, WebP, or GIF (max 8 MB)';
     }
   }
 
@@ -1255,8 +1338,13 @@
     editState = {
       modId: mod.id,
       photoFile: null,
+      originalPhotoFile: null,
       previewUrl: '',
       existingPhotoUrl: mod.photoUrl || '',
+      existingPhotoWidth: Number(mod.photoWidth) || 0,
+      existingPhotoHeight: Number(mod.photoHeight) || 0,
+      photoWidth: 0,
+      photoHeight: 0,
       removePhoto: false,
     };
     document.getElementById('edit-modal-file').textContent = mod.originalName || mod.id;
@@ -1278,8 +1366,13 @@
     editState = {
       modId: '',
       photoFile: null,
+      originalPhotoFile: null,
       previewUrl: '',
       existingPhotoUrl: '',
+      existingPhotoWidth: 0,
+      existingPhotoHeight: 0,
+      photoWidth: 0,
+      photoHeight: 0,
       removePhoto: false,
     };
     const modal = document.getElementById('edit-modal');
@@ -1392,24 +1485,74 @@
       e.target.value = '';
       return;
     }
-    revokeUrlSafe(editState.previewUrl);
-    editState.photoFile = picked;
-    editState.previewUrl = URL.createObjectURL(picked);
-    editState.removePhoto = false;
+    e.target.value = '';
     setBanner('edit-banner', '', '');
-    updateEditPhotoPreview();
+    if (window.DarkRedCropper) {
+      window.DarkRedCropper.open({
+        source: picked,
+        fileName: picked.name,
+        mime: picked.type,
+        onApply: (result) => {
+          revokeUrlSafe(editState.previewUrl);
+          editState.originalPhotoFile = picked;
+          editState.photoFile = result.file;
+          editState.previewUrl = result.previewUrl;
+          editState.photoWidth = result.width;
+          editState.photoHeight = result.height;
+          editState.removePhoto = false;
+          updateEditPhotoPreview();
+        },
+        onError: (msg) => setBanner('edit-banner', msg, 'err'),
+      });
+    } else {
+      revokeUrlSafe(editState.previewUrl);
+      editState.originalPhotoFile = picked;
+      editState.photoFile = picked;
+      editState.previewUrl = URL.createObjectURL(picked);
+      editState.photoWidth = 0;
+      editState.photoHeight = 0;
+      editState.removePhoto = false;
+      updateEditPhotoPreview();
+    }
+  });
+  document.getElementById('edit-crop-photo-btn').addEventListener('click', () => {
+    const src = editState.originalPhotoFile || editState.photoFile || (!editState.removePhoto ? editState.existingPhotoUrl : '');
+    if (!src || !window.DarkRedCropper) return;
+    const isFile = src instanceof File;
+    setBanner('edit-banner', '', '');
+    window.DarkRedCropper.open({
+      source: src,
+      fileName: isFile ? src.name : 'cover.jpg',
+      mime: isFile ? src.type : (/\.png(\?|$)/i.test(String(src)) ? 'image/png' : 'image/jpeg'),
+      onApply: (result) => {
+        revokeUrlSafe(editState.previewUrl);
+        editState.photoFile = result.file;
+        editState.previewUrl = result.previewUrl;
+        editState.photoWidth = result.width;
+        editState.photoHeight = result.height;
+        editState.removePhoto = false;
+        updateEditPhotoPreview();
+      },
+      onError: (msg) => setBanner('edit-banner', msg, 'err'),
+    });
   });
   document.getElementById('edit-remove-photo-btn').addEventListener('click', () => {
     revokeUrlSafe(editState.previewUrl);
     editState.photoFile = null;
+    editState.originalPhotoFile = null;
     editState.previewUrl = '';
+    editState.photoWidth = 0;
+    editState.photoHeight = 0;
     editState.removePhoto = true;
     document.getElementById('edit-photo-input').value = '';
     updateEditPhotoPreview();
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !document.getElementById('edit-modal').hidden) {
-      closeEditModal();
+    if (e.key === 'Escape') {
+      if (window.DarkRedCropper && window.DarkRedCropper.isOpen()) return;
+      if (!document.getElementById('edit-modal').hidden) {
+        closeEditModal();
+      }
     }
   });
 
