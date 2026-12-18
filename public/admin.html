@@ -97,18 +97,19 @@
       <section class="panel" aria-label="Upload new release">
         <div class="panel-head">
           <div>
-            <h2 class="panel-title">Upload Mod, APK or ZIP</h2>
-            <p class="panel-sub">Select files to edit Name, Version, Category, and Description before uploading to the Store.</p>
+            <h2 class="panel-title">Upload Mod, APK, ZIP or LUA</h2>
+            <p class="panel-sub">Select files to edit Name, Version, Category, Owner, YouTube Link, Description, and Cover Photo before uploading.</p>
           </div>
         </div>
 
         <div id="dropzone" class="dropzone" style="margin-top:0;">
-          <div>Drop .apk, .xapk, .zip, or mod files here to stage them for editing.</div>
+          <div>Drop .apk, .xapk, .zip, .lua, or mod files here to stage them for editing.</div>
           <div class="dropzone-actions">
             <button type="button" id="pick-file-btn" class="btn btn-primary">Select Files</button>
             <button type="button" id="sample-apk-btn" class="btn btn-secondary">Stage Sample .apk</button>
             <button type="button" id="sample-zip-btn" class="btn btn-secondary">Stage Sample .zip</button>
-            <input id="file-picker" type="file" multiple accept=".apk,.xapk,.zip,*/*" hidden />
+            <button type="button" id="sample-lua-btn" class="btn btn-secondary">Stage Sample .lua</button>
+            <input id="file-picker" type="file" multiple accept=".apk,.xapk,.zip,.lua,*/*" hidden />
           </div>
         </div>
 
@@ -208,6 +209,80 @@
       </div>
     </section>
   </main>
+
+  <!-- Edit Existing Release Modal -->
+  <div id="edit-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="edit-modal-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="edit-modal-title" class="panel-title">Edit Release</h2>
+          <p id="edit-modal-file" class="mod-cell-file"></p>
+        </div>
+        <button type="button" id="edit-close-btn" class="btn btn-ghost" style="min-height:36px;padding:6px 12px;">Close</button>
+      </div>
+
+      <div id="edit-banner" class="banner" role="alert"></div>
+
+      <form id="edit-form" novalidate>
+        <div class="staged-fields">
+          <div class="field">
+            <label class="field-label" for="edit-title">Mod Name</label>
+            <input id="edit-title" class="input" type="text" maxlength="120" required />
+          </div>
+          <div class="field">
+            <label class="field-label" for="edit-version">Version</label>
+            <input id="edit-version" class="input mono" type="text" maxlength="32" placeholder="1.0" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="edit-category">Category</label>
+            <select id="edit-category" class="select">
+              <option value="apk">APK</option>
+              <option value="zip">ZIP Archive</option>
+              <option value="lua">LUA Script</option>
+              <option value="mod">Mod File</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-grid-2" style="margin-top:12px;">
+          <div class="field">
+            <label class="field-label" for="edit-owner">By Owner</label>
+            <input id="edit-owner" class="input" type="text" maxlength="60" placeholder="Owner or uploader name (optional)" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="edit-video-url">YouTube Video Link</label>
+            <input id="edit-video-url" class="input mono" type="url" placeholder="https://youtu.be/..." />
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="field-label" for="edit-description">Description</label>
+          <input id="edit-description" class="input" type="text" maxlength="240" placeholder="Brief notes shown on the Store card (optional)" />
+        </div>
+
+        <div class="field">
+          <span class="field-label">Cover Photo</span>
+          <div class="photo-field-row">
+            <div class="photo-preview-box" id="edit-photo-box">
+              <img id="edit-photo-preview" class="photo-preview-img" alt="Cover preview" hidden />
+              <span id="edit-photo-empty" class="photo-preview-empty">No photo</span>
+            </div>
+            <div class="photo-field-actions">
+              <input id="edit-photo-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
+              <button type="button" id="edit-pick-photo-btn" class="btn btn-secondary" style="min-height:38px;padding:6px 12px;">Choose Photo</button>
+              <button type="button" id="edit-remove-photo-btn" class="btn btn-danger" style="min-height:38px;padding:6px 12px;" hidden>Remove Photo</button>
+              <span class="photo-hint">PNG, JPG, WebP, or GIF (max 8 MB)</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" id="edit-cancel-btn" class="btn btn-ghost">Cancel</button>
+          <button type="submit" id="edit-save-btn" class="btn btn-primary">Save Changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/admin.js"></script>

@@ -44,6 +44,7 @@
   function categoryLabel(cat) {
     if (cat === 'apk') return 'APK';
     if (cat === 'zip') return 'ZIP';
+    if (cat === 'lua') return 'LUA';
     return 'MOD';
   }
 
@@ -54,6 +55,26 @@
     try {
       const u = new URL(s);
       return u.protocol === 'https:' || u.protocol === 'http:';
+    } catch {
+      return false;
+    }
+  }
+
+  function isSafeYouTubeUrl(url) {
+    const s = String(url || '').trim();
+    if (!s) return false;
+    try {
+      const u = new URL(s);
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+      const host = u.hostname.toLowerCase();
+      return (
+        host === 'youtube.com' ||
+        host === 'www.youtube.com' ||
+        host === 'm.youtube.com' ||
+        host === 'youtu.be' ||
+        host === 'youtube-nocookie.com' ||
+        host === 'www.youtube-nocookie.com'
+      );
     } catch {
       return false;
     }
@@ -129,6 +150,13 @@
     );
   }
 
+  function playIcon() {
+    return makeSvg(
+      [{ tag: 'polygon', attrs: { points: '6 4 20 12 6 20 6 4' } }],
+      false
+    );
+  }
+
   function fileGlyphIcon(cat) {
     if (cat === 'apk') {
       return makeSvg(
@@ -145,6 +173,15 @@
           { tag: 'path', attrs: { d: 'M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z' } },
           { tag: 'path', attrs: { d: 'm3.3 7 8.7 5 8.7-5' } },
           { tag: 'path', attrs: { d: 'M12 22V12' } },
+        ],
+        false
+      );
+    }
+    if (cat === 'lua') {
+      return makeSvg(
+        [
+          { tag: 'polyline', attrs: { points: '16 18 22 12 16 6' } },
+          { tag: 'polyline', attrs: { points: '8 6 2 12 8 18' } },
         ],
         false
       );
@@ -175,7 +212,7 @@
     const list = state.mods.filter((m) => {
       if (state.filter !== 'all' && m.category !== state.filter) return false;
       if (q) {
-        const hay = [m.title, m.originalName, m.description, m.category, m.version].join(' ').toLowerCase();
+        const hay = [m.title, m.originalName, m.description, m.category, m.version, m.owner].join(' ').toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -221,8 +258,9 @@
     card.className = 'mod-card';
     card.setAttribute('data-mod-id', mod.id);
 
+    const hasPhoto = Boolean(mod.photoUrl && isSafeRelativeOrHttp(mod.photoUrl));
     const art = document.createElement('div');
-    art.className = 'mod-art mod-art-' + (mod.category || 'mod');
+    art.className = 'mod-art mod-art-' + (mod.category || 'mod') + (hasPhoto ? ' has-photo' : '');
 
     const typeLabel = document.createElement('span');
     typeLabel.className = 'mod-art-type';
@@ -231,6 +269,26 @@
     const glyph = document.createElement('div');
     glyph.className = 'mod-art-glyph';
     glyph.appendChild(fileGlyphIcon(mod.category));
+
+    if (hasPhoto) {
+      const img = document.createElement('img');
+      img.className = 'mod-art-img';
+      img.src = mod.photoUrl;
+      img.alt = mod.title || mod.originalName || 'Release cover';
+      img.loading = 'lazy';
+      img.setAttribute('referrerpolicy', 'no-referrer');
+      const scrim = document.createElement('div');
+      scrim.className = 'mod-art-scrim';
+      glyph.hidden = true;
+      img.addEventListener('error', () => {
+        img.remove();
+        scrim.remove();
+        art.classList.remove('has-photo');
+        glyph.hidden = false;
+      });
+      art.appendChild(img);
+      art.appendChild(scrim);
+    }
 
     art.appendChild(typeLabel);
     art.appendChild(glyph);
@@ -248,6 +306,13 @@
     fileLine.className = 'mod-filename';
     fileLine.textContent = mod.originalName;
     body.appendChild(fileLine);
+
+    if (mod.owner) {
+      const ownerLine = document.createElement('p');
+      ownerLine.className = 'mod-owner';
+      ownerLine.textContent = 'By ' + mod.owner;
+      body.appendChild(ownerLine);
+    }
 
     if (mod.description) {
       const desc = document.createElement('p');
@@ -317,6 +382,20 @@
     actions.appendChild(loveBtn);
     actions.appendChild(dlLink);
     actions.appendChild(shareLink);
+
+    if (mod.videoUrl && isSafeYouTubeUrl(mod.videoUrl)) {
+      const videoLink = document.createElement('a');
+      videoLink.className = 'btn btn-video mod-video-btn';
+      videoLink.href = mod.videoUrl;
+      videoLink.target = '_blank';
+      videoLink.rel = 'noopener noreferrer';
+      videoLink.appendChild(playIcon());
+      const videoText = document.createElement('span');
+      videoText.textContent = 'Watch Video';
+      videoLink.appendChild(videoText);
+      body.appendChild(videoLink);
+    }
+
     body.appendChild(actions);
 
     card.appendChild(body);

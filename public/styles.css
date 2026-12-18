@@ -460,14 +460,15 @@ button, input, select, textarea {
 }
 
 .mod-art {
-  height: 148px;
-  padding: 20px;
+  height: 168px;
+  padding: 18px 20px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   background: linear-gradient(145deg, #1b0f13 0%, #2a1118 100%);
   border-bottom: 1px solid var(--border);
   position: relative;
+  overflow: hidden;
 }
 
 .mod-art-apk {
@@ -478,19 +479,47 @@ button, input, select, textarea {
   background: linear-gradient(145deg, #140f13 0%, #2b1821 100%);
 }
 
+.mod-art-lua {
+  background: linear-gradient(145deg, #151018 0%, #30172b 100%);
+}
+
 .mod-art-mod {
   background: linear-gradient(145deg, #1c0c10 0%, #42121a 100%);
 }
 
+.mod-art-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.mod-art-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(10, 7, 8, 0.72) 0%, rgba(10, 7, 8, 0.16) 52%, rgba(10, 7, 8, 0.56) 100%);
+  pointer-events: none;
+}
+
 .mod-art-type {
+  position: relative;
+  z-index: 1;
   font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 600;
-  color: #f4c6cc;
+  color: #f8dfe3;
   letter-spacing: 0.04em;
 }
 
+.mod-art.has-photo .mod-art-type {
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.75);
+}
+
 .mod-art-glyph {
+  position: relative;
+  z-index: 1;
   width: 48px;
   height: 48px;
   border-radius: var(--radius-inner);
@@ -533,6 +562,13 @@ button, input, select, textarea {
   text-overflow: ellipsis;
 }
 
+.mod-owner {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: #f4c6cc;
+}
+
 .mod-desc {
   margin: 0;
   font-size: 14px;
@@ -554,6 +590,22 @@ button, input, select, textarea {
   align-items: center;
   gap: 6px;
   font-variant-numeric: tabular-nums;
+}
+
+.btn-video {
+  background: #1f1115;
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+}
+
+.btn-video:hover {
+  background: #2c151b;
+  border-color: var(--accent);
+}
+
+.mod-video-btn {
+  width: 100%;
+  min-height: 40px;
 }
 
 .mod-actions {
@@ -1222,7 +1274,39 @@ button, input, select, textarea {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-outer);
+  overflow: hidden;
+}
+
+.share-card-inner {
   padding: 32px;
+}
+
+.share-cover-wrap {
+  position: relative;
+  width: 100%;
+  height: 220px;
+  overflow: hidden;
+  border-bottom: 1px solid var(--border);
+  background: #140b0e;
+}
+
+.share-cover-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.share-cover-kicker {
+  position: absolute;
+  top: 16px;
+  left: 20px;
+  z-index: 1;
+  font-size: 12px;
+  font-weight: 600;
+  color: #f8dfe3;
+  letter-spacing: 0.04em;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.75);
 }
 
 .share-icon {
@@ -1241,6 +1325,10 @@ button, input, select, textarea {
   margin-bottom: 18px;
 }
 
+.share-icon-lua {
+  background: linear-gradient(145deg, #1b111f, #3b1c35);
+}
+
 .share-title {
   margin: 0 0 6px;
   font-family: var(--font-display);
@@ -1250,10 +1338,17 @@ button, input, select, textarea {
 }
 
 .share-filename {
-  margin: 0 0 12px;
+  margin: 0 0 8px;
   font-size: 13px;
   color: var(--text-dim);
   word-break: break-all;
+}
+
+.share-owner {
+  margin: 0 0 12px;
+  font-size: 13px;
+  font-weight: 500;
+  color: #f4c6cc;
 }
 
 .share-desc {
@@ -1278,7 +1373,7 @@ button, input, select, textarea {
   padding: 16px 0;
   border-top: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
-  margin-bottom: 22px;
+  margin-bottom: 18px;
 }
 
 .share-stat-label {
@@ -1291,6 +1386,11 @@ button, input, select, textarea {
 .share-stats strong {
   font-size: 22px;
   color: var(--text);
+}
+
+.share-video-btn {
+  width: 100%;
+  margin-bottom: 12px;
 }
 
 .share-actions {
@@ -1310,6 +1410,110 @@ button, input, select, textarea {
   margin: 12px 0 0;
   font-size: 12px;
   color: var(--text-dim);
+}
+
+/* ================= Photo Field & Edit Modal ================= */
+.staged-extra-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.staged-extra-grid .field {
+  margin-bottom: 0;
+}
+
+.photo-field-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+
+.photo-preview-box {
+  width: 128px;
+  height: 76px;
+  border-radius: var(--radius-inner);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-input);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.photo-preview-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.photo-preview-empty {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.photo-field-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.photo-hint {
+  width: 100%;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(5, 3, 4, 0.78);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  overflow-y: auto;
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 660px;
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-outer);
+  padding: 24px;
+}
+
+.modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.modal-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-top: 16px;
+  margin-top: 6px;
+  border-top: 1px solid var(--border);
 }
 
 /* ================= Responsive ================= */
@@ -1361,8 +1565,19 @@ button, input, select, textarea {
   }
   .auth-card,
   .panel,
-  .share-card {
+  .share-card-inner,
+  .modal-card {
     padding: 20px;
+  }
+  .staged-extra-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mod-video-btn,
+  .share-video-btn {
+    min-height: 44px;
+  }
+  .share-cover-wrap {
+    height: 184px;
   }
 }
 

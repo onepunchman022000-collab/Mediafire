@@ -28,6 +28,15 @@
   const dlBtn = document.getElementById('share-dl-btn');
   const dlCountEl = document.getElementById('share-dl-count');
   const feedbackEl = document.getElementById('share-feedback');
+  const shareCoverImg = document.getElementById('share-cover-img');
+  if (shareCoverImg) {
+    shareCoverImg.addEventListener('error', () => {
+      const wrap = shareCoverImg.closest('.share-cover-wrap');
+      if (wrap) wrap.hidden = true;
+      const card = shareCoverImg.closest('.share-card');
+      if (card) card.classList.remove('has-cover');
+    });
+  }
 
   if (loveBtn) {
     loveBtn.addEventListener('click', async () => {

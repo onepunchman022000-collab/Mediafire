@@ -29,13 +29,24 @@ let DARKRED_DB_URL = (process.env.DARKRED_DB_URL || '').trim();
 
 const DATA_DIR = path.resolve(__dirname, 'data');
 const FILES_DIR = path.join(DATA_DIR, 'files');
+const COVERS_DIR = path.join(DATA_DIR, 'covers');
 const INDEX_FILE = path.join(DATA_DIR, 'mediafire_files.json');
 const ANALYTICS_FILE = path.join(DATA_DIR, 'store_analytics.json');
 const ADMIN_AUTH_FILE = path.join(DATA_DIR, 'admin_auth.json');
 const ADMIN_SESSIONS_FILE = path.join(DATA_DIR, 'admin_sessions.json');
 const DEVICE_SALT_FILE = path.join(DATA_DIR, 'device_salt.txt');
+const MAX_COVER_BYTES = 8 * 1024 * 1024;
+const ALLOWED_YOUTUBE_HOSTS = new Set([
+  'youtube.com',
+  'www.youtube.com',
+  'm.youtube.com',
+  'youtu.be',
+  'youtube-nocookie.com',
+  'www.youtube-nocookie.com',
+]);
 
 fs.mkdirSync(FILES_DIR, { recursive: true });
+fs.mkdirSync(COVERS_DIR, { recursive: true });
 
 function loadOrCreateDeviceSalt() {
   const fromEnv = String(process.env.DEVICE_SALT || '').trim();
@@ -62,7 +73,7 @@ const upload = multer({
 
 const loginAttempts = new Map();
 
-const ALLOWED_CATEGORIES = new Set(['apk', 'zip', 'mod']);
+const ALLOWED_CATEGORIES = new Set(['apk', 'zip', 'lua', 'mod']);
 
 function atomicWriteJson(filePath, data) {
   const tmpPath = `${filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
@@ -379,7 +390,15 @@ function detectCategory(fileName, requestedCategory) {
   const ext = path.extname(String(fileName || '')).toLowerCase();
   if (ext === '.apk' || ext === '.xapk' || ext === '.apks') return 'apk';
   if (ext === '.zip' || ext === '.rar' || ext === '.7z' || ext === '.tar' || ext === '.gz') return 'zip';
+  if (ext === '.lua' || ext === '.luac') return 'lua';
   return 'mod';
+}
+
+function categoryDisplayLabel(cat) {
+  if (cat === 'apk') return 'APK';
+  if (cat === 'zip') return 'ZIP';
+  if (cat === 'lua') return 'LUA';
+  return 'MOD';
 }
 
 function cleanDisplayTitle(rawTitle, fallbackFileName) {
@@ -398,12 +417,109 @@ function cleanDescription(rawDesc) {
   return String(rawDesc || '').trim().slice(0, 240);
 }
 
+function cleanOwner(rawOwner) {
+  return String(rawOwner || '').trim().slice(0, 60);
+}
+
+function cleanYouTubeUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return { valid: true, url: '' };
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return { valid: false, url: '' };
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (!ALLOWED_YOUTUBE_HOSTS.has(host)) {
+      return { valid: false, url: '' };
+    }
+    parsed.protocol = 'https:';
+    return { valid: true, url: parsed.toString() };
+  } catch {
+    return { valid: false, url: '' };
+  }
+}
+
+function detectImageFormat(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 12) return null;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47 &&
+    buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a
+  ) {
+    return { ext: 'png', mime: 'image/png' };
+  }
+  // JPEG: FF D8 FF
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return { ext: 'jpg', mime: 'image/jpeg' };
+  }
+  // GIF: GIF87a / GIF89a
+  if (
+    buffer[0] === 0x47 && buffer[1] === 0x49 && buffer[2] === 0x46 &&
+    buffer[3] === 0x38 && (buffer[4] === 0x37 || buffer[4] === 0x39) && buffer[5] === 0x61
+  ) {
+    return { ext: 'gif', mime: 'image/gif' };
+  }
+  // WebP: RIFF....WEBP
+  if (
+    buffer[0] === 0x52 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x46 &&
+    buffer[8] === 0x57 && buffer[9] === 0x45 && buffer[10] === 0x42 && buffer[11] === 0x50
+  ) {
+    return { ext: 'webp', mime: 'image/webp' };
+  }
+  return null;
+}
+
 function resolveSafeFilePath(storedFileName) {
   if (!storedFileName || typeof storedFileName !== 'string') return null;
   if (path.basename(storedFileName) !== storedFileName) return null;
   const resolved = path.resolve(FILES_DIR, storedFileName);
   if (!resolved.startsWith(FILES_DIR + path.sep)) return null;
   return resolved;
+}
+
+function resolveSafeCoverPath(fileName) {
+  if (!fileName || typeof fileName !== 'string') return null;
+  if (path.basename(fileName) !== fileName) return null;
+  if (!/^cover-[a-zA-Z0-9_-]+\.(png|jpg|webp|gif)$/.test(fileName)) return null;
+  const resolved = path.resolve(COVERS_DIR, fileName);
+  if (!resolved.startsWith(COVERS_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function saveCoverBuffer(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    return { ok: false, error: 'Empty image file.' };
+  }
+  if (buffer.length > MAX_COVER_BYTES) {
+    return { ok: false, error: 'Cover photo must be 8 MB or smaller.' };
+  }
+  const fmt = detectImageFormat(buffer);
+  if (!fmt) {
+    return { ok: false, error: 'Cover photo must be a valid PNG, JPG, WebP, or GIF image.' };
+  }
+  const fileName = `cover-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.${fmt.ext}`;
+  const target = resolveSafeCoverPath(fileName);
+  if (!target) return { ok: false, error: 'Could not save cover photo.' };
+  fs.writeFileSync(target, buffer);
+  return { ok: true, fileName, mime: fmt.mime };
+}
+
+function unlinkCoverSafely(fileName) {
+  const safe = resolveSafeCoverPath(fileName);
+  if (safe && fs.existsSync(safe)) {
+    try {
+      fs.unlinkSync(safe);
+    } catch {
+      // Ignore if already removed
+    }
+  }
+}
+
+function buildCoverUrl(fileName) {
+  return resolveSafeCoverPath(fileName) && fs.existsSync(resolveSafeCoverPath(fileName))
+    ? '/covers/' + encodeURIComponent(fileName)
+    : '';
 }
 
 function isPrivateIpAddress(ip) {
@@ -810,6 +926,7 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
       const rawRemoteUrl = remoteDownloadPath.startsWith('http')
         ? remoteDownloadPath
         : o._safeBase + remoteDownloadPath;
+      const safeVideo = cleanYouTubeUrl(overlay.videoUrl);
       const baseRecord = {
         id: String(o.id),
         title: cleanDisplayTitle(overlay.title, o.originalName),
@@ -817,6 +934,9 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
         category: detectCategory(o.originalName, overlay.category),
         version: cleanVersion(overlay.version),
         description: cleanDescription(overlay.description),
+        owner: cleanOwner(overlay.owner),
+        videoUrl: safeVideo.valid ? safeVideo.url : '',
+        photoUrl: buildCoverUrl(overlay.photoFileName),
         sizeBytes: Number(o.sizeBytes) || 0,
         uploadedAt: o.uploadedAt || new Date().toISOString(),
         storage: 'DARKRED_DB_URL',
@@ -838,6 +958,7 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
   const localMods = loadLocalIndex().map((f) => {
     const loveList = Array.isArray(analytics.loves[f.id]) ? analytics.loves[f.id] : [];
     const dlList = Array.isArray(analytics.downloads[f.id]) ? analytics.downloads[f.id] : [];
+    const safeVideo = cleanYouTubeUrl(f.videoUrl);
     const baseRecord = {
       id: String(f.id),
       title: cleanDisplayTitle(f.title, f.originalName),
@@ -845,6 +966,9 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
       category: detectCategory(f.originalName, f.category),
       version: cleanVersion(f.version),
       description: cleanDescription(f.description),
+      owner: cleanOwner(f.owner),
+      videoUrl: safeVideo.valid ? safeVideo.url : '',
+      photoUrl: buildCoverUrl(f.photoFileName),
       sizeBytes: Number(f.sizeBytes) || 0,
       uploadedAt: f.uploadedAt || new Date().toISOString(),
       storage: 'LOCAL_FALLBACK',
@@ -1116,6 +1240,24 @@ app.get('/download/:id', async (req, res) => {
   }
 });
 
+app.get('/covers/:file', (req, res) => {
+  const fileName = String(req.params.file || '');
+  const fullPath = resolveSafeCoverPath(fileName);
+  if (!fullPath || !fs.existsSync(fullPath)) {
+    return res.status(404).send('Cover not found.');
+  }
+  const ext = path.extname(fileName).toLowerCase();
+  const mime =
+    ext === '.png' ? 'image/png' :
+    ext === '.jpg' ? 'image/jpeg' :
+    ext === '.webp' ? 'image/webp' :
+    ext === '.gif' ? 'image/gif' : 'application/octet-stream';
+  res.setHeader('Content-Type', mime);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  return res.sendFile(fullPath);
+});
+
 app.get('/share/:id', async (req, res) => {
   try {
     const modId = String(req.params.id || '').trim();
@@ -1126,9 +1268,11 @@ app.get('/share/:id', async (req, res) => {
       return res.status(404).send('Shared file not found.');
     }
 
-    const catLabel = mod.category === 'apk' ? 'APK' : mod.category === 'zip' ? 'ZIP' : 'MOD';
+    const catLabel = categoryDisplayLabel(mod.category);
     const lovedClass = mod.lovedByDevice ? 'btn btn-love is-loved' : 'btn btn-love';
     const loveLabel = mod.lovedByDevice ? 'Loved' : 'Love';
+    const hasPhoto = Boolean(mod.photoUrl);
+    const hasVideo = Boolean(mod.videoUrl && isSafeHref(mod.videoUrl));
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     return res.send(`<!doctype html>
@@ -1145,40 +1289,45 @@ app.get('/share/:id', async (req, res) => {
 <body class="share-body">
   <main class="share-shell">
     <a class="share-back" href="/">Back to ${escapeHtml(SITE_NAME)} Store</a>
-    <article class="share-card">
-      <div class="share-icon share-icon-${escapeHtml(mod.category)}">${escapeHtml(catLabel)}</div>
-      <h1 class="share-title">${escapeHtml(mod.title)}</h1>
-      <p class="share-filename mono">${escapeHtml(mod.originalName)}</p>
-      ${mod.description ? `<p class="share-desc">${escapeHtml(mod.description)}</p>` : ''}
-      <div class="share-meta mono tabular">
-        <span>${escapeHtml(catLabel)}</span>
-        <span aria-hidden="true">·</span>
-        <span>v${escapeHtml(mod.version)}</span>
-        <span aria-hidden="true">·</span>
-        <span>${escapeHtml(formatBytes(mod.sizeBytes))}</span>
-      </div>
-      <div class="share-stats mono tabular">
-        <div>
-          <span class="share-stat-label">Loves</span>
-          <strong id="share-love-count">${mod.loveCount}</strong>
+    <article class="share-card${hasPhoto ? ' has-cover' : ''}">
+      ${hasPhoto ? `<div class="share-cover-wrap"><img id="share-cover-img" class="share-cover-img" src="${escapeHtml(mod.photoUrl)}" alt="${escapeHtml(mod.title)}" referrerpolicy="no-referrer" /><div class="mod-art-scrim"></div><span class="share-cover-kicker mono">${escapeHtml(catLabel)} · v${escapeHtml(mod.version)}</span></div>` : ''}
+      <div class="share-card-inner">
+        ${!hasPhoto ? `<div class="share-icon share-icon-${escapeHtml(mod.category)}">${escapeHtml(catLabel)}</div>` : ''}
+        <h1 class="share-title">${escapeHtml(mod.title)}</h1>
+        <p class="share-filename mono">${escapeHtml(mod.originalName)}</p>
+        ${mod.owner ? `<p class="share-owner">By ${escapeHtml(mod.owner)}</p>` : ''}
+        ${mod.description ? `<p class="share-desc">${escapeHtml(mod.description)}</p>` : ''}
+        <div class="share-meta mono tabular">
+          <span>${escapeHtml(catLabel)}</span>
+          <span aria-hidden="true">·</span>
+          <span>v${escapeHtml(mod.version)}</span>
+          <span aria-hidden="true">·</span>
+          <span>${escapeHtml(formatBytes(mod.sizeBytes))}</span>
         </div>
-        <div>
-          <span class="share-stat-label">Downloads</span>
-          <strong id="share-dl-count">${mod.downloadCount}</strong>
+        <div class="share-stats mono tabular">
+          <div>
+            <span class="share-stat-label">Loves</span>
+            <strong id="share-love-count">${mod.loveCount}</strong>
+          </div>
+          <div>
+            <span class="share-stat-label">Downloads</span>
+            <strong id="share-dl-count">${mod.downloadCount}</strong>
+          </div>
         </div>
+        ${hasVideo ? `<a class="btn btn-video share-video-btn" href="${escapeHtml(mod.videoUrl)}" target="_blank" rel="noopener noreferrer"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg><span>Watch Video</span></a>` : ''}
+        <div class="share-actions">
+          <button id="share-love-btn" class="${lovedClass}" type="button" data-mod-id="${escapeHtml(mod.id)}" data-loved="${mod.lovedByDevice ? 'true' : 'false'}">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="${mod.lovedByDevice ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
+            <span id="share-love-label">${loveLabel}</span>
+          </button>
+          <a id="share-dl-btn" class="btn btn-primary" href="${escapeHtml(mod.downloadUrl)}" data-mod-id="${escapeHtml(mod.id)}" download>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>Download (${escapeHtml(formatBytes(mod.sizeBytes))})</span>
+          </a>
+        </div>
+        <p id="share-feedback" class="share-feedback" role="status" aria-live="polite"></p>
+        <p class="share-note">Each device counts once for Love and once for Download. Repeat downloads remain available anytime.</p>
       </div>
-      <div class="share-actions">
-        <button id="share-love-btn" class="${lovedClass}" type="button" data-mod-id="${escapeHtml(mod.id)}" data-loved="${mod.lovedByDevice ? 'true' : 'false'}">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="${mod.lovedByDevice ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
-          <span id="share-love-label">${loveLabel}</span>
-        </button>
-        <a id="share-dl-btn" class="btn btn-primary" href="${escapeHtml(mod.downloadUrl)}" data-mod-id="${escapeHtml(mod.id)}" download>
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-          <span>Download (${escapeHtml(formatBytes(mod.sizeBytes))})</span>
-        </a>
-      </div>
-      <p id="share-feedback" class="share-feedback" role="status" aria-live="polite"></p>
-      <p class="share-note">Each device counts once for Love and once for Download. Repeat downloads remain available anytime.</p>
     </article>
   </main>
   <script src="/share.js"></script>
@@ -1341,6 +1490,83 @@ app.get('/api/admin/mods', requireAdmin, async (_req, res) => {
   }
 });
 
+app.put('/api/admin/mods/:id', requireAdmin, upload.single('photo'), (req, res) => {
+  try {
+    const modId = String(req.params.id || '').trim();
+    if (!modId) return res.status(400).json({ ok: false, error: 'Invalid mod id.' });
+
+    const rawVideo = typeof req.body?.videoUrl === 'string' ? req.body.videoUrl : '';
+    const videoCheck = cleanYouTubeUrl(rawVideo);
+    if (!videoCheck.valid) {
+      return res.status(400).json({ ok: false, error: 'Enter a valid YouTube link (youtube.com or youtu.be).' });
+    }
+
+    const removePhoto = String(req.body?.removePhoto || '').toLowerCase() === 'true';
+    let newPhotoFileName = '';
+    if (req.file) {
+      const savedPhoto = saveCoverBuffer(req.file.buffer);
+      if (!savedPhoto.ok) {
+        return res.status(400).json({ ok: false, error: savedPhoto.error });
+      }
+      newPhotoFileName = savedPhoto.fileName;
+    }
+
+    const index = loadLocalIndex();
+    const itemIdx = index.findIndex((f) => f.id === modId);
+    if (itemIdx !== -1) {
+      const existing = index[itemIdx];
+      const oldPhoto = existing.photoFileName || '';
+      const nextPhoto = newPhotoFileName ? newPhotoFileName : (removePhoto ? '' : oldPhoto);
+
+      existing.title = cleanDisplayTitle(req.body?.title, existing.originalName);
+      existing.version = cleanVersion(req.body?.version);
+      existing.category = detectCategory(existing.originalName, req.body?.category);
+      existing.description = cleanDescription(req.body?.description);
+      existing.owner = cleanOwner(req.body?.owner);
+      existing.videoUrl = videoCheck.url;
+      existing.photoFileName = nextPhoto;
+
+      saveLocalIndex(index);
+      if (oldPhoto && oldPhoto !== nextPhoto) unlinkCoverSafely(oldPhoto);
+      broadcastCatalogUpdate('edit', modId);
+      return res.json({
+        ok: true,
+        id: modId,
+        scope: 'local',
+        photoUrl: buildCoverUrl(nextPhoto),
+      });
+    }
+
+    const analytics = loadAnalytics();
+    const existingOverlay = analytics.remoteMeta[modId] || {};
+    const oldPhoto = existingOverlay.photoFileName || '';
+    const nextPhoto = newPhotoFileName ? newPhotoFileName : (removePhoto ? '' : oldPhoto);
+
+    analytics.remoteMeta[modId] = {
+      title: String(req.body?.title || existingOverlay.title || '').trim().slice(0, 120),
+      version: cleanVersion(req.body?.version ?? existingOverlay.version),
+      category: ALLOWED_CATEGORIES.has(String(req.body?.category || '').trim().toLowerCase())
+        ? String(req.body.category).trim().toLowerCase()
+        : (ALLOWED_CATEGORIES.has(existingOverlay.category) ? existingOverlay.category : ''),
+      description: cleanDescription(req.body?.description ?? existingOverlay.description),
+      owner: cleanOwner(req.body?.owner ?? existingOverlay.owner),
+      videoUrl: videoCheck.url,
+      photoFileName: nextPhoto,
+    };
+    saveAnalytics(analytics);
+    if (oldPhoto && oldPhoto !== nextPhoto) unlinkCoverSafely(oldPhoto);
+    broadcastCatalogUpdate('edit', modId);
+    return res.json({
+      ok: true,
+      id: modId,
+      scope: 'remote',
+      photoUrl: buildCoverUrl(nextPhoto),
+    });
+  } catch {
+    return res.status(500).json({ ok: false, error: 'Failed to update release.' });
+  }
+});
+
 app.delete('/api/admin/mods/:id', requireAdmin, (req, res) => {
   try {
     const modId = String(req.params.id || '').trim();
@@ -1361,6 +1587,7 @@ app.delete('/api/admin/mods/:id', requireAdmin, (req, res) => {
           // Ignore file unlink failure if already removed
         }
       }
+      if (removed.photoFileName) unlinkCoverSafely(removed.photoFileName);
       delete analytics.loves[modId];
       delete analytics.downloads[modId];
       loveIndexes.delete(modId);
@@ -1372,6 +1599,10 @@ app.delete('/api/admin/mods/:id', requireAdmin, (req, res) => {
     }
 
     if (!analytics.hiddenRemoteIds.includes(modId)) {
+      const oldOverlay = analytics.remoteMeta[modId];
+      if (oldOverlay && oldOverlay.photoFileName) {
+        unlinkCoverSafely(oldOverlay.photoFileName);
+      }
       analytics.hiddenRemoteIds.push(modId);
       delete analytics.loves[modId];
       delete analytics.downloads[modId];
@@ -1439,110 +1670,159 @@ app.get('/api/files', requireAdmin, async (_req, res) => {
   }
 });
 
-app.post('/api/upload', requireAdmin, upload.array('files', 20), async (req, res) => {
-  const files = req.files || [];
-  if (files.length === 0) {
-    return res.status(400).json({ ok: false, error: 'Select at least one .apk, .zip, or mod file.' });
-  }
-
-  let itemsMeta = [];
-  if (typeof req.body?.itemsMeta === 'string' && req.body.itemsMeta.trim()) {
-    try {
-      const parsed = JSON.parse(req.body.itemsMeta);
-      if (Array.isArray(parsed)) itemsMeta = parsed;
-    } catch {
-      itemsMeta = [];
+app.post(
+  '/api/upload',
+  requireAdmin,
+  upload.fields([
+    { name: 'files', maxCount: 20 },
+    { name: 'photos', maxCount: 20 },
+  ]),
+  async (req, res) => {
+    const files = (req.files && Array.isArray(req.files.files)) ? req.files.files : [];
+    const photoFiles = (req.files && Array.isArray(req.files.photos)) ? req.files.photos : [];
+    if (files.length === 0) {
+      return res.status(400).json({ ok: false, error: 'Select at least one .apk, .zip, .lua, or mod file.' });
     }
-  }
 
-  const fallbackTitle = String(req.body?.title || '').trim();
-  const fallbackVersion = cleanVersion(req.body?.version);
-  const fallbackCategory = String(req.body?.category || '').trim().toLowerCase();
-  const fallbackDescription = cleanDescription(req.body?.description);
-
-  const getFileMeta = (idx, originalName) => {
-    const raw = itemsMeta[idx] && typeof itemsMeta[idx] === 'object' ? itemsMeta[idx] : {};
-    const rawTitle = typeof raw.title === 'string' ? raw.title.trim() : '';
-    const rawVersion = typeof raw.version === 'string' ? raw.version : fallbackVersion;
-    const rawCat = typeof raw.category === 'string' ? raw.category : fallbackCategory;
-    const rawDesc = typeof raw.description === 'string' ? raw.description : fallbackDescription;
-    return {
-      title: cleanDisplayTitle(rawTitle || (files.length === 1 ? fallbackTitle : ''), originalName),
-      category: detectCategory(originalName, rawCat),
-      version: cleanVersion(rawVersion),
-      description: cleanDescription(rawDesc),
-    };
-  };
-
-  if (DARKRED_HOSTED_URL && DARKRED_DB_URL) {
-    try {
-      const safeHostedUrl = await validateExternalUrl(DARKRED_HOSTED_URL);
-      const form = new FormData();
-      for (const f of files) {
-        form.append('files', new Blob([f.buffer], { type: f.mimetype || 'application/octet-stream' }), f.originalname);
+    let itemsMeta = [];
+    if (typeof req.body?.itemsMeta === 'string' && req.body.itemsMeta.trim()) {
+      try {
+        const parsed = JSON.parse(req.body.itemsMeta);
+        if (Array.isArray(parsed)) itemsMeta = parsed;
+      } catch {
+        itemsMeta = [];
       }
-      form.append('dbUrl', DARKRED_DB_URL);
-      form.append('siteName', SITE_NAME);
-      form.append('prefix', 'mediafire-render');
+    }
 
-      const r = await fetch(safeHostedUrl + '/api/hosted/upload', {
-        method: 'POST',
-        headers: { 'X-DarkRed-DB-URL': DARKRED_DB_URL },
-        body: form,
-        signal: AbortSignal.timeout(120000),
-      });
-      const j = await r.json();
-      if (r.ok && j.ok && Array.isArray(j.uploaded)) {
-        const analytics = loadAnalytics();
-        j.uploaded.forEach((u, idx) => {
-          if (u && u.id) {
-            const meta = getFileMeta(idx, u.originalName || files[idx]?.originalname || u.id);
-            analytics.remoteMeta[u.id] = meta;
-            knownVisibleModIds.add(String(u.id));
-          }
-        });
-        saveAnalytics(analytics);
-        broadcastCatalogUpdate('upload', j.uploaded[0]?.id || '');
-        return res.status(201).json({
-          ok: true,
-          mode: 'DARKRED_DB_URL',
-          bucket: j.bucket,
-          uploaded: j.uploaded,
+    const fallbackTitle = String(req.body?.title || '').trim();
+    const fallbackVersion = cleanVersion(req.body?.version);
+    const fallbackCategory = String(req.body?.category || '').trim().toLowerCase();
+    const fallbackDescription = cleanDescription(req.body?.description);
+    const fallbackOwner = cleanOwner(req.body?.owner);
+    const fallbackVideo = String(req.body?.videoUrl || '').trim();
+
+    // Validate YouTube URLs up front before saving any file or cover
+    for (let idx = 0; idx < files.length; idx += 1) {
+      const raw = itemsMeta[idx] && typeof itemsMeta[idx] === 'object' ? itemsMeta[idx] : {};
+      const candidate = typeof raw.videoUrl === 'string' ? raw.videoUrl : fallbackVideo;
+      const check = cleanYouTubeUrl(candidate);
+      if (!check.valid) {
+        return res.status(400).json({
+          ok: false,
+          error: `Invalid YouTube link for "${files[idx].originalname}". Use youtube.com or youtu.be.`,
         });
       }
-    } catch {
-      // Fall through to local storage fallback when remote upload fails
     }
-  }
 
-  const index = loadLocalIndex();
-  const saved = [];
-  for (let idx = 0; idx < files.length; idx += 1) {
-    const f = files[idx];
-    const id = 'mf-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
-    const safeOriginal = path.basename(String(f.originalname || 'file.bin'));
-    const safeStored = `${Date.now()}-${crypto.randomBytes(2).toString('hex')}-${safeOriginal.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
-    const targetPath = resolveSafeFilePath(safeStored);
-    if (!targetPath) continue;
-    fs.writeFileSync(targetPath, f.buffer);
+    // Validate & store any attached cover photos
+    const savedCoverNames = [];
+    const photoNameByIdx = new Map();
+    for (let idx = 0; idx < files.length; idx += 1) {
+      const raw = itemsMeta[idx] && typeof itemsMeta[idx] === 'object' ? itemsMeta[idx] : {};
+      const pIdx = Number.isInteger(raw.photoIndex) ? raw.photoIndex : -1;
+      if (pIdx >= 0 && pIdx < photoFiles.length) {
+        const saved = saveCoverBuffer(photoFiles[pIdx].buffer);
+        if (!saved.ok) {
+          savedCoverNames.forEach(unlinkCoverSafely);
+          return res.status(400).json({ ok: false, error: saved.error });
+        }
+        savedCoverNames.push(saved.fileName);
+        photoNameByIdx.set(idx, saved.fileName);
+      }
+    }
 
-    const meta = getFileMeta(idx, safeOriginal);
-    const item = {
-      id,
-      title: meta.title,
-      originalName: safeOriginal,
-      storedFileName: safeStored,
-      category: meta.category,
-      version: meta.version,
-      description: meta.description,
-      sizeBytes: f.size,
-      sha256: sha256Hex(f.buffer),
-      uploadedAt: new Date().toISOString(),
+    const getFileMeta = (idx, originalName) => {
+      const raw = itemsMeta[idx] && typeof itemsMeta[idx] === 'object' ? itemsMeta[idx] : {};
+      const rawTitle = typeof raw.title === 'string' ? raw.title.trim() : '';
+      const rawVersion = typeof raw.version === 'string' ? raw.version : fallbackVersion;
+      const rawCat = typeof raw.category === 'string' ? raw.category : fallbackCategory;
+      const rawDesc = typeof raw.description === 'string' ? raw.description : fallbackDescription;
+      const rawOwner = typeof raw.owner === 'string' ? raw.owner : fallbackOwner;
+      const rawVideo = typeof raw.videoUrl === 'string' ? raw.videoUrl : fallbackVideo;
+      const videoCheck = cleanYouTubeUrl(rawVideo);
+      return {
+        title: cleanDisplayTitle(rawTitle || (files.length === 1 ? fallbackTitle : ''), originalName),
+        category: detectCategory(originalName, rawCat),
+        version: cleanVersion(rawVersion),
+        description: cleanDescription(rawDesc),
+        owner: cleanOwner(rawOwner),
+        videoUrl: videoCheck.valid ? videoCheck.url : '',
+        photoFileName: photoNameByIdx.get(idx) || '',
+      };
     };
-    index.unshift(item);
-    saved.push(item);
-    knownVisibleModIds.add(id);
-  }
+
+    if (DARKRED_HOSTED_URL && DARKRED_DB_URL) {
+      try {
+        const safeHostedUrl = await validateExternalUrl(DARKRED_HOSTED_URL);
+        const form = new FormData();
+        for (const f of files) {
+          form.append('files', new Blob([f.buffer], { type: f.mimetype || 'application/octet-stream' }), f.originalname);
+        }
+        form.append('dbUrl', DARKRED_DB_URL);
+        form.append('siteName', SITE_NAME);
+        form.append('prefix', 'mediafire-render');
+
+        const r = await fetch(safeHostedUrl + '/api/hosted/upload', {
+          method: 'POST',
+          headers: { 'X-DarkRed-DB-URL': DARKRED_DB_URL },
+          body: form,
+          signal: AbortSignal.timeout(120000),
+        });
+        const j = await r.json();
+        if (r.ok && j.ok && Array.isArray(j.uploaded)) {
+          const analytics = loadAnalytics();
+          j.uploaded.forEach((u, idx) => {
+            if (u && u.id) {
+              const meta = getFileMeta(idx, u.originalName || files[idx]?.originalname || u.id);
+              analytics.remoteMeta[u.id] = meta;
+              knownVisibleModIds.add(String(u.id));
+            }
+          });
+          saveAnalytics(analytics);
+          broadcastCatalogUpdate('upload', j.uploaded[0]?.id || '');
+          return res.status(201).json({
+            ok: true,
+            mode: 'DARKRED_DB_URL',
+            bucket: j.bucket,
+            uploaded: j.uploaded,
+          });
+        }
+      } catch {
+        // Fall through to local storage fallback when remote upload fails
+      }
+    }
+
+    const index = loadLocalIndex();
+    const saved = [];
+    for (let idx = 0; idx < files.length; idx += 1) {
+      const f = files[idx];
+      const id = 'mf-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
+      const safeOriginal = path.basename(String(f.originalname || 'file.bin'));
+      const safeStored = `${Date.now()}-${crypto.randomBytes(2).toString('hex')}-${safeOriginal.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+      const targetPath = resolveSafeFilePath(safeStored);
+      if (!targetPath) continue;
+      fs.writeFileSync(targetPath, f.buffer);
+
+      const meta = getFileMeta(idx, safeOriginal);
+      const item = {
+        id,
+        title: meta.title,
+        originalName: safeOriginal,
+        storedFileName: safeStored,
+        category: meta.category,
+        version: meta.version,
+        description: meta.description,
+        owner: meta.owner,
+        videoUrl: meta.videoUrl,
+        photoFileName: meta.photoFileName,
+        sizeBytes: f.size,
+        sha256: sha256Hex(f.buffer),
+        uploadedAt: new Date().toISOString(),
+      };
+      index.unshift(item);
+      saved.push(item);
+      knownVisibleModIds.add(id);
+    }
   saveLocalIndex(index);
   if (saved.length > 0) broadcastCatalogUpdate('upload', saved[0].id);
   return res.status(201).json({ ok: true, mode: 'LOCAL_FALLBACK', uploaded: saved });

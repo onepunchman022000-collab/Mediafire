@@ -12,7 +12,23 @@
   let isAdminUnlocked = false;
   let adminEventSource = null;
   let adminStreamSawDisconnect = false;
+  let editState = {
+    modId: '',
+    photoFile: null,
+    previewUrl: '',
+    existingPhotoUrl: '',
+    removePhoto: false,
+  };
   const MAX_STAGED_FILES = 20;
+  const MAX_COVER_BYTES = 8 * 1024 * 1024;
+  const ALLOWED_YOUTUBE_HOSTS = new Set([
+    'youtube.com',
+    'www.youtube.com',
+    'm.youtube.com',
+    'youtu.be',
+    'youtube-nocookie.com',
+    'www.youtube-nocookie.com',
+  ]);
 
   function formatBytes(bytes) {
     const n = Number(bytes) || 0;
@@ -25,7 +41,37 @@
   function categoryLabel(cat) {
     if (cat === 'apk') return 'APK';
     if (cat === 'zip') return 'ZIP';
+    if (cat === 'lua') return 'LUA';
     return 'MOD';
+  }
+
+  function isValidYouTubeInput(rawUrl) {
+    const s = String(rawUrl || '').trim();
+    if (!s) return true;
+    try {
+      const u = new URL(s);
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+      return ALLOWED_YOUTUBE_HOSTS.has(u.hostname.toLowerCase());
+    } catch {
+      return false;
+    }
+  }
+
+  function revokeUrlSafe(url) {
+    if (url && typeof url === 'string' && url.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revoke error
+      }
+    }
+  }
+
+  function clearStagedFiles() {
+    for (const item of stagedFiles) {
+      revokeUrlSafe(item.photoPreviewUrl);
+    }
+    stagedFiles = [];
   }
 
   function isSafeHref(url) {
@@ -221,7 +267,8 @@
     isUploading = false;
     adminToken = '';
     adminMods = [];
-    stagedFiles = [];
+    closeEditModal();
+    clearStagedFiles();
     pendingDeleteId = '';
     resetProgressUi();
     renderStagedQueue();
@@ -236,7 +283,7 @@
     const q = adminSearch.trim().toLowerCase();
     const list = adminMods.filter((m) => {
       if (!q) return true;
-      return [m.title, m.originalName, m.category, m.version, m.storage].join(' ').toLowerCase().includes(q);
+      return [m.title, m.originalName, m.category, m.version, m.storage, m.owner].join(' ').toLowerCase().includes(q);
     });
 
     tbody.replaceChildren();
@@ -266,7 +313,7 @@
       titleDiv.textContent = m.title || m.originalName;
       const fileDiv = document.createElement('div');
       fileDiv.className = 'mod-cell-file';
-      fileDiv.textContent = m.originalName;
+      fileDiv.textContent = m.originalName + (m.owner ? ' · By ' + m.owner : '');
       tdTitle.appendChild(titleDiv);
       tdTitle.appendChild(fileDiv);
       tr.appendChild(tdTitle);
@@ -326,6 +373,15 @@
       copyBtn.textContent = 'Copy';
       copyBtn.addEventListener('click', () => copyShareUrl(m.shareUrl));
       actions.appendChild(copyBtn);
+
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'btn btn-secondary';
+      editBtn.style.minHeight = '34px';
+      editBtn.style.padding = '6px 10px';
+      editBtn.textContent = 'Edit';
+      editBtn.addEventListener('click', () => openEditModal(m));
+      actions.appendChild(editBtn);
 
       if (pendingDeleteId === m.id) {
         const confirmBtn = document.createElement('button');
@@ -453,6 +509,7 @@
     const lower = String(fileName || '').toLowerCase();
     if (lower.endsWith('.apk') || lower.endsWith('.xapk') || lower.endsWith('.apks')) return 'apk';
     if (lower.endsWith('.zip') || lower.endsWith('.rar') || lower.endsWith('.7z') || lower.endsWith('.tar') || lower.endsWith('.gz')) return 'zip';
+    if (lower.endsWith('.lua') || lower.endsWith('.luac')) return 'lua';
     return 'mod';
   }
 
@@ -575,6 +632,7 @@
       rmBtn.textContent = 'Remove';
       rmBtn.disabled = isUploading;
       rmBtn.addEventListener('click', () => {
+        revokeUrlSafe(item.photoPreviewUrl);
         stagedFiles = stagedFiles.filter((x) => x.uid !== item.uid);
         renderStagedQueue();
       });
@@ -639,6 +697,7 @@
       [
         { value: 'apk', label: 'APK' },
         { value: 'zip', label: 'ZIP Archive' },
+        { value: 'lua', label: 'LUA Script' },
         { value: 'mod', label: 'Mod File' },
       ].forEach((optDef) => {
         const opt = document.createElement('option');
@@ -679,6 +738,141 @@
       descField.appendChild(descInput);
       row.appendChild(descField);
 
+      const extraGrid = document.createElement('div');
+      extraGrid.className = 'staged-extra-grid';
+
+      const ownerField = document.createElement('div');
+      ownerField.className = 'field';
+      const ownerLabel = document.createElement('label');
+      ownerLabel.className = 'field-label';
+      ownerLabel.setAttribute('for', 'st-owner-' + item.uid);
+      ownerLabel.textContent = 'By Owner';
+      const ownerInput = document.createElement('input');
+      ownerInput.id = 'st-owner-' + item.uid;
+      ownerInput.className = 'input';
+      ownerInput.type = 'text';
+      ownerInput.maxLength = 60;
+      ownerInput.value = item.owner || '';
+      ownerInput.placeholder = 'Owner or uploader name (optional)';
+      ownerInput.disabled = isUploading;
+      ownerInput.addEventListener('input', (e) => {
+        item.owner = e.target.value;
+      });
+      ownerField.appendChild(ownerLabel);
+      ownerField.appendChild(ownerInput);
+
+      const videoField = document.createElement('div');
+      videoField.className = 'field';
+      const videoLabel = document.createElement('label');
+      videoLabel.className = 'field-label';
+      videoLabel.setAttribute('for', 'st-video-' + item.uid);
+      videoLabel.textContent = 'YouTube Video Link';
+      const videoInput = document.createElement('input');
+      videoInput.id = 'st-video-' + item.uid;
+      videoInput.className = 'input mono';
+      videoInput.type = 'url';
+      videoInput.value = item.videoUrl || '';
+      videoInput.placeholder = 'https://youtu.be/... (optional)';
+      videoInput.disabled = isUploading;
+      videoInput.addEventListener('input', (e) => {
+        item.videoUrl = e.target.value;
+      });
+      videoField.appendChild(videoLabel);
+      videoField.appendChild(videoInput);
+
+      extraGrid.appendChild(ownerField);
+      extraGrid.appendChild(videoField);
+      row.appendChild(extraGrid);
+
+      const photoField = document.createElement('div');
+      photoField.className = 'field staged-desc-field';
+      const photoLabel = document.createElement('span');
+      photoLabel.className = 'field-label';
+      photoLabel.textContent = 'Cover Photo';
+      const photoRow = document.createElement('div');
+      photoRow.className = 'photo-field-row';
+
+      const previewBox = document.createElement('div');
+      previewBox.className = 'photo-preview-box';
+      if (item.photoPreviewUrl) {
+        const img = document.createElement('img');
+        img.className = 'photo-preview-img';
+        img.src = item.photoPreviewUrl;
+        img.alt = 'Cover preview for ' + item.title;
+        previewBox.appendChild(img);
+      } else {
+        const empty = document.createElement('span');
+        empty.className = 'photo-preview-empty';
+        empty.textContent = 'No photo';
+        previewBox.appendChild(empty);
+      }
+
+      const photoActions = document.createElement('div');
+      photoActions.className = 'photo-field-actions';
+      const photoInput = document.createElement('input');
+      photoInput.type = 'file';
+      photoInput.accept = 'image/png,image/jpeg,image/webp,image/gif';
+      photoInput.hidden = true;
+      photoInput.disabled = isUploading;
+      photoInput.addEventListener('change', (e) => {
+        const picked = e.target.files && e.target.files[0];
+        if (!picked) return;
+        if (picked.size > MAX_COVER_BYTES) {
+          showToast('Cover photo must be 8 MB or smaller.', 'err');
+          photoInput.value = '';
+          return;
+        }
+        if (!/^image\/(png|jpeg|webp|gif)$/i.test(picked.type || '')) {
+          showToast('Choose a PNG, JPG, WebP, or GIF image.', 'err');
+          photoInput.value = '';
+          return;
+        }
+        revokeUrlSafe(item.photoPreviewUrl);
+        item.photoFile = picked;
+        item.photoPreviewUrl = URL.createObjectURL(picked);
+        renderStagedQueue();
+      });
+
+      const pickPhotoBtn = document.createElement('button');
+      pickPhotoBtn.type = 'button';
+      pickPhotoBtn.className = 'btn btn-secondary';
+      pickPhotoBtn.style.minHeight = '36px';
+      pickPhotoBtn.style.padding = '6px 12px';
+      pickPhotoBtn.textContent = item.photoFile ? 'Change Photo' : 'Add Photo';
+      pickPhotoBtn.disabled = isUploading;
+      pickPhotoBtn.addEventListener('click', () => photoInput.click());
+
+      photoActions.appendChild(photoInput);
+      photoActions.appendChild(pickPhotoBtn);
+
+      if (item.photoFile) {
+        const rmPhotoBtn = document.createElement('button');
+        rmPhotoBtn.type = 'button';
+        rmPhotoBtn.className = 'btn btn-danger';
+        rmPhotoBtn.style.minHeight = '36px';
+        rmPhotoBtn.style.padding = '6px 12px';
+        rmPhotoBtn.textContent = 'Remove';
+        rmPhotoBtn.disabled = isUploading;
+        rmPhotoBtn.addEventListener('click', () => {
+          revokeUrlSafe(item.photoPreviewUrl);
+          item.photoFile = null;
+          item.photoPreviewUrl = '';
+          renderStagedQueue();
+        });
+        photoActions.appendChild(rmPhotoBtn);
+      }
+
+      const photoHint = document.createElement('span');
+      photoHint.className = 'photo-hint';
+      photoHint.textContent = item.photoFile ? item.photoFile.name : 'PNG, JPG, WebP, or GIF (optional, max 8 MB)';
+      photoActions.appendChild(photoHint);
+
+      photoRow.appendChild(previewBox);
+      photoRow.appendChild(photoActions);
+      photoField.appendChild(photoLabel);
+      photoField.appendChild(photoRow);
+      row.appendChild(photoField);
+
       list.appendChild(row);
     }
   }
@@ -704,6 +898,10 @@
         version: '1.0',
         category: detectClientCategory(f.name),
         description: '',
+        owner: '',
+        videoUrl: '',
+        photoFile: null,
+        photoPreviewUrl: '',
       });
       added += 1;
     }
@@ -722,9 +920,18 @@
   }
 
   function stageSample(ext) {
-    const bytes = new TextEncoder().encode('PK\x03\x04DarkRed MediaFire Sample ' + ext.toUpperCase() + '\nCreated ' + new Date().toISOString());
+    const bodyText =
+      ext === 'lua'
+        ? '-- DarkRed MediaFire Sample LUA\nprint("Loaded ' + new Date().toISOString() + '")\n'
+        : 'PK\x03\x04DarkRed MediaFire Sample ' + ext.toUpperCase() + '\nCreated ' + new Date().toISOString();
+    const bytes = new TextEncoder().encode(bodyText);
     const name = 'darkred-sample-' + Date.now() + '.' + ext;
-    const type = ext === 'apk' ? 'application/vnd.android.package-archive' : 'application/zip';
+    const type =
+      ext === 'apk'
+        ? 'application/vnd.android.package-archive'
+        : ext === 'lua'
+          ? 'text/x-lua'
+          : 'application/zip';
     const file = new File([bytes], name, { type });
     stageFiles([file]);
   }
@@ -754,19 +961,37 @@
       if (!String(item.version || '').trim()) {
         item.version = '1.0';
       }
+      if (!isValidYouTubeInput(item.videoUrl)) {
+        setBanner('admin-banner', 'Invalid YouTube link for "' + item.title + '". Use youtube.com or youtu.be.', 'err');
+        return;
+      }
     }
 
-    const totalFileBytes = stagedFiles.reduce((sum, item) => sum + (Number(item.file.size) || 0), 0);
-    const itemsMeta = stagedFiles.map((item) => ({
-      title: String(item.title || '').trim(),
-      version: String(item.version || '1.0').trim(),
-      category: String(item.category || 'mod').trim(),
-      description: String(item.description || '').trim(),
-    }));
-
+    const totalFileBytes = stagedFiles.reduce(
+      (sum, item) => sum + (Number(item.file.size) || 0) + (item.photoFile ? Number(item.photoFile.size) || 0 : 0),
+      0
+    );
     const form = new FormData();
+    const itemsMeta = [];
+    let photoIdx = 0;
+
     for (const item of stagedFiles) {
       form.append('files', item.file);
+      let assignedPhotoIdx = -1;
+      if (item.photoFile) {
+        form.append('photos', item.photoFile);
+        assignedPhotoIdx = photoIdx;
+        photoIdx += 1;
+      }
+      itemsMeta.push({
+        title: String(item.title || '').trim(),
+        version: String(item.version || '1.0').trim(),
+        category: String(item.category || 'mod').trim(),
+        description: String(item.description || '').trim(),
+        owner: String(item.owner || '').trim(),
+        videoUrl: String(item.videoUrl || '').trim(),
+        photoIndex: assignedPhotoIdx,
+      });
     }
     form.append('itemsMeta', JSON.stringify(itemsMeta));
 
@@ -847,7 +1072,7 @@
       }
 
       const count = Array.isArray(data.uploaded) ? data.uploaded.length : stagedFiles.length;
-      stagedFiles = [];
+      clearStagedFiles();
       resetProgressUi();
       renderStagedQueue();
       setBanner(
@@ -1007,6 +1232,127 @@
   document.getElementById('refresh-admin-btn').addEventListener('click', loadDashboardData);
   document.getElementById('connect-form').addEventListener('submit', handleConnectDb);
 
+  function updateEditPhotoPreview() {
+    const img = document.getElementById('edit-photo-preview');
+    const empty = document.getElementById('edit-photo-empty');
+    const rmBtn = document.getElementById('edit-remove-photo-btn');
+    const activeSrc = editState.previewUrl || (!editState.removePhoto ? editState.existingPhotoUrl : '');
+    if (activeSrc) {
+      img.src = activeSrc;
+      img.hidden = false;
+      empty.hidden = true;
+      rmBtn.hidden = false;
+    } else {
+      img.removeAttribute('src');
+      img.hidden = true;
+      empty.hidden = false;
+      rmBtn.hidden = true;
+    }
+  }
+
+  function openEditModal(mod) {
+    revokeUrlSafe(editState.previewUrl);
+    editState = {
+      modId: mod.id,
+      photoFile: null,
+      previewUrl: '',
+      existingPhotoUrl: mod.photoUrl || '',
+      removePhoto: false,
+    };
+    document.getElementById('edit-modal-file').textContent = mod.originalName || mod.id;
+    document.getElementById('edit-title').value = mod.title || '';
+    document.getElementById('edit-version').value = mod.version || '1.0';
+    document.getElementById('edit-category').value = mod.category || 'mod';
+    document.getElementById('edit-owner').value = mod.owner || '';
+    document.getElementById('edit-video-url').value = mod.videoUrl || '';
+    document.getElementById('edit-description').value = mod.description || '';
+    document.getElementById('edit-photo-input').value = '';
+    setBanner('edit-banner', '', '');
+    updateEditPhotoPreview();
+    document.getElementById('edit-modal').hidden = false;
+    document.getElementById('edit-title').focus();
+  }
+
+  function closeEditModal() {
+    revokeUrlSafe(editState.previewUrl);
+    editState = {
+      modId: '',
+      photoFile: null,
+      previewUrl: '',
+      existingPhotoUrl: '',
+      removePhoto: false,
+    };
+    const modal = document.getElementById('edit-modal');
+    if (modal) modal.hidden = true;
+    const input = document.getElementById('edit-photo-input');
+    if (input) input.value = '';
+    setBanner('edit-banner', '', '');
+  }
+
+  async function handleEditSubmit(e) {
+    e.preventDefault();
+    if (!editState.modId) return;
+
+    const title = document.getElementById('edit-title').value.trim();
+    const version = document.getElementById('edit-version').value.trim() || '1.0';
+    const category = document.getElementById('edit-category').value;
+    const owner = document.getElementById('edit-owner').value.trim();
+    const videoUrl = document.getElementById('edit-video-url').value.trim();
+    const description = document.getElementById('edit-description').value.trim();
+
+    if (!title) {
+      setBanner('edit-banner', 'Enter a release name.', 'err');
+      return;
+    }
+    if (!isValidYouTubeInput(videoUrl)) {
+      setBanner('edit-banner', 'Enter a valid YouTube link (youtube.com or youtu.be).', 'err');
+      return;
+    }
+
+    const saveBtn = document.getElementById('edit-save-btn');
+    saveBtn.disabled = true;
+    setBanner('edit-banner', '', '');
+
+    try {
+      const form = new FormData();
+      form.append('title', title);
+      form.append('version', version);
+      form.append('category', category);
+      form.append('owner', owner);
+      form.append('videoUrl', videoUrl);
+      form.append('description', description);
+      if (editState.removePhoto && !editState.photoFile) {
+        form.append('removePhoto', 'true');
+      }
+      if (editState.photoFile) {
+        form.append('photo', editState.photoFile);
+      }
+
+      const res = await fetch('/api/admin/mods/' + encodeURIComponent(editState.modId), {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: authHeaders(),
+        body: form,
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        setBanner('edit-banner', data.error || 'Could not save changes.', 'err');
+        return;
+      }
+      closeEditModal();
+      showToast('Release updated!', 'ok');
+      await loadDashboardData();
+    } catch {
+      setBanner('edit-banner', 'Network error while saving changes.', 'err');
+    } finally {
+      saveBtn.disabled = false;
+    }
+  }
+
   document.getElementById('pick-file-btn').addEventListener('click', () => {
     document.getElementById('file-picker').click();
   });
@@ -1015,13 +1361,57 @@
   });
   document.getElementById('sample-apk-btn').addEventListener('click', () => stageSample('apk'));
   document.getElementById('sample-zip-btn').addEventListener('click', () => stageSample('zip'));
+  document.getElementById('sample-lua-btn').addEventListener('click', () => stageSample('lua'));
   document.getElementById('clear-queue-btn').addEventListener('click', () => {
     if (isUploading) return;
-    stagedFiles = [];
+    clearStagedFiles();
     renderStagedQueue();
   });
   document.getElementById('start-upload-btn').addEventListener('click', startStagedUpload);
   document.getElementById('cancel-upload-btn').addEventListener('click', cancelActiveUpload);
+
+  document.getElementById('edit-form').addEventListener('submit', handleEditSubmit);
+  document.getElementById('edit-close-btn').addEventListener('click', closeEditModal);
+  document.getElementById('edit-cancel-btn').addEventListener('click', closeEditModal);
+  document.getElementById('edit-modal').addEventListener('click', (e) => {
+    if (e.target === e.currentTarget) closeEditModal();
+  });
+  document.getElementById('edit-pick-photo-btn').addEventListener('click', () => {
+    document.getElementById('edit-photo-input').click();
+  });
+  document.getElementById('edit-photo-input').addEventListener('change', (e) => {
+    const picked = e.target.files && e.target.files[0];
+    if (!picked) return;
+    if (picked.size > MAX_COVER_BYTES) {
+      setBanner('edit-banner', 'Cover photo must be 8 MB or smaller.', 'err');
+      e.target.value = '';
+      return;
+    }
+    if (!/^image\/(png|jpeg|webp|gif)$/i.test(picked.type || '')) {
+      setBanner('edit-banner', 'Choose a PNG, JPG, WebP, or GIF image.', 'err');
+      e.target.value = '';
+      return;
+    }
+    revokeUrlSafe(editState.previewUrl);
+    editState.photoFile = picked;
+    editState.previewUrl = URL.createObjectURL(picked);
+    editState.removePhoto = false;
+    setBanner('edit-banner', '', '');
+    updateEditPhotoPreview();
+  });
+  document.getElementById('edit-remove-photo-btn').addEventListener('click', () => {
+    revokeUrlSafe(editState.previewUrl);
+    editState.photoFile = null;
+    editState.previewUrl = '';
+    editState.removePhoto = true;
+    document.getElementById('edit-photo-input').value = '';
+    updateEditPhotoPreview();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !document.getElementById('edit-modal').hidden) {
+      closeEditModal();
+    }
+  });
 
   const dropzone = document.getElementById('dropzone');
   dropzone.addEventListener('dragover', (e) => {
