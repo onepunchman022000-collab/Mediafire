@@ -96,44 +96,51 @@
         <div class="panel-head">
           <div>
             <h2 class="panel-title">Upload Mod, APK or ZIP</h2>
-            <p class="panel-sub">Published items appear immediately on the public MediaFire Store with Love and Download buttons.</p>
+            <p class="panel-sub">Select files to edit Name, Version, Category, and Description before uploading to the Store.</p>
           </div>
         </div>
 
-        <div class="form-grid-2">
-          <div class="field">
-            <label class="field-label" for="up-title">Display Title (optional for single file)</label>
-            <input id="up-title" class="input" type="text" placeholder="e.g. Ultra Booster Mod" />
-          </div>
-          <div class="field">
-            <label class="field-label" for="up-version">Version</label>
-            <input id="up-version" class="input mono" type="text" value="1.0" placeholder="1.0" />
-          </div>
-        </div>
-
-        <div class="form-grid-2">
-          <div class="field">
-            <label class="field-label" for="up-category">Category</label>
-            <select id="up-category" class="select">
-              <option value="">Auto-detect from file extension</option>
-              <option value="apk">APK</option>
-              <option value="zip">ZIP Archive</option>
-              <option value="mod">Mod File</option>
-            </select>
-          </div>
-          <div class="field">
-            <label class="field-label" for="up-desc">Short Description (optional)</label>
-            <input id="up-desc" class="input" type="text" placeholder="Brief release notes for store card" />
-          </div>
-        </div>
-
-        <div id="dropzone" class="dropzone">
-          <div>Drop .apk, .xapk, .zip, or mod files here to publish into the Store.</div>
+        <div id="dropzone" class="dropzone" style="margin-top:0;">
+          <div>Drop .apk, .xapk, .zip, or mod files here to stage them for editing.</div>
           <div class="dropzone-actions">
             <button type="button" id="pick-file-btn" class="btn btn-primary">Select Files</button>
-            <button type="button" id="sample-apk-btn" class="btn btn-secondary">Upload Sample .apk</button>
-            <button type="button" id="sample-zip-btn" class="btn btn-secondary">Upload Sample .zip</button>
+            <button type="button" id="sample-apk-btn" class="btn btn-secondary">Stage Sample .apk</button>
+            <button type="button" id="sample-zip-btn" class="btn btn-secondary">Stage Sample .zip</button>
             <input id="file-picker" type="file" multiple accept=".apk,.xapk,.zip,*/*" hidden />
+          </div>
+        </div>
+
+        <!-- Staged Files Queue (Edit Name, Version, Category, Description before Upload) -->
+        <div id="staged-queue-wrap" class="staged-wrap" hidden>
+          <div class="staged-head">
+            <h3 class="staged-title">Staged Releases</h3>
+            <span id="staged-summary" class="staged-meta">0 files · 0 B</span>
+          </div>
+          <div id="staged-list" class="staged-list"></div>
+          <div class="queue-footer">
+            <button type="button" id="clear-queue-btn" class="btn btn-ghost">Clear Queue</button>
+            <button type="button" id="start-upload-btn" class="btn btn-primary">Upload Releases</button>
+          </div>
+        </div>
+
+        <!-- Live Upload Progress Monitor -->
+        <div id="upload-progress-wrap" class="upload-progress" hidden aria-live="polite">
+          <div class="progress-top">
+            <span id="progress-phase" class="progress-phase">Uploading...</span>
+            <span id="progress-pct" class="progress-pct">0%</span>
+          </div>
+          <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progress-track">
+            <div id="progress-fill" class="progress-fill"></div>
+          </div>
+          <div class="progress-stats">
+            <div class="progress-metrics">
+              <span id="progress-speed" class="progress-speed">0.00 MB/s</span>
+              <span aria-hidden="true">·</span>
+              <span id="progress-bytes">0.00 MB / 0.00 MB</span>
+              <span aria-hidden="true">·</span>
+              <span id="progress-eta">Calculating...</span>
+            </div>
+            <button type="button" id="cancel-upload-btn" class="btn btn-danger" style="min-height:34px;padding:6px 12px;">Cancel Upload</button>
           </div>
         </div>
       </section>

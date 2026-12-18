@@ -1005,10 +1005,34 @@ app.post('/api/upload', requireAdmin, upload.array('files', 20), async (req, res
     return res.status(400).json({ ok: false, error: 'Select at least one .apk, .zip, or mod file.' });
   }
 
-  const reqTitle = String(req.body?.title || '').trim();
-  const reqVersion = cleanVersion(req.body?.version);
-  const reqCategory = String(req.body?.category || '').trim().toLowerCase();
-  const reqDescription = cleanDescription(req.body?.description);
+  let itemsMeta = [];
+  if (typeof req.body?.itemsMeta === 'string' && req.body.itemsMeta.trim()) {
+    try {
+      const parsed = JSON.parse(req.body.itemsMeta);
+      if (Array.isArray(parsed)) itemsMeta = parsed;
+    } catch {
+      itemsMeta = [];
+    }
+  }
+
+  const fallbackTitle = String(req.body?.title || '').trim();
+  const fallbackVersion = cleanVersion(req.body?.version);
+  const fallbackCategory = String(req.body?.category || '').trim().toLowerCase();
+  const fallbackDescription = cleanDescription(req.body?.description);
+
+  const getFileMeta = (idx, originalName) => {
+    const raw = itemsMeta[idx] && typeof itemsMeta[idx] === 'object' ? itemsMeta[idx] : {};
+    const rawTitle = typeof raw.title === 'string' ? raw.title.trim() : '';
+    const rawVersion = typeof raw.version === 'string' ? raw.version : fallbackVersion;
+    const rawCat = typeof raw.category === 'string' ? raw.category : fallbackCategory;
+    const rawDesc = typeof raw.description === 'string' ? raw.description : fallbackDescription;
+    return {
+      title: cleanDisplayTitle(rawTitle || (files.length === 1 ? fallbackTitle : ''), originalName),
+      category: detectCategory(originalName, rawCat),
+      version: cleanVersion(rawVersion),
+      description: cleanDescription(rawDesc),
+    };
+  };
 
   if (DARKRED_HOSTED_URL && DARKRED_DB_URL) {
     try {
@@ -1025,21 +1049,17 @@ app.post('/api/upload', requireAdmin, upload.array('files', 20), async (req, res
         method: 'POST',
         headers: { 'X-DarkRed-DB-URL': DARKRED_DB_URL },
         body: form,
-        signal: AbortSignal.timeout(30000),
+        signal: AbortSignal.timeout(120000),
       });
       const j = await r.json();
       if (r.ok && j.ok && Array.isArray(j.uploaded)) {
         const analytics = loadAnalytics();
-        for (const u of j.uploaded) {
+        j.uploaded.forEach((u, idx) => {
           if (u && u.id) {
-            analytics.remoteMeta[u.id] = {
-              title: cleanDisplayTitle(files.length === 1 ? reqTitle : '', u.originalName),
-              category: detectCategory(u.originalName, reqCategory),
-              version: reqVersion,
-              description: reqDescription,
-            };
+            const meta = getFileMeta(idx, u.originalName || files[idx]?.originalname || u.id);
+            analytics.remoteMeta[u.id] = meta;
           }
-        }
+        });
         saveAnalytics(analytics);
         return res.status(201).json({
           ok: true,
@@ -1055,7 +1075,8 @@ app.post('/api/upload', requireAdmin, upload.array('files', 20), async (req, res
 
   const index = loadLocalIndex();
   const saved = [];
-  for (const f of files) {
+  for (let idx = 0; idx < files.length; idx += 1) {
+    const f = files[idx];
     const id = 'mf-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
     const safeOriginal = path.basename(String(f.originalname || 'file.bin'));
     const safeStored = `${Date.now()}-${crypto.randomBytes(2).toString('hex')}-${safeOriginal.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
@@ -1063,14 +1084,15 @@ app.post('/api/upload', requireAdmin, upload.array('files', 20), async (req, res
     if (!targetPath) continue;
     fs.writeFileSync(targetPath, f.buffer);
 
+    const meta = getFileMeta(idx, safeOriginal);
     const item = {
       id,
-      title: cleanDisplayTitle(files.length === 1 ? reqTitle : '', safeOriginal),
+      title: meta.title,
       originalName: safeOriginal,
       storedFileName: safeStored,
-      category: detectCategory(safeOriginal, reqCategory),
-      version: reqVersion,
-      description: reqDescription,
+      category: meta.category,
+      version: meta.version,
+      description: meta.description,
       sizeBytes: f.size,
       sha256: sha256Hex(f.buffer),
       uploadedAt: new Date().toISOString(),
