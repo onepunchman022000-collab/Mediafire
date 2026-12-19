@@ -88,9 +88,13 @@
     });
   }
 
-  if (dlBtn) {
-    dlBtn.addEventListener('click', async () => {
-      const modId = dlBtn.getAttribute('data-mod-id');
+  const dlBtns = Array.from(document.querySelectorAll('[data-share-dl-btn="true"], #share-dl-btn'));
+  const seenDlBtns = new Set();
+  for (const btn of dlBtns) {
+    if (!btn || seenDlBtns.has(btn)) continue;
+    seenDlBtns.add(btn);
+    btn.addEventListener('click', async () => {
+      const modId = btn.getAttribute('data-mod-id');
       if (!modId) return;
       try {
         const res = await fetch('/api/mods/' + encodeURIComponent(modId) + '/download-track', {
@@ -99,10 +103,12 @@
         });
         const data = await res.json();
         if (res.ok && data.ok) {
-          dlCountEl.textContent = String(Number(data.downloadCount) || 0);
-          feedbackEl.textContent = data.alreadyDownloaded
-            ? 'Download started (already counted for this device).'
-            : 'Download started and counted for this device.';
+          if (dlCountEl) dlCountEl.textContent = String(Number(data.downloadCount) || 0);
+          if (feedbackEl) {
+            feedbackEl.textContent = data.alreadyDownloaded
+              ? 'Download started (already counted for this device).'
+              : 'Download started and counted for this device.';
+          }
         }
       } catch {
         // Let file download continue normally
@@ -117,9 +123,10 @@
     el.classList.add('count-pulse');
   }
 
+  const firstDlBtn = dlBtns[0] || dlBtn;
   const pageModId =
     (loveBtn && loveBtn.getAttribute('data-mod-id')) ||
-    (dlBtn && dlBtn.getAttribute('data-mod-id')) ||
+    (firstDlBtn && firstDlBtn.getAttribute('data-mod-id')) ||
     '';
 
   async function resyncShareCounts() {

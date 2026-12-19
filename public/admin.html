@@ -97,27 +97,34 @@
       <section class="panel" aria-label="Upload new release">
         <div class="panel-head">
           <div>
-            <h2 class="panel-title">Upload Mod, APK, ZIP or LUA</h2>
+            <h2 class="panel-title">Upload Mod, XAPK, APK, ZIP or LUA</h2>
             <p class="panel-sub">Select files to edit Name, Version, Category, Owner, YouTube Link, Description, and Cover Photo before uploading.</p>
           </div>
         </div>
 
         <div id="dropzone" class="dropzone" style="margin-top:0;">
-          <div>Drop .apk, .xapk, .zip, .lua, or mod files here to stage them for editing.</div>
+          <div>Drop .xapk, .apk, .zip, .lua, or mod files here to stage them for editing.</div>
           <div class="dropzone-actions">
             <button type="button" id="pick-file-btn" class="btn btn-primary">Select Files</button>
+            <button type="button" id="sample-xapk-btn" class="btn btn-secondary">Stage Sample .xapk</button>
             <button type="button" id="sample-apk-btn" class="btn btn-secondary">Stage Sample .apk</button>
             <button type="button" id="sample-zip-btn" class="btn btn-secondary">Stage Sample .zip</button>
             <button type="button" id="sample-lua-btn" class="btn btn-secondary">Stage Sample .lua</button>
-            <input id="file-picker" type="file" multiple accept=".apk,.xapk,.zip,.lua,*/*" hidden />
+            <input id="file-picker" type="file" multiple accept=".xapk,.apk,.zip,.lua,*/*" hidden />
           </div>
         </div>
 
         <!-- Staged Files Queue (Edit Name, Version, Category, Description before Upload) -->
         <div id="staged-queue-wrap" class="staged-wrap" hidden>
           <div class="staged-head">
-            <h3 class="staged-title">Staged Releases</h3>
-            <span id="staged-summary" class="staged-meta">0 files · 0 B</span>
+            <div class="staged-head-left">
+              <h3 class="staged-title">Staged Releases</h3>
+              <span id="staged-summary" class="staged-meta">0 files · 0 B</span>
+            </div>
+            <div class="segmented staged-mode-toggle" role="tablist" aria-label="Multi-file upload mode">
+              <button type="button" id="mode-group-btn" class="seg-btn is-active" data-upload-mode="group" role="tab" aria-selected="true">One Release</button>
+              <button type="button" id="mode-separate-btn" class="seg-btn" data-upload-mode="separate" role="tab" aria-selected="false">Separate</button>
+            </div>
           </div>
           <div id="staged-list" class="staged-list"></div>
           <div class="queue-footer">
@@ -236,10 +243,11 @@
           <div class="field">
             <label class="field-label" for="edit-category">Category</label>
             <select id="edit-category" class="select">
+              <option value="mod">Mod File</option>
+              <option value="xapk">XAPK</option>
               <option value="apk">APK</option>
               <option value="zip">ZIP Archive</option>
               <option value="lua">LUA Script</option>
-              <option value="mod">Mod File</option>
             </select>
           </div>
         </div>
@@ -258,6 +266,26 @@
         <div class="field">
           <label class="field-label" for="edit-description">Description</label>
           <input id="edit-description" class="input" type="text" maxlength="240" placeholder="Brief notes shown on the Store card (optional)" />
+        </div>
+
+        <div class="field" id="edit-files-section">
+          <div class="edit-files-head">
+            <span class="field-label" style="margin-bottom:0;">Attached Files (<span id="edit-files-count">0</span>)</span>
+            <div>
+              <input id="edit-add-files-input" type="file" multiple accept=".xapk,.apk,.zip,.lua,*/*" hidden />
+              <button type="button" id="edit-add-files-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;">+ Add Files</button>
+            </div>
+          </div>
+          <div id="edit-files-list" class="attached-files-list"></div>
+          <div id="edit-upload-progress" class="edit-upload-progress" hidden aria-live="polite">
+            <div class="progress-top">
+              <span id="edit-progress-phase" class="progress-phase">Uploading file...</span>
+              <span id="edit-progress-pct" class="progress-pct">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="edit-progress-fill" class="progress-fill"></div>
+            </div>
+          </div>
         </div>
 
         <div class="field">

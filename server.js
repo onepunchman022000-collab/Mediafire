@@ -173,7 +173,7 @@ if (typeof staleChunkTimer.unref === 'function') staleChunkTimer.unref();
 
 const loginAttempts = new Map();
 
-const ALLOWED_CATEGORIES = new Set(['apk', 'zip', 'lua', 'mod']);
+const ALLOWED_CATEGORIES = new Set(['mod', 'xapk', 'apk', 'zip', 'lua']);
 
 function atomicWriteJson(filePath, data) {
   const tmpPath = `${filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
@@ -488,13 +488,15 @@ function detectCategory(fileName, requestedCategory) {
   const reqCat = String(requestedCategory || '').trim().toLowerCase();
   if (ALLOWED_CATEGORIES.has(reqCat)) return reqCat;
   const ext = path.extname(String(fileName || '')).toLowerCase();
-  if (ext === '.apk' || ext === '.xapk' || ext === '.apks') return 'apk';
+  if (ext === '.xapk') return 'xapk';
+  if (ext === '.apk' || ext === '.apks') return 'apk';
   if (ext === '.zip' || ext === '.rar' || ext === '.7z' || ext === '.tar' || ext === '.gz') return 'zip';
   if (ext === '.lua' || ext === '.luac') return 'lua';
   return 'mod';
 }
 
 function categoryDisplayLabel(cat) {
+  if (cat === 'xapk') return 'XAPK';
   if (cat === 'apk') return 'APK';
   if (cat === 'zip') return 'ZIP';
   if (cat === 'lua') return 'LUA';
@@ -519,6 +521,10 @@ function cleanDescription(rawDesc) {
 
 function cleanOwner(rawOwner) {
   return String(rawOwner || '').trim().slice(0, 60);
+}
+
+function cleanFileLabel(rawLabel) {
+  return String(rawLabel || '').trim().slice(0, 60);
 }
 
 function cleanYouTubeUrl(rawUrl) {
@@ -1124,10 +1130,68 @@ async function fetchRemoteObjects() {
   return [];
 }
 
+function buildReleaseFilesList({
+  modId,
+  primaryRemoved,
+  primaryFile,
+  attachments,
+  remoteById,
+  includeAdminFields,
+}) {
+  const files = [];
+  if (!primaryRemoved && primaryFile) {
+    const entry = {
+      id: 'primary',
+      originalName: String(primaryFile.originalName || modId),
+      label: cleanFileLabel(primaryFile.label),
+      sizeBytes: Number(primaryFile.sizeBytes) || 0,
+      storage: primaryFile.storage === 'DARKRED_DB_URL' ? 'DARKRED_DB_URL' : 'LOCAL_FALLBACK',
+      downloadUrl: '/download/' + encodeURIComponent(modId) + '/primary',
+      uploadedAt: primaryFile.uploadedAt || '',
+    };
+    if (includeAdminFields) {
+      entry.sha256 = primaryFile.sha256 || '';
+      if (primaryFile.storedFileName) entry.storedFileName = primaryFile.storedFileName;
+      if (primaryFile.remoteId) entry.remoteId = primaryFile.remoteId;
+    }
+    files.push(entry);
+  }
+
+  const rawAtts = Array.isArray(attachments) ? attachments : [];
+  for (const att of rawAtts) {
+    if (!att || typeof att !== 'object' || !att.id) continue;
+    const attId = String(att.id);
+    const isRemote = att.storage === 'DARKRED_DB_URL';
+    const remoteObj = isRemote && remoteById ? remoteById.get(String(att.remoteId || '')) : null;
+    const sizeBytes = Number(att.sizeBytes) || Number(remoteObj?.sizeBytes) || 0;
+    const entry = {
+      id: attId,
+      originalName: String(att.originalName || remoteObj?.originalName || attId),
+      label: cleanFileLabel(att.label),
+      sizeBytes,
+      storage: isRemote ? 'DARKRED_DB_URL' : 'LOCAL_FALLBACK',
+      downloadUrl: '/download/' + encodeURIComponent(modId) + '/' + encodeURIComponent(attId),
+      uploadedAt: att.uploadedAt || remoteObj?.uploadedAt || '',
+    };
+    if (includeAdminFields) {
+      entry.sha256 = att.sha256 || remoteObj?.etagSha256 || '';
+      if (att.storedFileName) entry.storedFileName = att.storedFileName;
+      if (att.remoteId) entry.remoteId = String(att.remoteId);
+    }
+    files.push(entry);
+  }
+
+  return files;
+}
+
 async function getMergedMods(deviceTokens, includeAdminFields = false) {
   const analytics = loadAnalytics();
   const hidden = new Set(analytics.hiddenRemoteIds);
   const remoteRaw = await fetchRemoteObjects();
+  const remoteById = new Map();
+  for (const o of remoteRaw) {
+    if (o && o.id) remoteById.set(String(o.id), o);
+  }
 
   const remoteMods = remoteRaw
     .filter((o) => o && o.id && !hidden.has(o.id))
@@ -1141,10 +1205,28 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
         : o._safeBase + remoteDownloadPath;
       const safeVideo = cleanYouTubeUrl(overlay.videoUrl);
       const cover = getCoverInfo(overlay.photoFileName, overlay.photoWidth, overlay.photoHeight);
+      const files = buildReleaseFilesList({
+        modId: String(o.id),
+        primaryRemoved: Boolean(overlay.primaryRemoved) && Array.isArray(overlay.attachments) && overlay.attachments.length > 0,
+        primaryFile: {
+          originalName: String(o.originalName || o.id),
+          label: overlay.primaryLabel || '',
+          sizeBytes: Number(o.sizeBytes) || 0,
+          storage: 'DARKRED_DB_URL',
+          remoteId: String(o.id),
+          sha256: o.etagSha256 || '',
+          uploadedAt: o.uploadedAt || new Date().toISOString(),
+        },
+        attachments: overlay.attachments,
+        remoteById,
+        includeAdminFields,
+      });
+      const totalSizeBytes = files.reduce((sum, f) => sum + (Number(f.sizeBytes) || 0), 0);
+      const leadFile = files[0];
       const baseRecord = {
         id: String(o.id),
-        title: cleanDisplayTitle(overlay.title, o.originalName),
-        originalName: String(o.originalName || o.id),
+        title: cleanDisplayTitle(overlay.title, leadFile ? leadFile.originalName : o.originalName),
+        originalName: leadFile ? leadFile.originalName : String(o.originalName || o.id),
         category: detectCategory(o.originalName, overlay.category),
         version: cleanVersion(overlay.version),
         description: cleanDescription(overlay.description),
@@ -1153,7 +1235,10 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
         photoUrl: cover.url,
         photoWidth: cover.width,
         photoHeight: cover.height,
-        sizeBytes: Number(o.sizeBytes) || 0,
+        sizeBytes: totalSizeBytes || Number(o.sizeBytes) || 0,
+        totalSizeBytes: totalSizeBytes || Number(o.sizeBytes) || 0,
+        fileCount: files.length,
+        files,
         uploadedAt: o.uploadedAt || new Date().toISOString(),
         storage: 'DARKRED_DB_URL',
         loveCount: loveList.length,
@@ -1161,7 +1246,7 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
         lovedByDevice: listMatchesDevice(loveList, deviceTokens, loveIndexes.get(o.id)),
         downloadedByDevice: listMatchesDevice(dlList, deviceTokens, downloadIndexes.get(o.id)),
         shareUrl: '/share/' + encodeURIComponent(o.id),
-        downloadUrl: '/download/' + encodeURIComponent(o.id),
+        downloadUrl: leadFile ? leadFile.downloadUrl : '/download/' + encodeURIComponent(o.id),
       };
       if (includeAdminFields) {
         baseRecord.sha256 = o.etagSha256 || '';
@@ -1176,10 +1261,28 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
     const dlList = Array.isArray(analytics.downloads[f.id]) ? analytics.downloads[f.id] : [];
     const safeVideo = cleanYouTubeUrl(f.videoUrl);
     const cover = getCoverInfo(f.photoFileName, f.photoWidth, f.photoHeight);
+    const files = buildReleaseFilesList({
+      modId: String(f.id),
+      primaryRemoved: Boolean(f.primaryRemoved) && Array.isArray(f.attachments) && f.attachments.length > 0,
+      primaryFile: {
+        originalName: String(f.originalName || f.id),
+        label: f.primaryLabel || '',
+        sizeBytes: Number(f.sizeBytes) || 0,
+        storage: 'LOCAL_FALLBACK',
+        storedFileName: f.storedFileName || '',
+        sha256: f.sha256 || '',
+        uploadedAt: f.uploadedAt || new Date().toISOString(),
+      },
+      attachments: f.attachments,
+      remoteById,
+      includeAdminFields,
+    });
+    const totalSizeBytes = files.reduce((sum, item) => sum + (Number(item.sizeBytes) || 0), 0);
+    const leadFile = files[0];
     const baseRecord = {
       id: String(f.id),
-      title: cleanDisplayTitle(f.title, f.originalName),
-      originalName: String(f.originalName || f.id),
+      title: cleanDisplayTitle(f.title, leadFile ? leadFile.originalName : f.originalName),
+      originalName: leadFile ? leadFile.originalName : String(f.originalName || f.id),
       category: detectCategory(f.originalName, f.category),
       version: cleanVersion(f.version),
       description: cleanDescription(f.description),
@@ -1188,7 +1291,10 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
       photoUrl: cover.url,
       photoWidth: cover.width,
       photoHeight: cover.height,
-      sizeBytes: Number(f.sizeBytes) || 0,
+      sizeBytes: totalSizeBytes || Number(f.sizeBytes) || 0,
+      totalSizeBytes: totalSizeBytes || Number(f.sizeBytes) || 0,
+      fileCount: files.length,
+      files,
       uploadedAt: f.uploadedAt || new Date().toISOString(),
       storage: 'LOCAL_FALLBACK',
       loveCount: loveList.length,
@@ -1196,7 +1302,7 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
       lovedByDevice: listMatchesDevice(loveList, deviceTokens, loveIndexes.get(f.id)),
       downloadedByDevice: listMatchesDevice(dlList, deviceTokens, downloadIndexes.get(f.id)),
       shareUrl: '/share/' + encodeURIComponent(f.id),
-      downloadUrl: '/download/' + encodeURIComponent(f.id),
+      downloadUrl: leadFile ? leadFile.downloadUrl : '/download/' + encodeURIComponent(f.id),
     };
     if (includeAdminFields) {
       baseRecord.sha256 = f.sha256 || '';
@@ -1408,56 +1514,95 @@ app.post('/api/mods/:id/download-track', async (req, res) => {
   }
 });
 
-app.get('/download/:id', async (req, res) => {
+function recordReleaseDownload(modId, deviceTokens) {
+  if (!Array.isArray(analyticsState.downloads[modId])) {
+    analyticsState.downloads[modId] = [];
+  }
+  const list = analyticsState.downloads[modId];
+  const idxMap = getOrBuildModIndex(downloadIndexes, modId, list);
+  const result = recordUniqueDevice(list, deviceTokens, idxMap);
+  knownVisibleModIds.add(modId);
+  if (result.changed) scheduleAnalyticsSave();
+  if (result.added) broadcastCountsUpdate(modId);
+}
+
+async function handleDownloadRequest(req, res) {
   try {
     const modId = String(req.params.id || '').trim();
+    const requestedFileId = String(req.params.fileId || '').trim();
+    if (!modId) return res.status(400).send('Invalid file id.');
     const deviceTokens = getDeviceTokens(req, res, true);
+    const analytics = loadAnalytics();
 
     const localItem = loadLocalIndex().find((f) => f.id === modId);
+    let targetFile = null;
+
     if (localItem) {
-      const fullPath = resolveSafeFilePath(localItem.storedFileName);
+      const attachments = Array.isArray(localItem.attachments) ? localItem.attachments : [];
+      const primaryActive = !(Boolean(localItem.primaryRemoved) && attachments.length > 0);
+      if (!requestedFileId) {
+        if (primaryActive) {
+          targetFile = { storage: 'LOCAL_FALLBACK', storedFileName: localItem.storedFileName, originalName: localItem.originalName };
+        } else if (attachments[0]) {
+          targetFile = attachments[0];
+        }
+      } else if (requestedFileId === 'primary' && primaryActive) {
+        targetFile = { storage: 'LOCAL_FALLBACK', storedFileName: localItem.storedFileName, originalName: localItem.originalName };
+      } else {
+        targetFile = attachments.find((a) => a && String(a.id) === requestedFileId) || null;
+      }
+    } else {
+      const hidden = new Set(analytics.hiddenRemoteIds);
+      if (hidden.has(modId)) {
+        return res.status(404).send('File not found.');
+      }
+      const overlay = analytics.remoteMeta[modId] || {};
+      const attachments = Array.isArray(overlay.attachments) ? overlay.attachments : [];
+      const primaryActive = !(Boolean(overlay.primaryRemoved) && attachments.length > 0);
+
+      if (requestedFileId && requestedFileId !== 'primary') {
+        targetFile = attachments.find((a) => a && String(a.id) === requestedFileId) || null;
+      } else if (!requestedFileId && !primaryActive && attachments[0]) {
+        targetFile = attachments[0];
+      } else if ((!requestedFileId || requestedFileId === 'primary') && primaryActive) {
+        targetFile = { storage: 'DARKRED_DB_URL', remoteId: modId, originalName: '' };
+      }
+    }
+
+    if (!targetFile) {
+      return res.status(404).send('File not found.');
+    }
+
+    if (targetFile.storage !== 'DARKRED_DB_URL') {
+      const fullPath = resolveSafeFilePath(targetFile.storedFileName);
       if (!fullPath || !fs.existsSync(fullPath)) {
         return res.status(404).send('File missing on disk.');
       }
-      if (!Array.isArray(analyticsState.downloads[modId])) {
-        analyticsState.downloads[modId] = [];
-      }
-      const list = analyticsState.downloads[modId];
-      const idxMap = getOrBuildModIndex(downloadIndexes, modId, list);
-      const result = recordUniqueDevice(list, deviceTokens, idxMap);
-      knownVisibleModIds.add(modId);
-      if (result.changed) scheduleAnalyticsSave();
-      if (result.added) broadcastCountsUpdate(modId);
-      return res.download(fullPath, localItem.originalName);
+      recordReleaseDownload(modId, deviceTokens);
+      return res.download(fullPath, path.basename(String(targetFile.originalName || 'download.bin')));
     }
 
     const remoteRaw = await fetchRemoteObjects();
-    const remoteItem = remoteRaw.find((o) => o && o.id === modId);
-    if (remoteItem) {
-      const remoteDownloadPath = remoteItem.presignedUrl || remoteItem.publicUrl || '';
-      const rawUrl = remoteDownloadPath.startsWith('http')
-        ? remoteDownloadPath
-        : remoteItem._safeBase + remoteDownloadPath;
-      if (!isSafeHref(rawUrl)) {
-        return res.status(400).send('Invalid remote download link.');
-      }
-      if (!Array.isArray(analyticsState.downloads[modId])) {
-        analyticsState.downloads[modId] = [];
-      }
-      const list = analyticsState.downloads[modId];
-      const idxMap = getOrBuildModIndex(downloadIndexes, modId, list);
-      const result = recordUniqueDevice(list, deviceTokens, idxMap);
-      knownVisibleModIds.add(modId);
-      if (result.changed) scheduleAnalyticsSave();
-      if (result.added) broadcastCountsUpdate(modId);
-      return res.redirect(302, rawUrl);
+    const remoteItem = remoteRaw.find((o) => o && String(o.id) === String(targetFile.remoteId));
+    if (!remoteItem) {
+      return res.status(404).send('File not found.');
     }
-
-    return res.status(404).send('File not found.');
+    const remoteDownloadPath = remoteItem.presignedUrl || remoteItem.publicUrl || '';
+    const rawUrl = remoteDownloadPath.startsWith('http')
+      ? remoteDownloadPath
+      : remoteItem._safeBase + remoteDownloadPath;
+    if (!isSafeHref(rawUrl)) {
+      return res.status(400).send('Invalid remote download link.');
+    }
+    recordReleaseDownload(modId, deviceTokens);
+    return res.redirect(302, rawUrl);
   } catch {
     return res.status(500).send('Download error.');
   }
-});
+}
+
+app.get('/download/:id', handleDownloadRequest);
+app.get('/download/:id/:fileId', handleDownloadRequest);
 
 app.get('/covers/:file', (req, res) => {
   const fileName = String(req.params.file || '');
@@ -1495,6 +1640,26 @@ app.get('/share/:id', async (req, res) => {
     const coverAspectAttr = mod.photoWidth > 0 && mod.photoHeight > 0
       ? ` style="aspect-ratio:${Math.round(mod.photoWidth)} / ${Math.round(mod.photoHeight)};"`
       : '';
+    const releaseFiles = Array.isArray(mod.files) && mod.files.length > 0
+      ? mod.files
+      : [{ id: 'primary', originalName: mod.originalName, label: '', sizeBytes: mod.sizeBytes, downloadUrl: mod.downloadUrl }];
+    const isMultiFile = releaseFiles.length > 1;
+    const filesHtml = isMultiFile
+      ? `<div class="share-files-list" aria-label="Downloadable files">${releaseFiles.map((f, idx) => {
+          const displayTitle = f.label ? f.label : f.originalName;
+          const showSubName = Boolean(f.label && f.label !== f.originalName);
+          return `<div class="share-file-row">
+            <div class="share-file-info">
+              <div class="share-file-name">${escapeHtml(displayTitle)}</div>
+              <div class="share-file-meta mono tabular">${showSubName ? `${escapeHtml(f.originalName)} · ` : ''}${escapeHtml(formatBytes(f.sizeBytes))}</div>
+            </div>
+            <a class="btn btn-primary share-file-dl" href="${escapeHtml(f.downloadUrl)}" data-mod-id="${escapeHtml(mod.id)}" data-share-dl-btn="true" download aria-label="Download file ${idx + 1}: ${escapeHtml(displayTitle)}">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>Download</span>
+            </a>
+          </div>`;
+        }).join('')}</div>`
+      : '';
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     return res.send(`<!doctype html>
@@ -1516,13 +1681,14 @@ app.get('/share/:id', async (req, res) => {
       <div class="share-card-inner">
         ${!hasPhoto ? `<div class="share-icon share-icon-${escapeHtml(mod.category)}">${escapeHtml(catLabel)}</div>` : ''}
         <h1 class="share-title">${escapeHtml(mod.title)}</h1>
-        <p class="share-filename mono">${escapeHtml(mod.originalName)}</p>
+        <p class="share-filename mono">${isMultiFile ? `${releaseFiles.length} attached files` : escapeHtml(mod.originalName)}</p>
         ${mod.owner ? `<p class="share-owner">By ${escapeHtml(mod.owner)}</p>` : ''}
         ${mod.description ? `<p class="share-desc">${escapeHtml(mod.description)}</p>` : ''}
         <div class="share-meta mono tabular">
           <span>${escapeHtml(catLabel)}</span>
           <span aria-hidden="true">·</span>
           <span>v${escapeHtml(mod.version)}</span>
+          ${isMultiFile ? `<span aria-hidden="true">·</span><span>${releaseFiles.length} files</span>` : ''}
           <span aria-hidden="true">·</span>
           <span>${escapeHtml(formatBytes(mod.sizeBytes))}</span>
         </div>
@@ -1537,15 +1703,16 @@ app.get('/share/:id', async (req, res) => {
           </div>
         </div>
         ${hasVideo ? `<a class="btn btn-video share-video-btn" href="${escapeHtml(mod.videoUrl)}" target="_blank" rel="noopener noreferrer"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg><span>Watch Video</span></a>` : ''}
-        <div class="share-actions">
+        ${filesHtml}
+        <div class="share-actions${isMultiFile ? ' is-single' : ''}">
           <button id="share-love-btn" class="${lovedClass}" type="button" data-mod-id="${escapeHtml(mod.id)}" data-loved="${mod.lovedByDevice ? 'true' : 'false'}">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="${mod.lovedByDevice ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
             <span id="share-love-label">${loveLabel}</span>
           </button>
-          <a id="share-dl-btn" class="btn btn-primary" href="${escapeHtml(mod.downloadUrl)}" data-mod-id="${escapeHtml(mod.id)}" download>
+          ${!isMultiFile ? `<a id="share-dl-btn" class="btn btn-primary" href="${escapeHtml(releaseFiles[0].downloadUrl)}" data-mod-id="${escapeHtml(mod.id)}" data-share-dl-btn="true" download>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span>Download (${escapeHtml(formatBytes(mod.sizeBytes))})</span>
-          </a>
+            <span>Download (${escapeHtml(formatBytes(releaseFiles[0].sizeBytes))})</span>
+          </a>` : ''}
         </div>
         <p id="share-feedback" class="share-feedback" role="status" aria-live="polite"></p>
         <p class="share-note">Each device counts once for Love and once for Download. Repeat downloads remain available anytime.</p>
@@ -1723,6 +1890,54 @@ app.put('/api/admin/mods/:id', requireAdmin, coverUpload.single('photo'), (req, 
       return res.status(400).json({ ok: false, error: 'Enter a valid YouTube link (youtube.com or youtu.be).' });
     }
 
+    const rawCategory = String(req.body?.category ?? '').trim().toLowerCase();
+    if (rawCategory && !ALLOWED_CATEGORIES.has(rawCategory)) {
+      return res.status(400).json({ ok: false, error: 'Choose a valid category: Mod, XAPK, APK, ZIP, or LUA.' });
+    }
+
+    let fileUpdates = null;
+    if (typeof req.body?.fileUpdates === 'string' && req.body.fileUpdates.trim()) {
+      try {
+        const parsed = JSON.parse(req.body.fileUpdates);
+        if (parsed && typeof parsed === 'object') fileUpdates = parsed;
+      } catch {
+        return res.status(400).json({ ok: false, error: 'Invalid file update payload.' });
+      }
+    }
+    const removeIds = new Set(
+      fileUpdates && Array.isArray(fileUpdates.removeFileIds)
+        ? fileUpdates.removeFileIds.map((x) => String(x || '').trim()).filter(Boolean)
+        : []
+    );
+    const labelMap = fileUpdates && fileUpdates.labels && typeof fileUpdates.labels === 'object'
+      ? fileUpdates.labels
+      : {};
+
+    const index = loadLocalIndex();
+    const itemIdx = index.findIndex((f) => f.id === modId);
+    const analytics = loadAnalytics();
+
+    // Validate that at least one active file remains before writing any cover image
+    if (removeIds.size > 0) {
+      if (itemIdx !== -1) {
+        const existing = index[itemIdx];
+        const currentAtts = Array.isArray(existing.attachments) ? existing.attachments : [];
+        const primaryWillStay = !Boolean(existing.primaryRemoved) && !removeIds.has('primary');
+        const remainingAtts = currentAtts.filter((a) => a && !removeIds.has(String(a.id)));
+        if (!primaryWillStay && remainingAtts.length === 0) {
+          return res.status(400).json({ ok: false, error: 'A release must keep at least one file.' });
+        }
+      } else {
+        const existingOverlay = analytics.remoteMeta[modId] || {};
+        const currentAtts = Array.isArray(existingOverlay.attachments) ? existingOverlay.attachments : [];
+        const primaryWillStay = !Boolean(existingOverlay.primaryRemoved) && !removeIds.has('primary');
+        const remainingAtts = currentAtts.filter((a) => a && !removeIds.has(String(a.id)));
+        if (!primaryWillStay && remainingAtts.length === 0) {
+          return res.status(400).json({ ok: false, error: 'A release must keep at least one file.' });
+        }
+      }
+    }
+
     const removePhoto = String(req.body?.removePhoto || '').toLowerCase() === 'true';
     let newPhotoFileName = '';
     let newPhotoWidth = 0;
@@ -1737,8 +1952,6 @@ app.put('/api/admin/mods/:id', requireAdmin, coverUpload.single('photo'), (req, 
       newPhotoHeight = savedPhoto.height;
     }
 
-    const index = loadLocalIndex();
-    const itemIdx = index.findIndex((f) => f.id === modId);
     if (itemIdx !== -1) {
       const existing = index[itemIdx];
       const oldPhoto = existing.photoFileName || '';
@@ -1748,13 +1961,49 @@ app.put('/api/admin/mods/:id', requireAdmin, coverUpload.single('photo'), (req, 
 
       existing.title = cleanDisplayTitle(req.body?.title, existing.originalName);
       existing.version = cleanVersion(req.body?.version);
-      existing.category = detectCategory(existing.originalName, req.body?.category);
+      existing.category = rawCategory
+        ? rawCategory
+        : detectCategory(existing.originalName, existing.category);
       existing.description = cleanDescription(req.body?.description);
       existing.owner = cleanOwner(req.body?.owner);
       existing.videoUrl = videoCheck.url;
       existing.photoFileName = nextPhoto;
       existing.photoWidth = nextWidth;
       existing.photoHeight = nextHeight;
+
+      if (Object.prototype.hasOwnProperty.call(labelMap, 'primary')) {
+        existing.primaryLabel = cleanFileLabel(labelMap.primary);
+      }
+      const currentAtts = Array.isArray(existing.attachments) ? existing.attachments : [];
+      const keptAtts = [];
+      for (const att of currentAtts) {
+        if (!att || !att.id) continue;
+        const attId = String(att.id);
+        if (removeIds.has(attId)) {
+          if (att.storage !== 'DARKRED_DB_URL' && att.storedFileName) {
+            const safeAttPath = resolveSafeFilePath(att.storedFileName);
+            if (safeAttPath && fs.existsSync(safeAttPath)) {
+              try { fs.unlinkSync(safeAttPath); } catch {}
+            }
+          }
+          continue;
+        }
+        if (Object.prototype.hasOwnProperty.call(labelMap, attId)) {
+          att.label = cleanFileLabel(labelMap[attId]);
+        }
+        keptAtts.push(att);
+      }
+      existing.attachments = keptAtts;
+      if (removeIds.has('primary') && !existing.primaryRemoved && keptAtts.length > 0) {
+        existing.primaryRemoved = true;
+        if (existing.storedFileName) {
+          const safePrimPath = resolveSafeFilePath(existing.storedFileName);
+          if (safePrimPath && fs.existsSync(safePrimPath)) {
+            try { fs.unlinkSync(safePrimPath); } catch {}
+          }
+          existing.storedFileName = '';
+        }
+      }
 
       saveLocalIndex(index);
       if (oldPhoto && oldPhoto !== nextPhoto) unlinkCoverSafely(oldPhoto);
@@ -1764,31 +2013,60 @@ app.put('/api/admin/mods/:id', requireAdmin, coverUpload.single('photo'), (req, 
         ok: true,
         id: modId,
         scope: 'local',
+        category: existing.category,
         photoUrl: cover.url,
         photoWidth: cover.width,
         photoHeight: cover.height,
       });
     }
 
-    const analytics = loadAnalytics();
     const existingOverlay = analytics.remoteMeta[modId] || {};
     const oldPhoto = existingOverlay.photoFileName || '';
     const nextPhoto = newPhotoFileName ? newPhotoFileName : (removePhoto ? '' : oldPhoto);
     const nextWidth = newPhotoFileName ? newPhotoWidth : (removePhoto ? 0 : sanitizeDimension(existingOverlay.photoWidth));
     const nextHeight = newPhotoFileName ? newPhotoHeight : (removePhoto ? 0 : sanitizeDimension(existingOverlay.photoHeight));
+    const nextRemoteCategory = rawCategory
+      ? rawCategory
+      : (ALLOWED_CATEGORIES.has(existingOverlay.category) ? existingOverlay.category : '');
+
+    const currentAtts = Array.isArray(existingOverlay.attachments) ? existingOverlay.attachments : [];
+    const keptAtts = [];
+    for (const att of currentAtts) {
+      if (!att || !att.id) continue;
+      const attId = String(att.id);
+      if (removeIds.has(attId)) {
+        if (att.storage !== 'DARKRED_DB_URL' && att.storedFileName) {
+          const safeAttPath = resolveSafeFilePath(att.storedFileName);
+          if (safeAttPath && fs.existsSync(safeAttPath)) {
+            try { fs.unlinkSync(safeAttPath); } catch {}
+          }
+        }
+        continue;
+      }
+      const nextAtt = { ...att };
+      if (Object.prototype.hasOwnProperty.call(labelMap, attId)) {
+        nextAtt.label = cleanFileLabel(labelMap[attId]);
+      }
+      keptAtts.push(nextAtt);
+    }
+    const nextPrimaryRemoved = Boolean(existingOverlay.primaryRemoved) || (removeIds.has('primary') && keptAtts.length > 0);
+    const nextPrimaryLabel = Object.prototype.hasOwnProperty.call(labelMap, 'primary')
+      ? cleanFileLabel(labelMap.primary)
+      : cleanFileLabel(existingOverlay.primaryLabel);
 
     analytics.remoteMeta[modId] = {
       title: String(req.body?.title || existingOverlay.title || '').trim().slice(0, 120),
       version: cleanVersion(req.body?.version ?? existingOverlay.version),
-      category: ALLOWED_CATEGORIES.has(String(req.body?.category || '').trim().toLowerCase())
-        ? String(req.body.category).trim().toLowerCase()
-        : (ALLOWED_CATEGORIES.has(existingOverlay.category) ? existingOverlay.category : ''),
+      category: nextRemoteCategory,
       description: cleanDescription(req.body?.description ?? existingOverlay.description),
       owner: cleanOwner(req.body?.owner ?? existingOverlay.owner),
       videoUrl: videoCheck.url,
       photoFileName: nextPhoto,
       photoWidth: nextWidth,
       photoHeight: nextHeight,
+      primaryLabel: nextPrimaryLabel,
+      primaryRemoved: nextPrimaryRemoved,
+      attachments: keptAtts,
     };
     saveAnalytics(analytics);
     if (oldPhoto && oldPhoto !== nextPhoto) unlinkCoverSafely(oldPhoto);
@@ -1798,6 +2076,7 @@ app.put('/api/admin/mods/:id', requireAdmin, coverUpload.single('photo'), (req, 
       ok: true,
       id: modId,
       scope: 'remote',
+      category: nextRemoteCategory,
       photoUrl: cover.url,
       photoWidth: cover.width,
       photoHeight: cover.height,
@@ -1819,12 +2098,20 @@ app.delete('/api/admin/mods/:id', requireAdmin, (req, res) => {
     if (itemIdx !== -1) {
       const [removed] = index.splice(itemIdx, 1);
       saveLocalIndex(index);
-      const safePath = resolveSafeFilePath(removed.storedFileName);
-      if (safePath && fs.existsSync(safePath)) {
-        try {
-          fs.unlinkSync(safePath);
-        } catch {
-          // Ignore file unlink failure if already removed
+      if (removed.storedFileName) {
+        const safePath = resolveSafeFilePath(removed.storedFileName);
+        if (safePath && fs.existsSync(safePath)) {
+          try { fs.unlinkSync(safePath); } catch {}
+        }
+      }
+      if (Array.isArray(removed.attachments)) {
+        for (const att of removed.attachments) {
+          if (att && att.storage !== 'DARKRED_DB_URL' && att.storedFileName) {
+            const safeAttPath = resolveSafeFilePath(att.storedFileName);
+            if (safeAttPath && fs.existsSync(safeAttPath)) {
+              try { fs.unlinkSync(safeAttPath); } catch {}
+            }
+          }
         }
       }
       if (removed.photoFileName) unlinkCoverSafely(removed.photoFileName);
@@ -1842,6 +2129,16 @@ app.delete('/api/admin/mods/:id', requireAdmin, (req, res) => {
       const oldOverlay = analytics.remoteMeta[modId];
       if (oldOverlay && oldOverlay.photoFileName) {
         unlinkCoverSafely(oldOverlay.photoFileName);
+      }
+      if (oldOverlay && Array.isArray(oldOverlay.attachments)) {
+        for (const att of oldOverlay.attachments) {
+          if (att && att.storage !== 'DARKRED_DB_URL' && att.storedFileName) {
+            const safeAttPath = resolveSafeFilePath(att.storedFileName);
+            if (safeAttPath && fs.existsSync(safeAttPath)) {
+              try { fs.unlinkSync(safeAttPath); } catch {}
+            }
+          }
+        }
       }
       analytics.hiddenRemoteIds.push(modId);
       delete analytics.loves[modId];
@@ -1989,6 +2286,9 @@ async function finalizeUploadedRelease({
     photoFileName: meta.photoFileName || '',
     photoWidth: sanitizeDimension(meta.photoWidth),
     photoHeight: sanitizeDimension(meta.photoHeight),
+    primaryLabel: cleanFileLabel(meta.primaryLabel),
+    primaryRemoved: false,
+    attachments: [],
     sizeBytes: finalSize,
     sha256: digest,
     uploadedAt: new Date().toISOString(),
@@ -2005,20 +2305,179 @@ async function finalizeUploadedRelease({
   };
 }
 
+async function finalizeAttachedFile({
+  req,
+  parentModId,
+  tempPath,
+  originalName,
+  mimeType,
+  sizeBytes,
+  sha256,
+  label,
+}) {
+  const safeOriginal = path.basename(String(originalName || 'file.bin'));
+  const attId = 'att-' + Date.now() + '-' + crypto.randomBytes(4).toString('hex');
+  const uploadedAt = new Date().toISOString();
+  let attachment = null;
+  let mode = 'LOCAL_FALLBACK';
+  let bucket = null;
+  let hiddenRemoteChildId = null;
+
+  if (DARKRED_HOSTED_URL && DARKRED_DB_URL) {
+    const abortCtrl = new AbortController();
+    const onClose = () => {
+      if (req && req.aborted) abortCtrl.abort();
+    };
+    if (req) req.on('aborted', onClose);
+    try {
+      const safeHostedUrl = await validateExternalUrl(DARKRED_HOSTED_URL);
+      const fileBlob = await fs.openAsBlob(tempPath, { type: mimeType || 'application/octet-stream' });
+      const form = new FormData();
+      form.append('files', fileBlob, safeOriginal);
+      form.append('dbUrl', DARKRED_DB_URL);
+      form.append('siteName', SITE_NAME);
+      form.append('prefix', 'mediafire-render');
+
+      const r = await fetch(safeHostedUrl + '/api/hosted/upload', {
+        method: 'POST',
+        headers: { 'X-DarkRed-DB-URL': DARKRED_DB_URL },
+        body: form,
+        signal: abortCtrl.signal,
+      });
+      const j = await r.json();
+      if (r.ok && j.ok && Array.isArray(j.uploaded) && j.uploaded.length > 0 && j.uploaded[0]?.id) {
+        const remoteObj = j.uploaded[0];
+        hiddenRemoteChildId = String(remoteObj.id);
+        attachment = {
+          id: attId,
+          originalName: safeOriginal,
+          label: cleanFileLabel(label),
+          sizeBytes: Number.isFinite(sizeBytes) && sizeBytes >= 0 ? sizeBytes : (Number(remoteObj.sizeBytes) || 0),
+          storage: 'DARKRED_DB_URL',
+          remoteId: hiddenRemoteChildId,
+          sha256: sha256 || remoteObj.etagSha256 || '',
+          uploadedAt,
+        };
+        mode = 'DARKRED_DB_URL';
+        bucket = j.bucket || null;
+        unlinkTempFileSafely(tempPath);
+      }
+    } catch {
+      // Fall through cleanly to local disk storage when remote host rejects/fails
+    } finally {
+      if (req) req.off('aborted', onClose);
+    }
+  }
+
+  if (!attachment) {
+    const safeStored = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}-${safeOriginal.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+    const targetPath = resolveSafeFilePath(safeStored);
+    if (!targetPath) {
+      throw new Error('Could not determine safe storage path.');
+    }
+    await moveFileToVault(tempPath, targetPath);
+    const digest = sha256 || await sha256File(targetPath);
+    const stat = await fs.promises.stat(targetPath);
+    const finalSize = Number.isFinite(sizeBytes) && sizeBytes >= 0 ? sizeBytes : stat.size;
+    attachment = {
+      id: attId,
+      originalName: safeOriginal,
+      label: cleanFileLabel(label),
+      sizeBytes: finalSize,
+      storage: 'LOCAL_FALLBACK',
+      storedFileName: safeStored,
+      sha256: digest,
+      uploadedAt,
+    };
+  }
+
+  const index = loadLocalIndex();
+  const localIdx = index.findIndex((f) => f.id === parentModId);
+  const analytics = loadAnalytics();
+  if (hiddenRemoteChildId && !analytics.hiddenRemoteIds.includes(hiddenRemoteChildId)) {
+    analytics.hiddenRemoteIds.push(hiddenRemoteChildId);
+  }
+
+  if (localIdx !== -1) {
+    const parent = index[localIdx];
+    if (!Array.isArray(parent.attachments)) parent.attachments = [];
+    parent.attachments.push(attachment);
+    saveLocalIndex(index);
+    saveAnalytics(analytics);
+  } else {
+    const hidden = new Set(analytics.hiddenRemoteIds);
+    let remoteParentExists = !hidden.has(parentModId) && knownVisibleModIds.has(parentModId);
+    if (!remoteParentExists && !hidden.has(parentModId)) {
+      const remoteRaw = await fetchRemoteObjects();
+      remoteParentExists = remoteRaw.some((o) => o && String(o.id) === parentModId);
+    }
+    if (!remoteParentExists) {
+      if (hiddenRemoteChildId) saveAnalytics(analytics);
+      if (attachment.storedFileName) {
+        const orphanPath = resolveSafeFilePath(attachment.storedFileName);
+        if (orphanPath) unlinkTempFileSafely(orphanPath);
+      }
+      throw new Error('Parent release no longer exists.');
+    }
+    const existingOverlay = analytics.remoteMeta[parentModId] || {};
+    const existingAtts = Array.isArray(existingOverlay.attachments) ? existingOverlay.attachments : [];
+    analytics.remoteMeta[parentModId] = {
+      ...existingOverlay,
+      attachments: [...existingAtts, attachment],
+    };
+    saveAnalytics(analytics);
+  }
+
+  broadcastCatalogUpdate('edit', parentModId);
+  return {
+    mode,
+    bucket,
+    parentModId,
+    attachment: {
+      id: attachment.id,
+      originalName: attachment.originalName,
+      label: attachment.label,
+      sizeBytes: attachment.sizeBytes,
+      storage: attachment.storage,
+      downloadUrl: '/download/' + encodeURIComponent(parentModId) + '/' + encodeURIComponent(attachment.id),
+      uploadedAt: attachment.uploadedAt,
+    },
+  };
+}
+
 // Unlimited-GB chunked upload flow (8 MB chunks bypass reverse-proxy single-request limits)
-app.post('/api/upload/init', requireAdmin, (req, res) => {
+app.post('/api/upload/init', requireAdmin, async (req, res) => {
   try {
     const rawName = path.basename(String(req.body?.fileName || '').trim() || 'file.bin');
     const sizeBytes = Number(req.body?.sizeBytes);
     if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0) {
       return res.status(400).json({ ok: false, error: 'Invalid file size.' });
     }
-    const videoCheck = cleanYouTubeUrl(String(req.body?.videoUrl || ''));
-    if (!videoCheck.valid) {
-      return res.status(400).json({
-        ok: false,
-        error: `Invalid YouTube link for "${rawName}". Use youtube.com or youtu.be.`,
-      });
+    const parentModId = String(req.body?.parentModId || '').trim();
+    const fileLabel = cleanFileLabel(req.body?.fileLabel);
+
+    let videoUrl = '';
+    if (parentModId) {
+      const localMatch = loadLocalIndex().some((f) => f.id === parentModId);
+      const analytics = loadAnalytics();
+      const hidden = new Set(analytics.hiddenRemoteIds);
+      let parentExists = localMatch || (!hidden.has(parentModId) && knownVisibleModIds.has(parentModId));
+      if (!parentExists && !hidden.has(parentModId)) {
+        const remoteRaw = await fetchRemoteObjects();
+        parentExists = remoteRaw.some((o) => o && String(o.id) === parentModId);
+      }
+      if (!parentExists) {
+        return res.status(404).json({ ok: false, error: 'Parent release not found.' });
+      }
+    } else {
+      const videoCheck = cleanYouTubeUrl(String(req.body?.videoUrl || ''));
+      if (!videoCheck.valid) {
+        return res.status(400).json({
+          ok: false,
+          error: `Invalid YouTube link for "${rawName}". Use youtube.com or youtu.be.`,
+        });
+      }
+      videoUrl = videoCheck.url;
     }
 
     const uploadId = `up-${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
@@ -2031,6 +2490,8 @@ app.post('/api/upload/init', requireAdmin, (req, res) => {
     activeChunkUploads.set(uploadId, {
       id: uploadId,
       ownerEmail: req.adminSession.email,
+      parentModId,
+      fileLabel,
       tempPath,
       originalName: rawName,
       mimeType: String(req.body?.mimeType || 'application/octet-stream').slice(0, 120),
@@ -2045,7 +2506,8 @@ app.post('/api/upload/init', requireAdmin, (req, res) => {
         version: cleanVersion(req.body?.version),
         description: cleanDescription(req.body?.description),
         owner: cleanOwner(req.body?.owner),
-        videoUrl: videoCheck.url,
+        videoUrl,
+        primaryLabel: fileLabel,
         photoFileName: '',
         photoWidth: 0,
         photoHeight: 0,
@@ -2143,7 +2605,7 @@ app.post(
     }
 
     let savedCover = null;
-    if (req.file) {
+    if (req.file && !session.parentModId) {
       savedCover = saveCoverBuffer(req.file.buffer);
       if (!savedCover.ok) {
         return res.status(400).json({ ok: false, error: savedCover.error });
@@ -2156,6 +2618,25 @@ app.post(
     activeChunkUploads.delete(uploadId);
     try {
       const digest = session.hash.digest('hex');
+      if (session.parentModId) {
+        const attached = await finalizeAttachedFile({
+          req,
+          parentModId: session.parentModId,
+          tempPath: session.tempPath,
+          originalName: session.originalName,
+          mimeType: session.mimeType,
+          sizeBytes: session.receivedBytes,
+          sha256: digest,
+          label: session.fileLabel,
+        });
+        return res.status(201).json({
+          ok: true,
+          mode: attached.mode,
+          bucket: attached.bucket,
+          parentModId: attached.parentModId,
+          attachment: attached.attachment,
+        });
+      }
       const result = await finalizeUploadedRelease({
         req,
         tempPath: session.tempPath,
@@ -2216,7 +2697,7 @@ app.post(
 
     if (files.length === 0) {
       cleanupAllTemps();
-      return res.status(400).json({ ok: false, error: 'Select at least one .apk, .zip, .lua, or mod file.' });
+      return res.status(400).json({ ok: false, error: 'Select at least one .mod, .xapk, .apk, .zip, or .lua file.' });
     }
 
     let itemsMeta = [];

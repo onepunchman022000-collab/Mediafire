@@ -7,6 +7,8 @@
   let pendingDeleteId = '';
   let stagedFiles = [];
   let stagedSeq = 0;
+  let stagedFileSeq = 0;
+  let uploadGroupMode = 'group';
   let activeXhr = null;
   let isUploading = false;
   let isAdminUnlocked = false;
@@ -23,12 +25,17 @@
     photoWidth: 0,
     photoHeight: 0,
     removePhoto: false,
+    files: [],
+    removedFileIds: [],
+    pendingFiles: [],
+    isSaving: false,
   };
   let uploadCanceled = false;
   let activeChunkUploadId = '';
   const MAX_STAGED_FILES = 100;
   const DEFAULT_CHUNK_SIZE = 8 * 1024 * 1024;
   const MAX_COVER_BYTES = 8 * 1024 * 1024;
+  const ALLOWED_CATEGORIES = new Set(['mod', 'xapk', 'apk', 'zip', 'lua']);
   const ALLOWED_YOUTUBE_HOSTS = new Set([
     'youtube.com',
     'www.youtube.com',
@@ -47,9 +54,11 @@
   }
 
   function categoryLabel(cat) {
-    if (cat === 'apk') return 'APK';
-    if (cat === 'zip') return 'ZIP';
-    if (cat === 'lua') return 'LUA';
+    const c = String(cat || '').trim().toLowerCase();
+    if (c === 'xapk') return 'XAPK';
+    if (c === 'apk') return 'APK';
+    if (c === 'zip') return 'ZIP';
+    if (c === 'lua') return 'LUA';
     return 'MOD';
   }
 
@@ -334,7 +343,9 @@
       titleDiv.textContent = m.title || m.originalName;
       const fileDiv = document.createElement('div');
       fileDiv.className = 'mod-cell-file';
-      fileDiv.textContent = m.originalName + (m.owner ? ' · By ' + m.owner : '');
+      const fCount = Array.isArray(m.files) && m.files.length > 0 ? m.files.length : (Number(m.fileCount) || 1);
+      const filePart = fCount > 1 ? fCount + ' files · ' + m.originalName : m.originalName;
+      fileDiv.textContent = filePart + (m.owner ? ' · By ' + m.owner : '');
       tdTitle.appendChild(titleDiv);
       tdTitle.appendChild(fileDiv);
       tr.appendChild(tdTitle);
@@ -528,7 +539,8 @@
 
   function detectClientCategory(fileName) {
     const lower = String(fileName || '').toLowerCase();
-    if (lower.endsWith('.apk') || lower.endsWith('.xapk') || lower.endsWith('.apks')) return 'apk';
+    if (lower.endsWith('.xapk')) return 'xapk';
+    if (lower.endsWith('.apk') || lower.endsWith('.apks')) return 'apk';
     if (lower.endsWith('.zip') || lower.endsWith('.rar') || lower.endsWith('.7z') || lower.endsWith('.tar') || lower.endsWith('.gz')) return 'zip';
     if (lower.endsWith('.lua') || lower.endsWith('.luac')) return 'lua';
     return 'mod';
@@ -600,6 +612,66 @@
     document.getElementById('cancel-upload-btn').disabled = opts.phase === 'Saving release...';
   }
 
+  function syncUploadModeUi() {
+    document.querySelectorAll('[data-upload-mode]').forEach((btn) => {
+      const mode = btn.getAttribute('data-upload-mode');
+      const active = mode === uploadGroupMode;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      btn.disabled = isUploading;
+    });
+  }
+
+  function setUploadGroupMode(nextMode) {
+    if (isUploading) return;
+    const normalized = nextMode === 'separate' ? 'separate' : 'group';
+    if (normalized === uploadGroupMode) {
+      syncUploadModeUi();
+      return;
+    }
+    uploadGroupMode = normalized;
+    if (stagedFiles.length > 0) {
+      if (uploadGroupMode === 'group' && stagedFiles.length > 1) {
+        const first = stagedFiles[0];
+        const mergedFiles = [];
+        for (const rel of stagedFiles) {
+          if (rel !== first) revokeUrlSafe(rel.photoPreviewUrl);
+          for (const entry of rel.files) mergedFiles.push(entry);
+        }
+        first.files = mergedFiles;
+        stagedFiles = [first];
+      } else if (uploadGroupMode === 'separate') {
+        const expanded = [];
+        for (const rel of stagedFiles) {
+          rel.files.forEach((entry, idx) => {
+            if (idx === 0) {
+              expanded.push({ ...rel, files: [entry] });
+            } else {
+              stagedSeq += 1;
+              expanded.push({
+                uid: String(stagedSeq),
+                files: [entry],
+                title: defaultTitleFromFilename(entry.file.name),
+                version: rel.version || '1.0',
+                category: detectClientCategory(entry.file.name),
+                description: rel.description || '',
+                owner: rel.owner || '',
+                videoUrl: rel.videoUrl || '',
+                photoFile: null,
+                originalPhotoFile: null,
+                photoPreviewUrl: '',
+                photoWidth: 0,
+                photoHeight: 0,
+              });
+            }
+          });
+        }
+        stagedFiles = expanded;
+      }
+    }
+    renderStagedQueue();
+  }
+
   function renderStagedQueue() {
     const wrap = document.getElementById('staged-queue-wrap');
     const list = document.getElementById('staged-list');
@@ -607,14 +679,17 @@
     const uploadBtn = document.getElementById('start-upload-btn');
     const clearBtn = document.getElementById('clear-queue-btn');
     const pickBtn = document.getElementById('pick-file-btn');
+    const sampleXapkBtn = document.getElementById('sample-xapk-btn');
     const sampleApkBtn = document.getElementById('sample-apk-btn');
     const sampleZipBtn = document.getElementById('sample-zip-btn');
     const sampleLuaBtn = document.getElementById('sample-lua-btn');
 
     if (pickBtn) pickBtn.disabled = isUploading;
+    if (sampleXapkBtn) sampleXapkBtn.disabled = isUploading;
     if (sampleApkBtn) sampleApkBtn.disabled = isUploading;
     if (sampleZipBtn) sampleZipBtn.disabled = isUploading;
     if (sampleLuaBtn) sampleLuaBtn.disabled = isUploading;
+    syncUploadModeUi();
 
     if (!wrap || !list) return;
     if (stagedFiles.length === 0) {
@@ -625,8 +700,17 @@
 
     wrap.hidden = false;
     let totalBytes = 0;
-    for (const item of stagedFiles) totalBytes += Number(item.file.size) || 0;
-    summary.textContent = stagedFiles.length + (stagedFiles.length === 1 ? ' file' : ' files') + ' · ' + formatBytes(totalBytes);
+    let totalFilesCount = 0;
+    for (const item of stagedFiles) {
+      for (const entry of item.files) {
+        totalFilesCount += 1;
+        totalBytes += Number(entry.file.size) || 0;
+      }
+    }
+    const relWord = stagedFiles.length === 1 ? 'release' : 'releases';
+    const fileWord = totalFilesCount === 1 ? 'file' : 'files';
+    summary.textContent =
+      stagedFiles.length + ' ' + relWord + ' · ' + totalFilesCount + ' ' + fileWord + ' · ' + formatBytes(totalBytes);
     uploadBtn.disabled = isUploading;
     uploadBtn.textContent = isUploading
       ? 'Uploading...'
@@ -638,6 +722,7 @@
       const row = document.createElement('div');
       row.className = 'staged-item';
 
+      const itemBytes = item.files.reduce((sum, entry) => sum + (Number(entry.file.size) || 0), 0);
       const top = document.createElement('div');
       top.className = 'staged-item-top';
 
@@ -645,12 +730,38 @@
       info.className = 'staged-file-info';
       const fn = document.createElement('div');
       fn.className = 'staged-filename';
-      fn.textContent = item.file.name;
+      fn.textContent = item.files.length === 1
+        ? item.files[0].file.name
+        : item.files.length + ' files under one release';
       const fs = document.createElement('div');
       fs.className = 'staged-filesize';
-      fs.textContent = formatBytes(item.file.size);
+      fs.textContent = formatBytes(itemBytes);
       info.appendChild(fn);
       info.appendChild(fs);
+
+      const topActions = document.createElement('div');
+      topActions.className = 'staged-top-actions';
+
+      const addMoreInput = document.createElement('input');
+      addMoreInput.type = 'file';
+      addMoreInput.multiple = true;
+      addMoreInput.accept = '.xapk,.apk,.zip,.lua,*/*';
+      addMoreInput.hidden = true;
+      addMoreInput.addEventListener('change', (e) => {
+        if (e.target.files && e.target.files.length > 0) {
+          stageFiles(e.target.files, item.uid);
+        }
+        e.target.value = '';
+      });
+
+      const addMoreBtn = document.createElement('button');
+      addMoreBtn.type = 'button';
+      addMoreBtn.className = 'btn btn-secondary';
+      addMoreBtn.style.minHeight = '32px';
+      addMoreBtn.style.padding = '4px 10px';
+      addMoreBtn.textContent = '+ Add Files';
+      addMoreBtn.disabled = isUploading;
+      addMoreBtn.addEventListener('click', () => addMoreInput.click());
 
       const rmBtn = document.createElement('button');
       rmBtn.type = 'button';
@@ -665,9 +776,70 @@
         renderStagedQueue();
       });
 
+      topActions.appendChild(addMoreInput);
+      topActions.appendChild(addMoreBtn);
+      topActions.appendChild(rmBtn);
       top.appendChild(info);
-      top.appendChild(rmBtn);
+      top.appendChild(topActions);
       row.appendChild(top);
+
+      // Attached files list inside this release (supports 2+ APKs even with identical filenames)
+      const attachedWrap = document.createElement('div');
+      attachedWrap.className = 'attached-files-list';
+      item.files.forEach((entry, fIdx) => {
+        const fileRow = document.createElement('div');
+        fileRow.className = 'attached-file-row';
+
+        const fileMeta = document.createElement('div');
+        fileMeta.className = 'attached-file-meta';
+        const fNameEl = document.createElement('div');
+        fNameEl.className = 'attached-file-name mono';
+        fNameEl.textContent = (fIdx + 1) + '. ' + entry.file.name;
+        const fSizeEl = document.createElement('span');
+        fSizeEl.className = 'attached-file-size mono tabular';
+        fSizeEl.textContent = formatBytes(entry.file.size);
+        fileMeta.appendChild(fNameEl);
+        fileMeta.appendChild(fSizeEl);
+
+        const controls = document.createElement('div');
+        controls.className = 'attached-file-controls';
+
+        const lblInput = document.createElement('input');
+        lblInput.type = 'text';
+        lblInput.className = 'input attached-label-input';
+        lblInput.maxLength = 60;
+        lblInput.value = entry.label || '';
+        lblInput.placeholder = item.files.length > 1
+          ? 'Button label (optional, e.g. 64-bit, Part ' + (fIdx + 1) + ')'
+          : 'File label (optional)';
+        lblInput.disabled = isUploading;
+        lblInput.addEventListener('input', (e) => {
+          entry.label = e.target.value;
+        });
+
+        const rmFileBtn = document.createElement('button');
+        rmFileBtn.type = 'button';
+        rmFileBtn.className = 'btn btn-ghost';
+        rmFileBtn.style.minHeight = '34px';
+        rmFileBtn.style.padding = '4px 10px';
+        rmFileBtn.textContent = 'Remove';
+        rmFileBtn.disabled = isUploading;
+        rmFileBtn.addEventListener('click', () => {
+          item.files = item.files.filter((x) => x.fid !== entry.fid);
+          if (item.files.length === 0) {
+            revokeUrlSafe(item.photoPreviewUrl);
+            stagedFiles = stagedFiles.filter((x) => x.uid !== item.uid);
+          }
+          renderStagedQueue();
+        });
+
+        controls.appendChild(lblInput);
+        controls.appendChild(rmFileBtn);
+        fileRow.appendChild(fileMeta);
+        fileRow.appendChild(controls);
+        attachedWrap.appendChild(fileRow);
+      });
+      row.appendChild(attachedWrap);
 
       const fields = document.createElement('div');
       fields.className = 'staged-fields';
@@ -723,10 +895,11 @@
       catSelect.className = 'select';
       catSelect.disabled = isUploading;
       [
+        { value: 'mod', label: 'Mod File' },
+        { value: 'xapk', label: 'XAPK' },
         { value: 'apk', label: 'APK' },
         { value: 'zip', label: 'ZIP Archive' },
         { value: 'lua', label: 'LUA Script' },
-        { value: 'mod', label: 'Mod File' },
       ].forEach((optDef) => {
         const opt = document.createElement('option');
         opt.value = optDef.value;
@@ -964,7 +1137,13 @@
     }
   }
 
-  function stageFiles(fileList) {
+  function countTotalStagedFiles() {
+    let total = 0;
+    for (const rel of stagedFiles) total += rel.files.length;
+    return total;
+  }
+
+  function stageFiles(fileList, targetReleaseUid) {
     if (isUploading) {
       showToast('Wait for the active upload to finish or cancel it first.', 'err');
       return;
@@ -972,30 +1151,68 @@
     if (!fileList || fileList.length === 0) return;
     let added = 0;
     let skippedLimit = false;
+    let targetRelease = targetReleaseUid
+      ? stagedFiles.find((x) => x.uid === targetReleaseUid) || null
+      : null;
+
+    if (!targetRelease && uploadGroupMode === 'group' && stagedFiles.length > 0) {
+      targetRelease = stagedFiles[0];
+    }
+
     for (const f of fileList) {
-      if (stagedFiles.length >= MAX_STAGED_FILES) {
+      if (countTotalStagedFiles() >= MAX_STAGED_FILES) {
         skippedLimit = true;
         break;
       }
-      stagedSeq += 1;
-      stagedFiles.push({
-        uid: String(stagedSeq),
+      stagedFileSeq += 1;
+      const entry = {
+        fid: String(stagedFileSeq),
         file: f,
-        title: defaultTitleFromFilename(f.name),
-        version: '1.0',
-        category: detectClientCategory(f.name),
-        description: '',
-        owner: '',
-        videoUrl: '',
-        photoFile: null,
-        originalPhotoFile: null,
-        photoPreviewUrl: '',
-        photoWidth: 0,
-        photoHeight: 0,
-      });
+        label: '',
+      };
+
+      if (targetRelease) {
+        targetRelease.files.push(entry);
+      } else if (uploadGroupMode === 'group') {
+        stagedSeq += 1;
+        targetRelease = {
+          uid: String(stagedSeq),
+          files: [entry],
+          title: defaultTitleFromFilename(f.name),
+          version: '1.0',
+          category: detectClientCategory(f.name),
+          description: '',
+          owner: '',
+          videoUrl: '',
+          photoFile: null,
+          originalPhotoFile: null,
+          photoPreviewUrl: '',
+          photoWidth: 0,
+          photoHeight: 0,
+        };
+        stagedFiles.push(targetRelease);
+      } else {
+        stagedSeq += 1;
+        stagedFiles.push({
+          uid: String(stagedSeq),
+          files: [entry],
+          title: defaultTitleFromFilename(f.name),
+          version: '1.0',
+          category: detectClientCategory(f.name),
+          description: '',
+          owner: '',
+          videoUrl: '',
+          photoFile: null,
+          originalPhotoFile: null,
+          photoPreviewUrl: '',
+          photoWidth: 0,
+          photoHeight: 0,
+        });
+      }
       added += 1;
     }
-    document.getElementById('file-picker').value = '';
+    const picker = document.getElementById('file-picker');
+    if (picker) picker.value = '';
     if (added > 0) {
       setBanner('admin-banner', '', '');
       renderStagedQueue();
@@ -1092,6 +1309,100 @@
     });
   }
 
+  async function uploadSingleFileChunked({ file, initPayload, photoFile, onProgress, onFinalizing }) {
+    const initRes = await fetch('/api/upload/init', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        fileName: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        sizeBytes: Number(file.size) || 0,
+        ...initPayload,
+      }),
+    });
+    if (initRes.status === 401) {
+      forceLockout('Your admin session expired.');
+      return { unauthorized: true };
+    }
+    const initData = await initRes.json().catch(() => ({}));
+    if (!initRes.ok || !initData.ok || !initData.uploadId) {
+      throw new Error(initData.error || 'Could not start upload for "' + file.name + '".');
+    }
+
+    const uploadId = initData.uploadId;
+    const chunkSize = Number(initData.chunkSize) || DEFAULT_CHUNK_SIZE;
+    activeChunkUploadId = uploadId;
+
+    let offset = 0;
+    while (offset < file.size) {
+      if (uploadCanceled) return { canceled: true };
+      const end = Math.min(file.size, offset + chunkSize);
+      const slice = file.slice(offset, end);
+
+      let attempt = 0;
+      let chunkDone = false;
+      while (!chunkDone) {
+        attempt += 1;
+        try {
+          const res = await sendChunkXhr(uploadId, offset, slice, (inChunkLoaded) => {
+            if (typeof onProgress === 'function') onProgress(offset + inChunkLoaded);
+          });
+          if (res.status === 401) {
+            forceLockout('Your admin session expired.');
+            return { unauthorized: true };
+          }
+          if (res.status === 409 && res.data && Number.isFinite(Number(res.data.receivedBytes))) {
+            offset = Number(res.data.receivedBytes);
+            chunkDone = true;
+            break;
+          }
+          if (res.status < 200 || res.status >= 300 || !res.data.ok) {
+            if (attempt <= 2 && res.status >= 500) {
+              await new Promise((r) => setTimeout(r, 800 * attempt));
+              continue;
+            }
+            throw new Error(res.data.error || 'Chunk upload failed (HTTP ' + res.status + ').');
+          }
+          offset = Number(res.data.receivedBytes) || end;
+          if (typeof onProgress === 'function') onProgress(offset);
+          chunkDone = true;
+        } catch (err) {
+          if (uploadCanceled || (err && err.message === 'ABORTED')) return { canceled: true };
+          if (attempt <= 2 && err && err.message === 'NETWORK_ERROR') {
+            await new Promise((r) => setTimeout(r, 900 * attempt));
+            continue;
+          }
+          throw err;
+        }
+      }
+    }
+
+    if (uploadCanceled) return { canceled: true };
+    if (typeof onFinalizing === 'function') onFinalizing();
+
+    const completeForm = new FormData();
+    if (photoFile) {
+      completeForm.append('photo', photoFile);
+    }
+    const completeRes = await fetch('/api/upload/complete/' + encodeURIComponent(uploadId), {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: authHeaders(),
+      body: completeForm,
+    });
+    if (completeRes.status === 401) {
+      forceLockout('Your admin session expired.');
+      return { unauthorized: true };
+    }
+    const completeData = await completeRes.json().catch(() => ({}));
+    if (!completeRes.ok || !completeData.ok) {
+      throw new Error(completeData.error || 'Failed to finalize "' + file.name + '".');
+    }
+    activeChunkUploadId = '';
+    return { ok: true, data: completeData };
+  }
+
   async function startStagedUpload() {
     if (isUploading) return;
     if (stagedFiles.length === 0) {
@@ -1100,8 +1411,9 @@
     }
 
     for (const item of stagedFiles) {
+      if (!Array.isArray(item.files) || item.files.length === 0) continue;
       if (!String(item.title || '').trim()) {
-        item.title = defaultTitleFromFilename(item.file.name);
+        item.title = defaultTitleFromFilename(item.files[0].file.name);
       }
       if (!String(item.version || '').trim()) {
         item.version = '1.0';
@@ -1112,10 +1424,15 @@
       }
     }
 
-    const totalFileBytes = stagedFiles.reduce(
-      (sum, item) => sum + (Number(item.file.size) || 0) + (item.photoFile ? Number(item.photoFile.size) || 0 : 0),
-      0
-    );
+    let totalFileBytes = 0;
+    let totalFilesCount = 0;
+    for (const item of stagedFiles) {
+      for (const entry of item.files) {
+        totalFilesCount += 1;
+        totalFileBytes += Number(entry.file.size) || 0;
+      }
+      if (item.photoFile) totalFileBytes += Number(item.photoFile.size) || 0;
+    }
 
     uploadCanceled = false;
     isUploading = true;
@@ -1128,7 +1445,8 @@
     let lastSampleBytes = 0;
     let smoothedSpeedBps = 0;
     let uploadedBeforeCurrentFile = 0;
-    let uploadedCount = 0;
+    let uploadedReleases = 0;
+    let uploadedFilesDone = 0;
     let lastMode = 'LOCAL_FALLBACK';
 
     const reportProgress = (loadedBytes, phaseText, forceFinishing) => {
@@ -1175,114 +1493,64 @@
       for (let i = 0; i < stagedFiles.length; i += 1) {
         if (uploadCanceled) return;
         const item = stagedFiles[i];
-        const file = item.file;
-        const fileLabel = stagedFiles.length > 1
-          ? 'Uploading ' + (i + 1) + '/' + stagedFiles.length + ': ' + item.title
-          : 'Uploading ' + item.title + '...';
+        if (!Array.isArray(item.files) || item.files.length === 0) continue;
 
-        // 1. Init chunked upload session
-        const initRes = await fetch('/api/upload/init', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: authHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({
-            fileName: file.name,
-            mimeType: file.type || 'application/octet-stream',
-            sizeBytes: Number(file.size) || 0,
-            title: String(item.title || '').trim(),
-            version: String(item.version || '1.0').trim(),
-            category: String(item.category || 'mod').trim(),
-            description: String(item.description || '').trim(),
-            owner: String(item.owner || '').trim(),
-            videoUrl: String(item.videoUrl || '').trim(),
-          }),
-        });
-        if (initRes.status === 401) {
-          forceLockout('Your admin session expired.');
-          return;
-        }
-        const initData = await initRes.json().catch(() => ({}));
-        if (!initRes.ok || !initData.ok || !initData.uploadId) {
-          throw new Error(initData.error || 'Could not start upload for "' + item.title + '".');
-        }
+        let createdParentId = '';
 
-        const uploadId = initData.uploadId;
-        const chunkSize = Number(initData.chunkSize) || DEFAULT_CHUNK_SIZE;
-        activeChunkUploadId = uploadId;
-
-        // 2. Upload file sequentially in 8 MB slices (supports unlimited GB with constant low RAM)
-        let offset = 0;
-        while (offset < file.size) {
+        for (let fIdx = 0; fIdx < item.files.length; fIdx += 1) {
           if (uploadCanceled) return;
-          const end = Math.min(file.size, offset + chunkSize);
-          const slice = file.slice(offset, end);
+          const entry = item.files[fIdx];
+          const file = entry.file;
+          const globalIndex = uploadedFilesDone + 1;
+          const fileLabel = totalFilesCount > 1
+            ? 'Uploading file ' + globalIndex + '/' + totalFilesCount + ': ' + file.name
+            : 'Uploading ' + item.title + '...';
 
-          let attempt = 0;
-          let chunkDone = false;
-          while (!chunkDone) {
-            attempt += 1;
-            try {
-              const res = await sendChunkXhr(uploadId, offset, slice, (inChunkLoaded) => {
-                reportProgress(uploadedBeforeCurrentFile + offset + inChunkLoaded, fileLabel, false);
-              });
-              if (res.status === 401) {
-                forceLockout('Your admin session expired.');
-                return;
+          const isPrimary = fIdx === 0;
+          const initPayload = isPrimary
+            ? {
+                title: String(item.title || '').trim(),
+                version: String(item.version || '1.0').trim(),
+                category: String(item.category || 'mod').trim(),
+                description: String(item.description || '').trim(),
+                owner: String(item.owner || '').trim(),
+                videoUrl: String(item.videoUrl || '').trim(),
+                fileLabel: String(entry.label || '').trim(),
               }
-              if (res.status === 409 && res.data && Number.isFinite(Number(res.data.receivedBytes))) {
-                offset = Number(res.data.receivedBytes);
-                chunkDone = true;
-                break;
-              }
-              if (res.status < 200 || res.status >= 300 || !res.data.ok) {
-                if (attempt <= 2 && res.status >= 500) {
-                  await new Promise((r) => setTimeout(r, 800 * attempt));
-                  continue;
-                }
-                throw new Error(res.data.error || 'Chunk upload failed (HTTP ' + res.status + ').');
-              }
-              offset = Number(res.data.receivedBytes) || end;
-              reportProgress(uploadedBeforeCurrentFile + offset, fileLabel, false);
-              chunkDone = true;
-            } catch (err) {
-              if (uploadCanceled || (err && err.message === 'ABORTED')) return;
-              if (attempt <= 2 && err && err.message === 'NETWORK_ERROR') {
-                await new Promise((r) => setTimeout(r, 900 * attempt));
-                continue;
-              }
-              throw err;
+            : {
+                parentModId: createdParentId,
+                fileLabel: String(entry.label || '').trim(),
+              };
+
+          const result = await uploadSingleFileChunked({
+            file,
+            initPayload,
+            photoFile: isPrimary ? item.photoFile : null,
+            onProgress: (bytesInFile) => {
+              reportProgress(uploadedBeforeCurrentFile + bytesInFile, fileLabel, false);
+            },
+            onFinalizing: () => {
+              reportProgress(uploadedBeforeCurrentFile + file.size, 'Saving release...', true);
+            },
+          });
+
+          if (!result || result.unauthorized || result.canceled) return;
+          if (isPrimary) {
+            const firstUploaded = Array.isArray(result.data.uploaded) ? result.data.uploaded[0] : null;
+            createdParentId = firstUploaded && firstUploaded.id ? String(firstUploaded.id) : '';
+            if (item.files.length > 1 && !createdParentId) {
+              throw new Error('Release created without an ID; could not attach remaining files.');
             }
           }
+
+          uploadedBeforeCurrentFile += (Number(file.size) || 0) + (isPrimary && item.photoFile ? Number(item.photoFile.size) || 0 : 0);
+          uploadedFilesDone += 1;
+          lastMode = result.data.mode || lastMode;
+          const isVeryLast = uploadedFilesDone === totalFilesCount;
+          reportProgress(uploadedBeforeCurrentFile, isVeryLast ? 'Saving release...' : fileLabel, isVeryLast);
         }
 
-        if (uploadCanceled) return;
-
-        // 3. Finalize release (attaching optional cropped cover photo <= 8 MB)
-        reportProgress(uploadedBeforeCurrentFile + file.size, 'Saving release...', true);
-        const completeForm = new FormData();
-        if (item.photoFile) {
-          completeForm.append('photo', item.photoFile);
-        }
-        const completeRes = await fetch('/api/upload/complete/' + encodeURIComponent(uploadId), {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: authHeaders(),
-          body: completeForm,
-        });
-        if (completeRes.status === 401) {
-          forceLockout('Your admin session expired.');
-          return;
-        }
-        const completeData = await completeRes.json().catch(() => ({}));
-        if (!completeRes.ok || !completeData.ok) {
-          throw new Error(completeData.error || 'Failed to finalize "' + item.title + '".');
-        }
-
-        activeChunkUploadId = '';
-        uploadedBeforeCurrentFile += (Number(file.size) || 0) + (item.photoFile ? Number(item.photoFile.size) || 0 : 0);
-        uploadedCount += 1;
-        lastMode = completeData.mode || lastMode;
-        reportProgress(uploadedBeforeCurrentFile, i === stagedFiles.length - 1 ? 'Saving release...' : fileLabel, i === stagedFiles.length - 1);
+        uploadedReleases += 1;
       }
 
       if (uploadCanceled) return;
@@ -1293,9 +1561,13 @@
       clearStagedFiles();
       resetProgressUi();
       renderStagedQueue();
+      const summaryLabel =
+        uploadedFilesDone > uploadedReleases
+          ? uploadedReleases + (uploadedReleases === 1 ? ' release' : ' releases') + ' (' + uploadedFilesDone + ' files)'
+          : uploadedReleases + (uploadedReleases === 1 ? ' release' : ' releases');
       setBanner(
         'admin-banner',
-        'Uploaded ' + uploadedCount + (uploadedCount === 1 ? ' release' : ' releases') + ' via ' + lastMode + ' (avg ' + formatSpeed(avgSpeedBps) + ').',
+        'Uploaded ' + summaryLabel + ' via ' + lastMode + ' (avg ' + formatSpeed(avgSpeedBps) + ').',
         'ok'
       );
       showToast('Upload complete!', 'ok');
@@ -1479,8 +1751,151 @@
     }
   }
 
+  function setEditProgressUi(visible, phaseText, pct) {
+    const wrap = document.getElementById('edit-upload-progress');
+    if (!wrap) return;
+    wrap.hidden = !visible;
+    const clamped = Math.max(0, Math.min(100, Math.round(pct || 0)));
+    const phaseEl = document.getElementById('edit-progress-phase');
+    const pctEl = document.getElementById('edit-progress-pct');
+    const fillEl = document.getElementById('edit-progress-fill');
+    if (phaseEl) phaseEl.textContent = phaseText || 'Uploading file...';
+    if (pctEl) pctEl.textContent = clamped + '%';
+    if (fillEl) fillEl.style.transform = 'scaleX(' + (clamped / 100).toFixed(4) + ')';
+  }
+
+  function renderEditFilesList() {
+    const listEl = document.getElementById('edit-files-list');
+    const countEl = document.getElementById('edit-files-count');
+    const addBtn = document.getElementById('edit-add-files-btn');
+    if (!listEl) return;
+
+    const removedSet = new Set(editState.removedFileIds);
+    const activeExisting = editState.files.filter((f) => !removedSet.has(f.id));
+    const totalActive = activeExisting.length + editState.pendingFiles.length;
+    if (countEl) countEl.textContent = String(totalActive);
+    if (addBtn) addBtn.disabled = editState.isSaving;
+
+    listEl.replaceChildren();
+    let idx = 0;
+
+    for (const f of activeExisting) {
+      idx += 1;
+      const row = document.createElement('div');
+      row.className = 'attached-file-row';
+
+      const meta = document.createElement('div');
+      meta.className = 'attached-file-meta';
+      const nameEl = document.createElement('div');
+      nameEl.className = 'attached-file-name mono';
+      nameEl.textContent = idx + '. ' + f.originalName;
+      const sizeEl = document.createElement('span');
+      sizeEl.className = 'attached-file-size mono tabular';
+      sizeEl.textContent = formatBytes(f.sizeBytes);
+      meta.appendChild(nameEl);
+      meta.appendChild(sizeEl);
+
+      const controls = document.createElement('div');
+      controls.className = 'attached-file-controls';
+
+      const lblInput = document.createElement('input');
+      lblInput.type = 'text';
+      lblInput.className = 'input attached-label-input';
+      lblInput.maxLength = 60;
+      lblInput.value = f.label || '';
+      lblInput.placeholder = totalActive > 1 ? 'Button label (optional)' : 'File label (optional)';
+      lblInput.disabled = editState.isSaving;
+      lblInput.addEventListener('input', (e) => {
+        f.label = e.target.value;
+      });
+
+      const rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.className = 'btn btn-ghost';
+      rmBtn.style.minHeight = '34px';
+      rmBtn.style.padding = '4px 10px';
+      rmBtn.textContent = 'Remove';
+      rmBtn.disabled = editState.isSaving || totalActive <= 1;
+      if (totalActive <= 1) rmBtn.title = 'A release must keep at least one file';
+      rmBtn.addEventListener('click', () => {
+        if (totalActive <= 1) return;
+        editState.removedFileIds.push(f.id);
+        renderEditFilesList();
+      });
+
+      controls.appendChild(lblInput);
+      controls.appendChild(rmBtn);
+      row.appendChild(meta);
+      row.appendChild(controls);
+      listEl.appendChild(row);
+    }
+
+    for (const pf of editState.pendingFiles) {
+      idx += 1;
+      const row = document.createElement('div');
+      row.className = 'attached-file-row is-pending';
+
+      const meta = document.createElement('div');
+      meta.className = 'attached-file-meta';
+      const nameEl = document.createElement('div');
+      nameEl.className = 'attached-file-name mono';
+      nameEl.textContent = idx + '. ' + pf.file.name + ' (new)';
+      const sizeEl = document.createElement('span');
+      sizeEl.className = 'attached-file-size mono tabular';
+      sizeEl.textContent = formatBytes(pf.file.size);
+      meta.appendChild(nameEl);
+      meta.appendChild(sizeEl);
+
+      const controls = document.createElement('div');
+      controls.className = 'attached-file-controls';
+
+      const lblInput = document.createElement('input');
+      lblInput.type = 'text';
+      lblInput.className = 'input attached-label-input';
+      lblInput.maxLength = 60;
+      lblInput.value = pf.label || '';
+      lblInput.placeholder = 'Button label (optional)';
+      lblInput.disabled = editState.isSaving;
+      lblInput.addEventListener('input', (e) => {
+        pf.label = e.target.value;
+      });
+
+      const rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.className = 'btn btn-ghost';
+      rmBtn.style.minHeight = '34px';
+      rmBtn.style.padding = '4px 10px';
+      rmBtn.textContent = 'Remove';
+      rmBtn.disabled = editState.isSaving || totalActive <= 1;
+      rmBtn.addEventListener('click', () => {
+        if (totalActive <= 1) return;
+        editState.pendingFiles = editState.pendingFiles.filter((x) => x.fid !== pf.fid);
+        renderEditFilesList();
+      });
+
+      controls.appendChild(lblInput);
+      controls.appendChild(rmBtn);
+      row.appendChild(meta);
+      row.appendChild(controls);
+      listEl.appendChild(row);
+    }
+  }
+
   function openEditModal(mod) {
     revokeUrlSafe(editState.previewUrl);
+    const modFiles = Array.isArray(mod.files) && mod.files.length > 0
+      ? mod.files.map((f) => ({
+          id: String(f.id),
+          originalName: String(f.originalName || mod.originalName || mod.id),
+          label: String(f.label || ''),
+          sizeBytes: Number(f.sizeBytes) || 0,
+        }))
+      : [{
+          id: 'primary',
+          originalName: String(mod.originalName || mod.id),
+          label: '',
+          sizeBytes: Number(mod.sizeBytes) || 0,
+        }];
     editState = {
       modId: mod.id,
       photoFile: null,
@@ -1492,22 +1907,33 @@
       photoWidth: 0,
       photoHeight: 0,
       removePhoto: false,
+      files: modFiles,
+      removedFileIds: [],
+      pendingFiles: [],
+      isSaving: false,
     };
-    document.getElementById('edit-modal-file').textContent = mod.originalName || mod.id;
+    document.getElementById('edit-modal-file').textContent =
+      modFiles.length > 1 ? modFiles.length + ' files attached' : (mod.originalName || mod.id);
     document.getElementById('edit-title').value = mod.title || '';
     document.getElementById('edit-version').value = mod.version || '1.0';
-    document.getElementById('edit-category').value = mod.category || 'mod';
+    const normalizedCat = String(mod.category || 'mod').trim().toLowerCase();
+    document.getElementById('edit-category').value = ALLOWED_CATEGORIES.has(normalizedCat) ? normalizedCat : 'mod';
     document.getElementById('edit-owner').value = mod.owner || '';
     document.getElementById('edit-video-url').value = mod.videoUrl || '';
     document.getElementById('edit-description').value = mod.description || '';
     document.getElementById('edit-photo-input').value = '';
+    const addFilesInput = document.getElementById('edit-add-files-input');
+    if (addFilesInput) addFilesInput.value = '';
     setBanner('edit-banner', '', '');
+    setEditProgressUi(false, '', 0);
     updateEditPhotoPreview();
+    renderEditFilesList();
     document.getElementById('edit-modal').hidden = false;
     document.getElementById('edit-title').focus();
   }
 
   function closeEditModal() {
+    if (editState.isSaving) return;
     revokeUrlSafe(editState.previewUrl);
     editState = {
       modId: '',
@@ -1520,17 +1946,24 @@
       photoWidth: 0,
       photoHeight: 0,
       removePhoto: false,
+      files: [],
+      removedFileIds: [],
+      pendingFiles: [],
+      isSaving: false,
     };
     const modal = document.getElementById('edit-modal');
     if (modal) modal.hidden = true;
     const input = document.getElementById('edit-photo-input');
     if (input) input.value = '';
+    const addFilesInput = document.getElementById('edit-add-files-input');
+    if (addFilesInput) addFilesInput.value = '';
+    setEditProgressUi(false, '', 0);
     setBanner('edit-banner', '', '');
   }
 
   async function handleEditSubmit(e) {
     e.preventDefault();
-    if (!editState.modId) return;
+    if (!editState.modId || editState.isSaving) return;
 
     const title = document.getElementById('edit-title').value.trim();
     const version = document.getElementById('edit-version').value.trim() || '1.0';
@@ -1548,11 +1981,77 @@
       return;
     }
 
+    const removedSet = new Set(editState.removedFileIds);
+    const remainingExisting = editState.files.filter((f) => !removedSet.has(f.id));
+    if (remainingExisting.length + editState.pendingFiles.length === 0) {
+      setBanner('edit-banner', 'A release must keep at least one file.', 'err');
+      return;
+    }
+
     const saveBtn = document.getElementById('edit-save-btn');
+    const cancelBtn = document.getElementById('edit-cancel-btn');
+    const closeBtn = document.getElementById('edit-close-btn');
+    editState.isSaving = true;
     saveBtn.disabled = true;
+    if (cancelBtn) cancelBtn.disabled = true;
+    if (closeBtn) closeBtn.disabled = true;
+    renderEditFilesList();
     setBanner('edit-banner', '', '');
 
     try {
+      // 1. Upload any newly added files to this existing release first via chunked streaming
+      if (editState.pendingFiles.length > 0) {
+        uploadCanceled = false;
+        const totalPendingBytes = editState.pendingFiles.reduce((s, pf) => s + (Number(pf.file.size) || 0), 0);
+        let uploadedPendingBytes = 0;
+        const pendingCopy = [...editState.pendingFiles];
+
+        for (let i = 0; i < pendingCopy.length; i += 1) {
+          const pf = pendingCopy[i];
+          const phase = 'Uploading file ' + (i + 1) + '/' + pendingCopy.length + ': ' + pf.file.name;
+          setEditProgressUi(true, phase, totalPendingBytes > 0 ? (uploadedPendingBytes / totalPendingBytes) * 100 : 0);
+
+          const attachRes = await uploadSingleFileChunked({
+            file: pf.file,
+            initPayload: {
+              parentModId: editState.modId,
+              fileLabel: String(pf.label || '').trim(),
+            },
+            photoFile: null,
+            onProgress: (bytesInFile) => {
+              const pct = totalPendingBytes > 0 ? ((uploadedPendingBytes + bytesInFile) / totalPendingBytes) * 100 : 100;
+              setEditProgressUi(true, phase, pct);
+            },
+            onFinalizing: () => {
+              setEditProgressUi(true, 'Attaching ' + pf.file.name + '...', 99);
+            },
+          });
+          if (!attachRes || attachRes.unauthorized || attachRes.canceled) {
+            return;
+          }
+          uploadedPendingBytes += Number(pf.file.size) || 0;
+          // Move uploaded file from pendingFiles into existing files list so retries never re-upload it
+          editState.pendingFiles = editState.pendingFiles.filter((x) => x.fid !== pf.fid);
+          if (attachRes.data && attachRes.data.attachment) {
+            editState.files.push({
+              id: attachRes.data.attachment.id,
+              originalName: attachRes.data.attachment.originalName,
+              label: attachRes.data.attachment.label || '',
+              sizeBytes: Number(attachRes.data.attachment.sizeBytes) || 0,
+            });
+          }
+        }
+        setEditProgressUi(true, 'Saving changes...', 100);
+      }
+
+      // 2. Save metadata, cover photo, file labels, and file removals
+      const labels = {};
+      for (const f of editState.files) {
+        if (!removedSet.has(f.id)) {
+          labels[f.id] = String(f.label || '').trim();
+        }
+      }
+
       const form = new FormData();
       form.append('title', title);
       form.append('version', version);
@@ -1560,6 +2059,10 @@
       form.append('owner', owner);
       form.append('videoUrl', videoUrl);
       form.append('description', description);
+      form.append('fileUpdates', JSON.stringify({
+        labels,
+        removeFileIds: Array.from(removedSet),
+      }));
       if (editState.removePhoto && !editState.photoFile) {
         form.append('removePhoto', 'true');
       }
@@ -1582,13 +2085,54 @@
         setBanner('edit-banner', data.error || 'Could not save changes.', 'err');
         return;
       }
+      const editedId = editState.modId;
+      const savedCategory = ALLOWED_CATEGORIES.has(String(data.category || category).trim().toLowerCase())
+        ? String(data.category || category).trim().toLowerCase()
+        : category;
+      const localIdx = adminMods.findIndex((m) => m.id === editedId);
+      if (localIdx !== -1) {
+        adminMods[localIdx] = {
+          ...adminMods[localIdx],
+          title,
+          version,
+          category: savedCategory,
+          owner,
+          videoUrl,
+          description,
+          photoUrl: typeof data.photoUrl === 'string' ? data.photoUrl : adminMods[localIdx].photoUrl,
+          photoWidth: Number.isFinite(Number(data.photoWidth)) ? Number(data.photoWidth) : adminMods[localIdx].photoWidth,
+          photoHeight: Number.isFinite(Number(data.photoHeight)) ? Number(data.photoHeight) : adminMods[localIdx].photoHeight,
+        };
+        renderModsTable();
+      }
+      editState.isSaving = false;
       closeEditModal();
       showToast('Release updated!', 'ok');
       await loadDashboardData();
-    } catch {
-      setBanner('edit-banner', 'Network error while saving changes.', 'err');
+    } catch (err) {
+      if (activeChunkUploadId) {
+        const idToCancel = activeChunkUploadId;
+        activeChunkUploadId = '';
+        void fetch('/api/upload/cancel/' + encodeURIComponent(idToCancel), {
+          method: 'DELETE',
+          credentials: 'same-origin',
+          headers: authHeaders(),
+        }).catch(() => {});
+      }
+      setBanner(
+        'edit-banner',
+        err instanceof Error && err.message && err.message !== 'NETWORK_ERROR'
+          ? err.message
+          : 'Network error while saving changes.',
+        'err'
+      );
     } finally {
+      editState.isSaving = false;
+      setEditProgressUi(false, '', 0);
       saveBtn.disabled = false;
+      if (cancelBtn) cancelBtn.disabled = false;
+      if (closeBtn) closeBtn.disabled = false;
+      renderEditFilesList();
     }
   }
 
@@ -1598,6 +2142,12 @@
   document.getElementById('file-picker').addEventListener('change', (e) => {
     stageFiles(e.target.files);
   });
+  document.querySelectorAll('[data-upload-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setUploadGroupMode(btn.getAttribute('data-upload-mode'));
+    });
+  });
+  document.getElementById('sample-xapk-btn').addEventListener('click', () => stageSample('xapk'));
   document.getElementById('sample-apk-btn').addEventListener('click', () => stageSample('apk'));
   document.getElementById('sample-zip-btn').addEventListener('click', () => stageSample('zip'));
   document.getElementById('sample-lua-btn').addEventListener('click', () => stageSample('lua'));
@@ -1608,6 +2158,26 @@
   });
   document.getElementById('start-upload-btn').addEventListener('click', startStagedUpload);
   document.getElementById('cancel-upload-btn').addEventListener('click', cancelActiveUpload);
+
+  document.getElementById('edit-add-files-btn').addEventListener('click', () => {
+    if (editState.isSaving) return;
+    document.getElementById('edit-add-files-input').click();
+  });
+  document.getElementById('edit-add-files-input').addEventListener('change', (e) => {
+    const picked = e.target.files;
+    if (!picked || picked.length === 0) return;
+    for (const f of picked) {
+      stagedFileSeq += 1;
+      editState.pendingFiles.push({
+        fid: String(stagedFileSeq),
+        file: f,
+        label: '',
+      });
+    }
+    e.target.value = '';
+    setBanner('edit-banner', '', '');
+    renderEditFilesList();
+  });
 
   document.getElementById('edit-form').addEventListener('submit', handleEditSubmit);
   document.getElementById('edit-close-btn').addEventListener('click', closeEditModal);

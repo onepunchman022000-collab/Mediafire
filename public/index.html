@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>DarkRed MediaFire Store — APKs, Mods &amp; Archives</title>
-  <meta name="description" content="Browse, love, and download APKs, ZIP archives, and mods from the DarkRed MediaFire Store." />
+  <meta name="description" content="Browse, love, and download Mods, XAPKs, APKs, ZIP archives, and LUA scripts from the DarkRed MediaFire Store." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
@@ -16,10 +16,11 @@
       <a href="/" class="brand-wordmark" id="brand-name">DarkRed <span>MediaFire</span></a>
       <nav class="nav-links" aria-label="Store categories">
         <button type="button" class="nav-link is-active" data-nav-filter="all">Store</button>
-        <button type="button" class="nav-link" data-nav-filter="apk">APKs</button>
-        <button type="button" class="nav-link" data-nav-filter="zip">Archives</button>
-        <button type="button" class="nav-link" data-nav-filter="lua">LUA</button>
         <button type="button" class="nav-link" data-nav-filter="mod">Mods</button>
+        <button type="button" class="nav-link" data-nav-filter="xapk">XAPK</button>
+        <button type="button" class="nav-link" data-nav-filter="apk">APKs</button>
+        <button type="button" class="nav-link" data-nav-filter="zip">ZIP</button>
+        <button type="button" class="nav-link" data-nav-filter="lua">LUA</button>
       </nav>
       <a href="/admin" class="topbar-cta">Admin Panel</a>
     </div>
@@ -55,15 +56,16 @@
             <circle cx="11" cy="11" r="8"></circle>
             <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
           </svg>
-          <input id="store-search" class="input search-input" type="search" placeholder="Search APK, ZIP, LUA, mod, or owner..." autocomplete="off" />
+          <input id="store-search" class="input search-input" type="search" placeholder="Search Mod, XAPK, APK, ZIP, LUA, or owner..." autocomplete="off" />
         </div>
         <div class="toolbar-controls">
           <div class="segmented" role="tablist" aria-label="Filter by file type">
             <button type="button" class="seg-btn is-active" data-filter="all" role="tab" aria-selected="true">All</button>
+            <button type="button" class="seg-btn" data-filter="mod" role="tab" aria-selected="false">Mods</button>
+            <button type="button" class="seg-btn" data-filter="xapk" role="tab" aria-selected="false">XAPK</button>
             <button type="button" class="seg-btn" data-filter="apk" role="tab" aria-selected="false">APK</button>
             <button type="button" class="seg-btn" data-filter="zip" role="tab" aria-selected="false">ZIP</button>
             <button type="button" class="seg-btn" data-filter="lua" role="tab" aria-selected="false">LUA</button>
-            <button type="button" class="seg-btn" data-filter="mod" role="tab" aria-selected="false">Mods</button>
           </div>
           <label class="sr-only" for="store-sort">Sort releases</label>
           <select id="store-sort" class="select select-sort">

@@ -42,9 +42,11 @@
   }
 
   function categoryLabel(cat) {
-    if (cat === 'apk') return 'APK';
-    if (cat === 'zip') return 'ZIP';
-    if (cat === 'lua') return 'LUA';
+    const c = String(cat || '').trim().toLowerCase();
+    if (c === 'xapk') return 'XAPK';
+    if (c === 'apk') return 'APK';
+    if (c === 'zip') return 'ZIP';
+    if (c === 'lua') return 'LUA';
     return 'MOD';
   }
 
@@ -158,6 +160,16 @@
   }
 
   function fileGlyphIcon(cat) {
+    if (cat === 'xapk') {
+      return makeSvg(
+        [
+          { tag: 'polygon', attrs: { points: '12 2 2 7 12 12 22 7 12 2' } },
+          { tag: 'polyline', attrs: { points: '2 17 12 22 22 17' } },
+          { tag: 'polyline', attrs: { points: '2 12 12 17 22 12' } },
+        ],
+        false
+      );
+    }
     if (cat === 'apk') {
       return makeSvg(
         [
@@ -212,7 +224,10 @@
     const list = state.mods.filter((m) => {
       if (state.filter !== 'all' && m.category !== state.filter) return false;
       if (q) {
-        const hay = [m.title, m.originalName, m.description, m.category, m.version, m.owner].join(' ').toLowerCase();
+        const fileHay = Array.isArray(m.files)
+          ? m.files.map((f) => (f.label || '') + ' ' + (f.originalName || '')).join(' ')
+          : '';
+        const hay = [m.title, m.originalName, m.description, m.category, m.version, m.owner, fileHay].join(' ').toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -313,9 +328,22 @@
     title.textContent = mod.title || mod.originalName;
     body.appendChild(title);
 
+    const releaseFiles = Array.isArray(mod.files) && mod.files.length > 0
+      ? mod.files
+      : [{
+          id: 'primary',
+          originalName: mod.originalName || mod.id,
+          label: '',
+          sizeBytes: Number(mod.sizeBytes) || 0,
+          downloadUrl: mod.downloadUrl,
+        }];
+    const isMultiFile = releaseFiles.length > 1;
+
     const fileLine = document.createElement('p');
     fileLine.className = 'mod-filename';
-    fileLine.textContent = mod.originalName;
+    fileLine.textContent = isMultiFile
+      ? releaseFiles.length + ' files attached'
+      : mod.originalName;
     body.appendChild(fileLine);
 
     if (mod.owner) {
@@ -334,11 +362,15 @@
 
     const meta = document.createElement('div');
     meta.className = 'mod-meta';
-    const metaDefs = [
+    const metaDefs = [];
+    if (isMultiFile) {
+      metaDefs.push({ key: 'files', text: releaseFiles.length + ' files' });
+    }
+    metaDefs.push(
       { key: 'size', text: formatBytes(mod.sizeBytes) },
       { key: 'loves', text: (Number(mod.loveCount) || 0) + ' loves' },
-      { key: 'downloads', text: (Number(mod.downloadCount) || 0) + ' downloads' },
-    ];
+      { key: 'downloads', text: (Number(mod.downloadCount) || 0) + ' downloads' }
+    );
     metaDefs.forEach((p, idx) => {
       if (idx > 0) {
         const sep = document.createElement('span');
@@ -355,8 +387,67 @@
     });
     body.appendChild(meta);
 
+    if (mod.videoUrl && isSafeYouTubeUrl(mod.videoUrl)) {
+      const videoLink = document.createElement('a');
+      videoLink.className = 'btn btn-video mod-video-btn';
+      videoLink.href = mod.videoUrl;
+      videoLink.target = '_blank';
+      videoLink.rel = 'noopener noreferrer';
+      videoLink.appendChild(playIcon());
+      const videoText = document.createElement('span');
+      videoText.textContent = 'Watch Video';
+      videoLink.appendChild(videoText);
+      body.appendChild(videoLink);
+    }
+
+    if (isMultiFile) {
+      const filesList = document.createElement('div');
+      filesList.className = 'mod-files-list';
+      filesList.setAttribute('aria-label', 'Downloadable files for ' + (mod.title || mod.originalName));
+
+      releaseFiles.forEach((f, idx) => {
+        const row = document.createElement('div');
+        row.className = 'mod-file-row';
+
+        const fInfo = document.createElement('div');
+        fInfo.className = 'mod-file-info';
+
+        const displayTitle = f.label ? f.label : f.originalName;
+        const nameEl = document.createElement('div');
+        nameEl.className = 'mod-file-name';
+        nameEl.textContent = displayTitle;
+        nameEl.title = f.originalName;
+
+        const subEl = document.createElement('div');
+        subEl.className = 'mod-file-meta mono tabular';
+        const showSubName = Boolean(f.label && f.label !== f.originalName);
+        subEl.textContent = (showSubName ? f.originalName + ' · ' : '') + formatBytes(f.sizeBytes);
+
+        fInfo.appendChild(nameEl);
+        fInfo.appendChild(subEl);
+
+        const fHref = isSafeRelativeOrHttp(f.downloadUrl) ? f.downloadUrl : '#';
+        const fDl = document.createElement('a');
+        fDl.className = 'btn btn-primary mod-file-dl';
+        fDl.href = fHref;
+        fDl.setAttribute('download', '');
+        fDl.setAttribute('aria-label', 'Download file ' + (idx + 1) + ': ' + displayTitle);
+        fDl.appendChild(downloadIcon());
+        const fDlText = document.createElement('span');
+        fDlText.textContent = 'Download';
+        fDl.appendChild(fDlText);
+        fDl.addEventListener('click', () => handleDownloadClick(mod.id));
+
+        row.appendChild(fInfo);
+        row.appendChild(fDl);
+        filesList.appendChild(row);
+      });
+
+      body.appendChild(filesList);
+    }
+
     const actions = document.createElement('div');
-    actions.className = 'mod-actions';
+    actions.className = 'mod-actions' + (isMultiFile ? ' is-multi' : '');
 
     const loveBtn = document.createElement('button');
     loveBtn.type = 'button';
@@ -371,41 +462,36 @@
     loveBtn.appendChild(loveSpan);
     loveBtn.addEventListener('click', () => handleLove(mod.id));
 
-    const dlHref = isSafeRelativeOrHttp(mod.downloadUrl) ? mod.downloadUrl : '#';
-    const dlLink = document.createElement('a');
-    dlLink.className = 'btn btn-primary';
-    dlLink.href = dlHref;
-    dlLink.setAttribute('download', '');
-    dlLink.appendChild(downloadIcon());
-    const dlText = document.createElement('span');
-    dlText.textContent = 'Download';
-    dlLink.appendChild(dlText);
-    dlLink.addEventListener('click', () => handleDownloadClick(mod.id));
+    actions.appendChild(loveBtn);
+
+    if (!isMultiFile) {
+      const lead = releaseFiles[0];
+      const dlHref = isSafeRelativeOrHttp(lead.downloadUrl) ? lead.downloadUrl : '#';
+      const dlLink = document.createElement('a');
+      dlLink.className = 'btn btn-primary';
+      dlLink.href = dlHref;
+      dlLink.setAttribute('download', '');
+      dlLink.appendChild(downloadIcon());
+      const dlText = document.createElement('span');
+      dlText.textContent = 'Download';
+      dlLink.appendChild(dlText);
+      dlLink.addEventListener('click', () => handleDownloadClick(mod.id));
+      actions.appendChild(dlLink);
+    }
 
     const shareHref = isSafeRelativeOrHttp(mod.shareUrl) ? mod.shareUrl : '#';
     const shareLink = document.createElement('a');
-    shareLink.className = 'btn btn-ghost btn-icon';
+    shareLink.className = isMultiFile ? 'btn btn-ghost mod-share-full' : 'btn btn-ghost btn-icon';
     shareLink.href = shareHref;
     shareLink.setAttribute('aria-label', 'Open share page for ' + (mod.title || mod.originalName));
     shareLink.title = 'Open share page';
     shareLink.appendChild(shareIcon());
-
-    actions.appendChild(loveBtn);
-    actions.appendChild(dlLink);
-    actions.appendChild(shareLink);
-
-    if (mod.videoUrl && isSafeYouTubeUrl(mod.videoUrl)) {
-      const videoLink = document.createElement('a');
-      videoLink.className = 'btn btn-video mod-video-btn';
-      videoLink.href = mod.videoUrl;
-      videoLink.target = '_blank';
-      videoLink.rel = 'noopener noreferrer';
-      videoLink.appendChild(playIcon());
-      const videoText = document.createElement('span');
-      videoText.textContent = 'Watch Video';
-      videoLink.appendChild(videoText);
-      body.appendChild(videoLink);
+    if (isMultiFile) {
+      const shText = document.createElement('span');
+      shText.textContent = 'Share';
+      shareLink.appendChild(shText);
     }
+    actions.appendChild(shareLink);
 
     body.appendChild(actions);
 
