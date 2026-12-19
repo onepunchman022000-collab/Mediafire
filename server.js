@@ -1,11 +1,12 @@
 import 'dotenv/config';
 import express from 'express';
-import fs from 'fs';
+import http from 'http';
+import https from 'https';
 import path from 'path';
 import crypto from 'crypto';
 import dns from 'dns';
 import net from 'net';
-import multer from 'multer';
+import { Transform } from 'stream';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -23,22 +24,17 @@ const MAX_LOGIN_ATTEMPTS = 10;
 const MAX_PUBLIC_SSE_CLIENTS = 200;
 const MAX_ADMIN_SSE_CLIENTS = 25;
 const SSE_HEARTBEAT_MS = 25000;
+const MAX_COVER_BYTES = 8 * 1024 * 1024;
+const MAX_COVER_STREAM_BYTES = MAX_COVER_BYTES + 64 * 1024;
+const MAX_UPSTREAM_JSON_BYTES = 512 * 1024;
+const CLOUD_STATE_COLLECTION = 'vault_store_state';
+const CLOUD_STATE_KEY = 'primary_vault_state';
+const CLOUD_AUTH_COLLECTION = 'vault_store_auth';
+const CLOUD_AUTH_KEY = 'admin_auth_state';
 
 let DARKRED_HOSTED_URL = (process.env.DARKRED_HOSTED_URL || '').trim().replace(/\/+$/, '');
 let DARKRED_DB_URL = (process.env.DARKRED_DB_URL || '').trim();
 
-const DATA_DIR = path.resolve(__dirname, 'data');
-const FILES_DIR = path.join(DATA_DIR, 'files');
-const TMP_UPLOADS_DIR = path.join(DATA_DIR, 'uploads_tmp');
-const COVERS_DIR = path.join(DATA_DIR, 'covers');
-const INDEX_FILE = path.join(DATA_DIR, 'mediafire_files.json');
-const ANALYTICS_FILE = path.join(DATA_DIR, 'store_analytics.json');
-const ADMIN_AUTH_FILE = path.join(DATA_DIR, 'admin_auth.json');
-const ADMIN_SESSIONS_FILE = path.join(DATA_DIR, 'admin_sessions.json');
-const DEVICE_SALT_FILE = path.join(DATA_DIR, 'device_salt.txt');
-const MAX_COVER_BYTES = 8 * 1024 * 1024;
-const CHUNK_SIZE_BYTES = 8 * 1024 * 1024;
-const STALE_CHUNK_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const ALLOWED_YOUTUBE_HOSTS = new Set([
   'youtube.com',
   'www.youtube.com',
@@ -48,169 +44,21 @@ const ALLOWED_YOUTUBE_HOSTS = new Set([
   'www.youtube-nocookie.com',
 ]);
 
-fs.mkdirSync(FILES_DIR, { recursive: true });
-fs.mkdirSync(TMP_UPLOADS_DIR, { recursive: true });
-fs.mkdirSync(COVERS_DIR, { recursive: true });
+const ALLOWED_CATEGORIES = new Set(['mod', 'xapk', 'apk', 'zip', 'lua']);
+const ALLOWED_COVER_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
 
-// Clean up any orphaned temp upload files left from prior process exits
-try {
-  for (const name of fs.readdirSync(TMP_UPLOADS_DIR)) {
-    const full = path.resolve(TMP_UPLOADS_DIR, name);
-    if (full.startsWith(TMP_UPLOADS_DIR + path.sep)) {
-      try { fs.unlinkSync(full); } catch {}
-    }
-  }
-} catch {
-  // Ignore startup cleanup error
-}
-
-function loadOrCreateDeviceSalt() {
+function deriveDeviceSalt() {
   const fromEnv = String(process.env.DEVICE_SALT || '').trim();
   if (fromEnv) return fromEnv;
-  try {
-    if (fs.existsSync(DEVICE_SALT_FILE)) {
-      const existing = fs.readFileSync(DEVICE_SALT_FILE, 'utf8').trim();
-      if (existing.length >= 32) return existing;
-    }
-  } catch {}
-  const generated = crypto.randomBytes(32).toString('hex');
-  try {
-    fs.writeFileSync(DEVICE_SALT_FILE, generated, 'utf8');
-  } catch {}
-  return generated;
-}
-
-const DEVICE_SALT = loadOrCreateDeviceSalt();
-
-function resolveSafeTempPath(fileName) {
-  if (!fileName || typeof fileName !== 'string') return null;
-  if (path.basename(fileName) !== fileName) return null;
-  const resolved = path.resolve(TMP_UPLOADS_DIR, fileName);
-  if (!resolved.startsWith(TMP_UPLOADS_DIR + path.sep)) return null;
-  return resolved;
-}
-
-function unlinkTempFileSafely(filePath) {
-  if (!filePath || typeof filePath !== 'string') return;
-  const resolved = path.resolve(filePath);
-  if (!resolved.startsWith(TMP_UPLOADS_DIR + path.sep)) return;
-  try {
-    if (fs.existsSync(resolved)) fs.unlinkSync(resolved);
-  } catch {
-    // Ignore if already removed
+  if (DARKRED_DB_URL) {
+    return crypto.createHash('sha256').update(`vault-device-salt:${DARKRED_DB_URL}`).digest('hex');
   }
+  return crypto.createHash('sha256').update(`vault-device-salt:${SESSION_SECRET}`).digest('hex');
 }
 
-async function moveFileToVault(srcPath, destPath) {
-  try {
-    await fs.promises.rename(srcPath, destPath);
-  } catch (err) {
-    if (err && err.code === 'EXDEV') {
-      await new Promise((resolve, reject) => {
-        const rs = fs.createReadStream(srcPath);
-        const ws = fs.createWriteStream(destPath);
-        rs.on('error', reject);
-        ws.on('error', reject);
-        ws.on('close', resolve);
-        rs.pipe(ws);
-      });
-      unlinkTempFileSafely(srcPath);
-    } else {
-      throw err;
-    }
-  }
-}
-
-function sha256File(filePath) {
-  return new Promise((resolve, reject) => {
-    const hash = crypto.createHash('sha256');
-    const rs = fs.createReadStream(filePath);
-    rs.on('data', (chunk) => hash.update(chunk));
-    rs.on('error', reject);
-    rs.on('end', () => resolve(hash.digest('hex')));
-  });
-}
-
-// Cover photo edits remain strictly capped at 8 MB in memory
-const coverUpload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: MAX_COVER_BYTES },
-});
-
-// Release uploads stream directly to disk with NO file size limit (supports unlimited GB)
-const releaseUpload = multer({
-  storage: multer.diskStorage({
-    destination: (_req, _file, cb) => cb(null, TMP_UPLOADS_DIR),
-    filename: (_req, file, cb) => {
-      const ext = path.extname(String(file.originalname || '')).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 16);
-      cb(null, `up-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`);
-    },
-  }),
-  limits: {
-    fieldSize: 4 * 1024 * 1024,
-    fields: 100,
-  },
-});
-
-const activeChunkUploads = new Map();
-
-function cleanupChunkUpload(uploadId) {
-  const session = activeChunkUploads.get(uploadId);
-  if (!session) return;
-  activeChunkUploads.delete(uploadId);
-  unlinkTempFileSafely(session.tempPath);
-}
-
-const staleChunkTimer = setInterval(() => {
-  const now = Date.now();
-  for (const [id, session] of activeChunkUploads.entries()) {
-    if (now - session.lastActiveAt > STALE_CHUNK_MAX_AGE_MS) {
-      cleanupChunkUpload(id);
-    }
-  }
-}, 30 * 60 * 1000);
-if (typeof staleChunkTimer.unref === 'function') staleChunkTimer.unref();
+let DEVICE_SALT = deriveDeviceSalt();
 
 const loginAttempts = new Map();
-
-const ALLOWED_CATEGORIES = new Set(['mod', 'xapk', 'apk', 'zip', 'lua']);
-
-function atomicWriteJson(filePath, data) {
-  const tmpPath = `${filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmpPath, filePath);
-}
-
-function loadJson(filePath, fallback) {
-  try {
-    if (fs.existsSync(filePath)) {
-      return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    }
-  } catch {
-    return fallback;
-  }
-  return fallback;
-}
-
-function loadLocalIndex() {
-  const data = loadJson(INDEX_FILE, []);
-  return Array.isArray(data) ? data : [];
-}
-
-function saveLocalIndex(items) {
-  atomicWriteJson(INDEX_FILE, items);
-}
-
-function loadAnalyticsFromDisk() {
-  const raw = loadJson(ANALYTICS_FILE, {});
-  return {
-    visits: Array.isArray(raw.visits) ? raw.visits : [],
-    loves: raw.loves && typeof raw.loves === 'object' ? raw.loves : {},
-    downloads: raw.downloads && typeof raw.downloads === 'object' ? raw.downloads : {},
-    remoteMeta: raw.remoteMeta && typeof raw.remoteMeta === 'object' ? raw.remoteMeta : {},
-    hiddenRemoteIds: Array.isArray(raw.hiddenRemoteIds) ? raw.hiddenRemoteIds : [],
-  };
-}
 
 function buildTokenIndex(list) {
   const index = new Map();
@@ -230,17 +78,32 @@ function buildTokenIndex(list) {
   return index;
 }
 
-const analyticsState = loadAnalyticsFromDisk();
+const analyticsState = {
+  visits: [],
+  loves: {},
+  downloads: {},
+  remoteMeta: {},
+  hiddenRemoteIds: [],
+};
+
+let claimedAdminState = null;
+let adminSessionsState = [];
+
 let visitIndex = buildTokenIndex(analyticsState.visits);
 const loveIndexes = new Map();
 const downloadIndexes = new Map();
 const knownVisibleModIds = new Set();
 
-for (const [modId, list] of Object.entries(analyticsState.loves)) {
-  if (Array.isArray(list)) loveIndexes.set(modId, buildTokenIndex(list));
-}
-for (const [modId, list] of Object.entries(analyticsState.downloads)) {
-  if (Array.isArray(list)) downloadIndexes.set(modId, buildTokenIndex(list));
+function rebuildAnalyticsIndexes() {
+  visitIndex = buildTokenIndex(analyticsState.visits);
+  loveIndexes.clear();
+  downloadIndexes.clear();
+  for (const [modId, list] of Object.entries(analyticsState.loves)) {
+    if (Array.isArray(list)) loveIndexes.set(modId, buildTokenIndex(list));
+  }
+  for (const [modId, list] of Object.entries(analyticsState.downloads)) {
+    if (Array.isArray(list)) downloadIndexes.set(modId, buildTokenIndex(list));
+  }
 }
 
 function getOrBuildModIndex(indexMap, modId, list) {
@@ -252,55 +115,175 @@ function getOrBuildModIndex(indexMap, modId, list) {
   return idx;
 }
 
-let analyticsDirty = false;
-let analyticsWriteInFlight = false;
+async function darkRedDbPost(endpoint, payload, timeoutMs = 10000) {
+  if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) {
+    throw new Error('DarkRed Cloud (DARKRED_DB_URL) is not configured.');
+  }
+  const safeBase = await validateExternalUrl(DARKRED_HOSTED_URL);
+  const res = await fetch(safeBase + endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-DarkRed-DB-URL': DARKRED_DB_URL,
+      'X-Site-Name': SITE_NAME,
+    },
+    body: JSON.stringify({
+      dbUrl: DARKRED_DB_URL,
+      siteName: SITE_NAME,
+      siteOrigin: 'render-mediafire',
+      ...payload,
+    }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || !json.ok) {
+    throw new Error(json.error || `DarkRed Cloud DB error (HTTP ${res.status})`);
+  }
+  return json;
+}
+
+async function upsertCloudDoc(collection, filter, doc) {
+  const upd = await darkRedDbPost('/api/hosted/updateOne', {
+    collection,
+    filter,
+    update: { $set: doc },
+  });
+  const matched = Number(upd.matchedCount ?? upd.modifiedCount ?? 0);
+  if (matched > 0) return upd;
+  return darkRedDbPost('/api/hosted/insertOne', {
+    collection,
+    document: { ...filter, ...doc },
+  });
+}
+
+let cloudStateHydrated = false;
+let cloudHydratePromise = null;
+
+async function hydrateCloudState(force = false) {
+  if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) return false;
+  if (cloudStateHydrated && !force) return true;
+  if (cloudHydratePromise && !force) return cloudHydratePromise;
+
+  cloudHydratePromise = (async () => {
+    try {
+      const [stateRes, authRes] = await Promise.all([
+        darkRedDbPost('/api/hosted/find', {
+          collection: CLOUD_STATE_COLLECTION,
+          filter: { stateKey: CLOUD_STATE_KEY },
+          limit: 1,
+        }),
+        darkRedDbPost('/api/hosted/find', {
+          collection: CLOUD_AUTH_COLLECTION,
+          filter: { stateKey: CLOUD_AUTH_KEY },
+          limit: 1,
+        }),
+      ]);
+
+      const stateDoc = Array.isArray(stateRes.documents) ? stateRes.documents[0] : null;
+      if (stateDoc && typeof stateDoc === 'object') {
+        analyticsState.visits = Array.isArray(stateDoc.visits) ? stateDoc.visits : [];
+        analyticsState.loves = stateDoc.loves && typeof stateDoc.loves === 'object' ? stateDoc.loves : {};
+        analyticsState.downloads = stateDoc.downloads && typeof stateDoc.downloads === 'object' ? stateDoc.downloads : {};
+        analyticsState.remoteMeta = stateDoc.remoteMeta && typeof stateDoc.remoteMeta === 'object' ? stateDoc.remoteMeta : {};
+        analyticsState.hiddenRemoteIds = Array.isArray(stateDoc.hiddenRemoteIds) ? stateDoc.hiddenRemoteIds : [];
+        rebuildAnalyticsIndexes();
+      }
+
+      const authDoc = Array.isArray(authRes.documents) ? authRes.documents[0] : null;
+      if (authDoc && typeof authDoc === 'object') {
+        if (
+          authDoc.claimedAdmin &&
+          typeof authDoc.claimedAdmin.email === 'string' &&
+          typeof authDoc.claimedAdmin.passwordHash === 'string' &&
+          typeof authDoc.claimedAdmin.salt === 'string'
+        ) {
+          claimedAdminState = authDoc.claimedAdmin;
+        }
+        if (Array.isArray(authDoc.sessions)) {
+          const cloudSessions = authDoc.sessions.filter(
+            (s) => s && typeof s.tokenHash === 'string' && typeof s.email === 'string'
+          );
+          const mergedByHash = new Map();
+          for (const s of cloudSessions) mergedByHash.set(s.tokenHash, s);
+          for (const s of adminSessionsState) mergedByHash.set(s.tokenHash, s);
+          adminSessionsState = Array.from(mergedByHash.values()).slice(-50);
+        }
+      }
+
+      cloudStateHydrated = true;
+      return true;
+    } catch {
+      return false;
+    } finally {
+      cloudHydratePromise = null;
+    }
+  })();
+
+  return cloudHydratePromise;
+}
+
+let cloudStateSyncQueue = Promise.resolve();
+let cloudAuthSyncQueue = Promise.resolve();
 let analyticsFlushTimer = null;
 
-async function writeAnalyticsSnapshotAsync() {
-  if (analyticsWriteInFlight) return;
-  if (!analyticsDirty) return;
-  analyticsWriteInFlight = true;
-  try {
-    while (analyticsDirty) {
-      analyticsDirty = false;
-      const payload = JSON.stringify(analyticsState);
-      const tmpPath = `${ANALYTICS_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-      await fs.promises.writeFile(tmpPath, payload, 'utf8');
-      await fs.promises.rename(tmpPath, ANALYTICS_FILE);
-    }
-  } catch {
-    analyticsDirty = true;
-  } finally {
-    analyticsWriteInFlight = false;
+function buildCloudStateSnapshot() {
+  return {
+    stateKey: CLOUD_STATE_KEY,
+    visits: analyticsState.visits,
+    loves: analyticsState.loves,
+    downloads: analyticsState.downloads,
+    remoteMeta: analyticsState.remoteMeta,
+    hiddenRemoteIds: analyticsState.hiddenRemoteIds,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function persistCloudStateNow() {
+  if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) return Promise.resolve(false);
+  if (analyticsFlushTimer) {
+    clearTimeout(analyticsFlushTimer);
+    analyticsFlushTimer = null;
   }
+  const snapshot = buildCloudStateSnapshot();
+  const job = cloudStateSyncQueue
+    .catch(() => {})
+    .then(async () => {
+      await upsertCloudDoc(CLOUD_STATE_COLLECTION, { stateKey: CLOUD_STATE_KEY }, snapshot);
+      cloudStateHydrated = true;
+      return true;
+    });
+  cloudStateSyncQueue = job.catch(() => false);
+  return job;
 }
 
 function scheduleAnalyticsSave() {
-  analyticsDirty = true;
+  if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) return;
   if (analyticsFlushTimer) return;
   analyticsFlushTimer = setTimeout(() => {
     analyticsFlushTimer = null;
-    void writeAnalyticsSnapshotAsync();
-  }, 50);
+    void persistCloudStateNow().catch(() => {});
+  }, 250);
   if (typeof analyticsFlushTimer.unref === 'function') {
     analyticsFlushTimer.unref();
   }
 }
 
-function flushAnalyticsSync() {
-  if (analyticsFlushTimer) {
-    clearTimeout(analyticsFlushTimer);
-    analyticsFlushTimer = null;
-  }
-  if (!analyticsDirty) return;
-  try {
-    const tmpPath = `${ANALYTICS_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(analyticsState), 'utf8');
-    fs.renameSync(tmpPath, ANALYTICS_FILE);
-    analyticsDirty = false;
-  } catch {
-    // Best-effort flush on exit
-  }
+function persistCloudAuthNow() {
+  if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) return Promise.resolve(false);
+  const snapshot = {
+    stateKey: CLOUD_AUTH_KEY,
+    claimedAdmin: claimedAdminState,
+    sessions: adminSessionsState.slice(-50),
+    updatedAt: new Date().toISOString(),
+  };
+  const job = cloudAuthSyncQueue
+    .catch(() => {})
+    .then(async () => {
+      await upsertCloudDoc(CLOUD_AUTH_COLLECTION, { stateKey: CLOUD_AUTH_KEY }, snapshot);
+      return true;
+    });
+  cloudAuthSyncQueue = job.catch(() => false);
+  return job;
 }
 
 function loadAnalytics() {
@@ -333,8 +316,7 @@ function broadcastToSet(clientSet, eventName, data) {
 
 function computeKnownTotals() {
   const hidden = new Set(analyticsState.hiddenRemoteIds);
-  const localIds = new Set(loadLocalIndex().map((f) => String(f.id)));
-  const activeIds = new Set([...knownVisibleModIds, ...localIds]);
+  const activeIds = new Set([...knownVisibleModIds]);
   let totalLoves = 0;
   let totalDownloads = 0;
   for (const id of activeIds) {
@@ -418,11 +400,7 @@ function attachSseStream(req, res, clientSet, maxClients) {
 }
 
 function loadClaimedAdmin() {
-  const raw = loadJson(ADMIN_AUTH_FILE, null);
-  if (raw && typeof raw.email === 'string' && typeof raw.passwordHash === 'string' && typeof raw.salt === 'string') {
-    return raw;
-  }
-  return null;
+  return claimedAdminState;
 }
 
 function getEnvAdminCredentials() {
@@ -546,199 +524,39 @@ function cleanYouTubeUrl(rawUrl) {
   }
 }
 
-function detectImageFormat(buffer) {
-  if (!Buffer.isBuffer(buffer) || buffer.length < 12) return null;
-  // PNG: 89 50 4E 47 0D 0A 1A 0A
-  if (
-    buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47 &&
-    buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a
-  ) {
-    return { ext: 'png', mime: 'image/png' };
-  }
-  // JPEG: FF D8 FF
-  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
-    return { ext: 'jpg', mime: 'image/jpeg' };
-  }
-  // GIF: GIF87a / GIF89a
-  if (
-    buffer[0] === 0x47 && buffer[1] === 0x49 && buffer[2] === 0x46 &&
-    buffer[3] === 0x38 && (buffer[4] === 0x37 || buffer[4] === 0x39) && buffer[5] === 0x61
-  ) {
-    return { ext: 'gif', mime: 'image/gif' };
-  }
-  // WebP: RIFF....WEBP
-  if (
-    buffer[0] === 0x52 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x46 &&
-    buffer[8] === 0x57 && buffer[9] === 0x45 && buffer[10] === 0x42 && buffer[11] === 0x50
-  ) {
-    return { ext: 'webp', mime: 'image/webp' };
-  }
-  return null;
-}
-
-function resolveSafeFilePath(storedFileName) {
-  if (!storedFileName || typeof storedFileName !== 'string') return null;
-  if (path.basename(storedFileName) !== storedFileName) return null;
-  const resolved = path.resolve(FILES_DIR, storedFileName);
-  if (!resolved.startsWith(FILES_DIR + path.sep)) return null;
-  return resolved;
-}
-
-function resolveSafeCoverPath(fileName) {
-  if (!fileName || typeof fileName !== 'string') return null;
-  if (path.basename(fileName) !== fileName) return null;
-  if (!/^cover-[a-zA-Z0-9_-]+\.(png|jpg|webp|gif)$/.test(fileName)) return null;
-  const resolved = path.resolve(COVERS_DIR, fileName);
-  if (!resolved.startsWith(COVERS_DIR + path.sep)) return null;
-  return resolved;
-}
-
-const coverDimensionsCache = new Map();
-
 function sanitizeDimension(val) {
   const n = Math.round(Number(val));
   return Number.isFinite(n) && n >= 1 && n <= 20000 ? n : 0;
 }
 
-function extractImageDimensions(buffer, mime) {
-  if (!Buffer.isBuffer(buffer) || buffer.length < 10) return { width: 0, height: 0 };
+function sanitizeCloudPhotoUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
   try {
-    if (mime === 'image/png' && buffer.length >= 24) {
-      const width = buffer.readUInt32BE(16);
-      const height = buffer.readUInt32BE(20);
-      return { width: sanitizeDimension(width), height: sanitizeDimension(height) };
-    }
-    if (mime === 'image/gif' && buffer.length >= 10) {
-      const width = buffer.readUInt16LE(6);
-      const height = buffer.readUInt16LE(8);
-      return { width: sanitizeDimension(width), height: sanitizeDimension(height) };
-    }
-    if (mime === 'image/jpeg') {
-      let offset = 2;
-      while (offset + 4 < buffer.length) {
-        if (buffer[offset] !== 0xff) {
-          offset += 1;
-          continue;
-        }
-        while (offset < buffer.length && buffer[offset] === 0xff) offset += 1;
-        if (offset >= buffer.length) break;
-        const marker = buffer[offset];
-        offset += 1;
-        if (marker === 0xd9 || marker === 0xda) break;
-        if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
-        if (offset + 2 > buffer.length) break;
-        const segLen = buffer.readUInt16BE(offset);
-        if (segLen < 2 || offset + segLen > buffer.length) break;
-        if (
-          marker >= 0xc0 && marker <= 0xcf &&
-          marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc &&
-          segLen >= 7
-        ) {
-          const height = buffer.readUInt16BE(offset + 3);
-          const width = buffer.readUInt16BE(offset + 5);
-          return { width: sanitizeDimension(width), height: sanitizeDimension(height) };
-        }
-        offset += segLen;
-      }
-      return { width: 0, height: 0 };
-    }
-    if (mime === 'image/webp' && buffer.length >= 25) {
-      const chunk = buffer.toString('ascii', 12, 16);
-      if (chunk === 'VP8X' && buffer.length >= 30) {
-        const width = 1 + buffer.readUIntLE(24, 3);
-        const height = 1 + buffer.readUIntLE(27, 3);
-        return { width: sanitizeDimension(width), height: sanitizeDimension(height) };
-      }
-      if (chunk === 'VP8 ' && buffer.length >= 30) {
-        if (buffer[23] === 0x9d && buffer[24] === 0x01 && buffer[25] === 0x2a) {
-          const width = buffer.readUInt16LE(26) & 0x3fff;
-          const height = buffer.readUInt16LE(28) & 0x3fff;
-          return { width: sanitizeDimension(width), height: sanitizeDimension(height) };
-        }
-      }
-      if (chunk === 'VP8L' && buffer.length >= 25) {
-        if (buffer[20] === 0x2f) {
-          const bits = buffer.readUInt32LE(21);
-          const width = 1 + (bits & 0x3fff);
-          const height = 1 + ((bits >> 14) & 0x3fff);
-          return { width: sanitizeDimension(width), height: sanitizeDimension(height) };
-        }
-      }
-    }
+    const parsed = new URL(s);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    return parsed.toString();
   } catch {
-    return { width: 0, height: 0 };
-  }
-  return { width: 0, height: 0 };
-}
-
-function saveCoverBuffer(buffer) {
-  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
-    return { ok: false, error: 'Empty image file.' };
-  }
-  if (buffer.length > MAX_COVER_BYTES) {
-    return { ok: false, error: 'Cover photo must be 8 MB or smaller.' };
-  }
-  const fmt = detectImageFormat(buffer);
-  if (!fmt) {
-    return { ok: false, error: 'Cover photo must be a valid PNG, JPG, WebP, or GIF image.' };
-  }
-  const dims = extractImageDimensions(buffer, fmt.mime);
-  const fileName = `cover-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.${fmt.ext}`;
-  const target = resolveSafeCoverPath(fileName);
-  if (!target) return { ok: false, error: 'Could not save cover photo.' };
-  fs.writeFileSync(target, buffer);
-  if (dims.width > 0 && dims.height > 0) {
-    coverDimensionsCache.set(fileName, dims);
-  }
-  return { ok: true, fileName, mime: fmt.mime, width: dims.width, height: dims.height };
-}
-
-function unlinkCoverSafely(fileName) {
-  coverDimensionsCache.delete(fileName);
-  const safe = resolveSafeCoverPath(fileName);
-  if (safe && fs.existsSync(safe)) {
-    try {
-      fs.unlinkSync(safe);
-    } catch {
-      // Ignore if already removed
-    }
+    return '';
   }
 }
 
-function buildCoverUrl(fileName) {
-  const safe = resolveSafeCoverPath(fileName);
-  return safe && fs.existsSync(safe)
-    ? '/covers/' + encodeURIComponent(fileName)
-    : '';
-}
-
-function getCoverInfo(fileName, storedWidth, storedHeight) {
-  const safe = resolveSafeCoverPath(fileName);
-  if (!safe || !fs.existsSync(safe)) {
+function getCoverInfo(photoUrl, storedWidth, storedHeight) {
+  const safeUrl = sanitizeCloudPhotoUrl(photoUrl);
+  if (!safeUrl) {
     return { url: '', width: 0, height: 0 };
   }
-  let width = sanitizeDimension(storedWidth);
-  let height = sanitizeDimension(storedHeight);
-  if (!width || !height) {
-    const cached = coverDimensionsCache.get(fileName);
-    if (cached) {
-      width = cached.width;
-      height = cached.height;
-    } else {
-      try {
-        const buf = fs.readFileSync(safe);
-        const fmt = detectImageFormat(buf);
-        const parsed = fmt ? extractImageDimensions(buf, fmt.mime) : { width: 0, height: 0 };
-        coverDimensionsCache.set(fileName, parsed);
-        width = parsed.width;
-        height = parsed.height;
-      } catch {
-        width = 0;
-        height = 0;
-      }
-    }
-  }
-  return { url: '/covers/' + encodeURIComponent(fileName), width, height };
+  return {
+    url: safeUrl,
+    width: sanitizeDimension(storedWidth),
+    height: sanitizeDimension(storedHeight),
+  };
+}
+
+function isCoverStorageObject(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  const key = String(obj.key || obj.remoteS3Key || obj.publicUrl || '').toLowerCase();
+  return key.includes('mediafire-covers/');
 }
 
 function isPrivateIpAddress(ip) {
@@ -952,13 +770,12 @@ function recordUniqueDevice(list, deviceTokens, indexMap) {
 }
 
 function loadAdminSessions() {
-  const raw = loadJson(ADMIN_SESSIONS_FILE, []);
-  if (!Array.isArray(raw)) return [];
-  return raw.filter((s) => s && typeof s.tokenHash === 'string' && typeof s.email === 'string');
+  return adminSessionsState;
 }
 
 function saveAdminSessions(list) {
-  atomicWriteJson(ADMIN_SESSIONS_FILE, list);
+  adminSessionsState = Array.isArray(list) ? list.slice(-50) : [];
+  void persistCloudAuthNow().catch(() => {});
 }
 
 function setAdminSessionCookie(req, res, rawToken) {
@@ -994,7 +811,7 @@ function clearAdminSessionCookie(req, res) {
 function createSession(email) {
   const token = crypto.randomBytes(32).toString('hex');
   const tokenHash = sha256Hex(token);
-  const list = loadAdminSessions();
+  const list = [...loadAdminSessions()];
   list.push({
     tokenHash,
     email,
@@ -1070,7 +887,8 @@ function isSameOriginMutationAllowed(req) {
   return xrw === 'DarkRedAdmin';
 }
 
-function requireAdmin(req, res, next) {
+async function requireAdmin(req, res, next) {
+  await hydrateCloudState(false);
   const session = getValidSession(req);
   if (!session) {
     return res.status(401).json({ ok: false, error: 'Admin sign-in required.' });
@@ -1145,13 +963,12 @@ function buildReleaseFilesList({
       originalName: String(primaryFile.originalName || modId),
       label: cleanFileLabel(primaryFile.label),
       sizeBytes: Number(primaryFile.sizeBytes) || 0,
-      storage: primaryFile.storage === 'DARKRED_DB_URL' ? 'DARKRED_DB_URL' : 'LOCAL_FALLBACK',
+      storage: 'DARKRED_DB_URL',
       downloadUrl: '/download/' + encodeURIComponent(modId) + '/primary',
       uploadedAt: primaryFile.uploadedAt || '',
     };
     if (includeAdminFields) {
       entry.sha256 = primaryFile.sha256 || '';
-      if (primaryFile.storedFileName) entry.storedFileName = primaryFile.storedFileName;
       if (primaryFile.remoteId) entry.remoteId = primaryFile.remoteId;
     }
     files.push(entry);
@@ -1159,24 +976,22 @@ function buildReleaseFilesList({
 
   const rawAtts = Array.isArray(attachments) ? attachments : [];
   for (const att of rawAtts) {
-    if (!att || typeof att !== 'object' || !att.id) continue;
+    if (!att || typeof att !== 'object' || !att.id || !att.remoteId) continue;
     const attId = String(att.id);
-    const isRemote = att.storage === 'DARKRED_DB_URL';
-    const remoteObj = isRemote && remoteById ? remoteById.get(String(att.remoteId || '')) : null;
+    const remoteObj = remoteById ? remoteById.get(String(att.remoteId)) : null;
     const sizeBytes = Number(att.sizeBytes) || Number(remoteObj?.sizeBytes) || 0;
     const entry = {
       id: attId,
       originalName: String(att.originalName || remoteObj?.originalName || attId),
       label: cleanFileLabel(att.label),
       sizeBytes,
-      storage: isRemote ? 'DARKRED_DB_URL' : 'LOCAL_FALLBACK',
+      storage: 'DARKRED_DB_URL',
       downloadUrl: '/download/' + encodeURIComponent(modId) + '/' + encodeURIComponent(attId),
       uploadedAt: att.uploadedAt || remoteObj?.uploadedAt || '',
     };
     if (includeAdminFields) {
       entry.sha256 = att.sha256 || remoteObj?.etagSha256 || '';
-      if (att.storedFileName) entry.storedFileName = att.storedFileName;
-      if (att.remoteId) entry.remoteId = String(att.remoteId);
+      entry.remoteId = String(att.remoteId);
     }
     files.push(entry);
   }
@@ -1185,6 +1000,7 @@ function buildReleaseFilesList({
 }
 
 async function getMergedMods(deviceTokens, includeAdminFields = false) {
+  await hydrateCloudState(false);
   const analytics = loadAnalytics();
   const hidden = new Set(analytics.hiddenRemoteIds);
   const remoteRaw = await fetchRemoteObjects();
@@ -1194,39 +1010,43 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
   }
 
   const remoteMods = remoteRaw
-    .filter((o) => o && o.id && !hidden.has(o.id))
+    .filter((o) => o && o.id && !hidden.has(String(o.id)) && !isCoverStorageObject(o))
     .map((o) => {
-      const overlay = analytics.remoteMeta[o.id] || {};
-      const loveList = Array.isArray(analytics.loves[o.id]) ? analytics.loves[o.id] : [];
-      const dlList = Array.isArray(analytics.downloads[o.id]) ? analytics.downloads[o.id] : [];
-      const remoteDownloadPath = o.presignedUrl || o.publicUrl || '';
+      const modId = String(o.id);
+      const overlay = analytics.remoteMeta[modId] || {};
+      const loveList = Array.isArray(analytics.loves[modId]) ? analytics.loves[modId] : [];
+      const dlList = Array.isArray(analytics.downloads[modId]) ? analytics.downloads[modId] : [];
+      const remoteDownloadPath = o.fullPublicUrl || o.presignedUrl || o.publicUrl || '';
       const rawRemoteUrl = remoteDownloadPath.startsWith('http')
         ? remoteDownloadPath
         : o._safeBase + remoteDownloadPath;
       const safeVideo = cleanYouTubeUrl(overlay.videoUrl);
-      const cover = getCoverInfo(overlay.photoFileName, overlay.photoWidth, overlay.photoHeight);
+      const cover = getCoverInfo(overlay.photoUrl, overlay.photoWidth, overlay.photoHeight);
+      const validAtts = Array.isArray(overlay.attachments)
+        ? overlay.attachments.filter((a) => a && a.id && a.remoteId)
+        : [];
       const files = buildReleaseFilesList({
-        modId: String(o.id),
-        primaryRemoved: Boolean(overlay.primaryRemoved) && Array.isArray(overlay.attachments) && overlay.attachments.length > 0,
+        modId,
+        primaryRemoved: Boolean(overlay.primaryRemoved) && validAtts.length > 0,
         primaryFile: {
-          originalName: String(o.originalName || o.id),
+          originalName: String(o.originalName || modId),
           label: overlay.primaryLabel || '',
           sizeBytes: Number(o.sizeBytes) || 0,
           storage: 'DARKRED_DB_URL',
-          remoteId: String(o.id),
+          remoteId: modId,
           sha256: o.etagSha256 || '',
           uploadedAt: o.uploadedAt || new Date().toISOString(),
         },
-        attachments: overlay.attachments,
+        attachments: validAtts,
         remoteById,
         includeAdminFields,
       });
       const totalSizeBytes = files.reduce((sum, f) => sum + (Number(f.sizeBytes) || 0), 0);
       const leadFile = files[0];
       const baseRecord = {
-        id: String(o.id),
+        id: modId,
         title: cleanDisplayTitle(overlay.title, leadFile ? leadFile.originalName : o.originalName),
-        originalName: leadFile ? leadFile.originalName : String(o.originalName || o.id),
+        originalName: leadFile ? leadFile.originalName : String(o.originalName || modId),
         category: detectCategory(o.originalName, overlay.category),
         version: cleanVersion(overlay.version),
         description: cleanDescription(overlay.description),
@@ -1243,10 +1063,10 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
         storage: 'DARKRED_DB_URL',
         loveCount: loveList.length,
         downloadCount: dlList.length,
-        lovedByDevice: listMatchesDevice(loveList, deviceTokens, loveIndexes.get(o.id)),
-        downloadedByDevice: listMatchesDevice(dlList, deviceTokens, downloadIndexes.get(o.id)),
-        shareUrl: '/share/' + encodeURIComponent(o.id),
-        downloadUrl: leadFile ? leadFile.downloadUrl : '/download/' + encodeURIComponent(o.id),
+        lovedByDevice: listMatchesDevice(loveList, deviceTokens, loveIndexes.get(modId)),
+        downloadedByDevice: listMatchesDevice(dlList, deviceTokens, downloadIndexes.get(modId)),
+        shareUrl: '/share/' + encodeURIComponent(modId),
+        downloadUrl: leadFile ? leadFile.downloadUrl : '/download/' + encodeURIComponent(modId),
       };
       if (includeAdminFields) {
         baseRecord.sha256 = o.etagSha256 || '';
@@ -1256,67 +1076,10 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
       return baseRecord;
     });
 
-  const localMods = loadLocalIndex().map((f) => {
-    const loveList = Array.isArray(analytics.loves[f.id]) ? analytics.loves[f.id] : [];
-    const dlList = Array.isArray(analytics.downloads[f.id]) ? analytics.downloads[f.id] : [];
-    const safeVideo = cleanYouTubeUrl(f.videoUrl);
-    const cover = getCoverInfo(f.photoFileName, f.photoWidth, f.photoHeight);
-    const files = buildReleaseFilesList({
-      modId: String(f.id),
-      primaryRemoved: Boolean(f.primaryRemoved) && Array.isArray(f.attachments) && f.attachments.length > 0,
-      primaryFile: {
-        originalName: String(f.originalName || f.id),
-        label: f.primaryLabel || '',
-        sizeBytes: Number(f.sizeBytes) || 0,
-        storage: 'LOCAL_FALLBACK',
-        storedFileName: f.storedFileName || '',
-        sha256: f.sha256 || '',
-        uploadedAt: f.uploadedAt || new Date().toISOString(),
-      },
-      attachments: f.attachments,
-      remoteById,
-      includeAdminFields,
-    });
-    const totalSizeBytes = files.reduce((sum, item) => sum + (Number(item.sizeBytes) || 0), 0);
-    const leadFile = files[0];
-    const baseRecord = {
-      id: String(f.id),
-      title: cleanDisplayTitle(f.title, leadFile ? leadFile.originalName : f.originalName),
-      originalName: leadFile ? leadFile.originalName : String(f.originalName || f.id),
-      category: detectCategory(f.originalName, f.category),
-      version: cleanVersion(f.version),
-      description: cleanDescription(f.description),
-      owner: cleanOwner(f.owner),
-      videoUrl: safeVideo.valid ? safeVideo.url : '',
-      photoUrl: cover.url,
-      photoWidth: cover.width,
-      photoHeight: cover.height,
-      sizeBytes: totalSizeBytes || Number(f.sizeBytes) || 0,
-      totalSizeBytes: totalSizeBytes || Number(f.sizeBytes) || 0,
-      fileCount: files.length,
-      files,
-      uploadedAt: f.uploadedAt || new Date().toISOString(),
-      storage: 'LOCAL_FALLBACK',
-      loveCount: loveList.length,
-      downloadCount: dlList.length,
-      lovedByDevice: listMatchesDevice(loveList, deviceTokens, loveIndexes.get(f.id)),
-      downloadedByDevice: listMatchesDevice(dlList, deviceTokens, downloadIndexes.get(f.id)),
-      shareUrl: '/share/' + encodeURIComponent(f.id),
-      downloadUrl: leadFile ? leadFile.downloadUrl : '/download/' + encodeURIComponent(f.id),
-    };
-    if (includeAdminFields) {
-      baseRecord.sha256 = f.sha256 || '';
-      baseRecord.storedFileName = f.storedFileName || '';
-    }
-    return baseRecord;
-  });
-
-  const seen = new Set(remoteMods.map((m) => m.id));
-  const merged = [...localMods.filter((m) => !seen.has(m.id)), ...remoteMods];
-  merged.sort((a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime());
+  remoteMods.sort((a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime());
   knownVisibleModIds.clear();
-  for (const m of merged) knownVisibleModIds.add(m.id);
-  return { merged, analytics, localCount: localMods.length, remoteCount: remoteMods.length };
+  for (const m of remoteMods) knownVisibleModIds.add(m.id);
+  return { merged: remoteMods, analytics, localCount: 0, remoteCount: remoteMods.length };
 }
 
 function buildSummary(mods, analytics) {
@@ -1528,66 +1291,44 @@ function recordReleaseDownload(modId, deviceTokens) {
 
 async function handleDownloadRequest(req, res) {
   try {
+    await hydrateCloudState(false);
     const modId = String(req.params.id || '').trim();
     const requestedFileId = String(req.params.fileId || '').trim();
     if (!modId) return res.status(400).send('Invalid file id.');
     const deviceTokens = getDeviceTokens(req, res, true);
     const analytics = loadAnalytics();
 
-    const localItem = loadLocalIndex().find((f) => f.id === modId);
-    let targetFile = null;
-
-    if (localItem) {
-      const attachments = Array.isArray(localItem.attachments) ? localItem.attachments : [];
-      const primaryActive = !(Boolean(localItem.primaryRemoved) && attachments.length > 0);
-      if (!requestedFileId) {
-        if (primaryActive) {
-          targetFile = { storage: 'LOCAL_FALLBACK', storedFileName: localItem.storedFileName, originalName: localItem.originalName };
-        } else if (attachments[0]) {
-          targetFile = attachments[0];
-        }
-      } else if (requestedFileId === 'primary' && primaryActive) {
-        targetFile = { storage: 'LOCAL_FALLBACK', storedFileName: localItem.storedFileName, originalName: localItem.originalName };
-      } else {
-        targetFile = attachments.find((a) => a && String(a.id) === requestedFileId) || null;
-      }
-    } else {
-      const hidden = new Set(analytics.hiddenRemoteIds);
-      if (hidden.has(modId)) {
-        return res.status(404).send('File not found.');
-      }
-      const overlay = analytics.remoteMeta[modId] || {};
-      const attachments = Array.isArray(overlay.attachments) ? overlay.attachments : [];
-      const primaryActive = !(Boolean(overlay.primaryRemoved) && attachments.length > 0);
-
-      if (requestedFileId && requestedFileId !== 'primary') {
-        targetFile = attachments.find((a) => a && String(a.id) === requestedFileId) || null;
-      } else if (!requestedFileId && !primaryActive && attachments[0]) {
-        targetFile = attachments[0];
-      } else if ((!requestedFileId || requestedFileId === 'primary') && primaryActive) {
-        targetFile = { storage: 'DARKRED_DB_URL', remoteId: modId, originalName: '' };
-      }
-    }
-
-    if (!targetFile) {
+    const hidden = new Set(analytics.hiddenRemoteIds);
+    if (hidden.has(modId)) {
       return res.status(404).send('File not found.');
     }
 
-    if (targetFile.storage !== 'DARKRED_DB_URL') {
-      const fullPath = resolveSafeFilePath(targetFile.storedFileName);
-      if (!fullPath || !fs.existsSync(fullPath)) {
-        return res.status(404).send('File missing on disk.');
-      }
-      recordReleaseDownload(modId, deviceTokens);
-      return res.download(fullPath, path.basename(String(targetFile.originalName || 'download.bin')));
+    const overlay = analytics.remoteMeta[modId] || {};
+    const attachments = Array.isArray(overlay.attachments)
+      ? overlay.attachments.filter((a) => a && a.id && a.remoteId)
+      : [];
+    const primaryActive = !(Boolean(overlay.primaryRemoved) && attachments.length > 0);
+
+    let targetRemoteId = '';
+    if (requestedFileId && requestedFileId !== 'primary') {
+      const att = attachments.find((a) => String(a.id) === requestedFileId);
+      if (att && att.remoteId) targetRemoteId = String(att.remoteId);
+    } else if (!requestedFileId && !primaryActive && attachments[0]?.remoteId) {
+      targetRemoteId = String(attachments[0].remoteId);
+    } else if ((!requestedFileId || requestedFileId === 'primary') && primaryActive) {
+      targetRemoteId = modId;
+    }
+
+    if (!targetRemoteId) {
+      return res.status(404).send('File not found.');
     }
 
     const remoteRaw = await fetchRemoteObjects();
-    const remoteItem = remoteRaw.find((o) => o && String(o.id) === String(targetFile.remoteId));
-    if (!remoteItem) {
+    const remoteItem = remoteRaw.find((o) => o && String(o.id) === targetRemoteId);
+    if (!remoteItem || isCoverStorageObject(remoteItem)) {
       return res.status(404).send('File not found.');
     }
-    const remoteDownloadPath = remoteItem.presignedUrl || remoteItem.publicUrl || '';
+    const remoteDownloadPath = remoteItem.fullPublicUrl || remoteItem.presignedUrl || remoteItem.publicUrl || '';
     const rawUrl = remoteDownloadPath.startsWith('http')
       ? remoteDownloadPath
       : remoteItem._safeBase + remoteDownloadPath;
@@ -1603,24 +1344,6 @@ async function handleDownloadRequest(req, res) {
 
 app.get('/download/:id', handleDownloadRequest);
 app.get('/download/:id/:fileId', handleDownloadRequest);
-
-app.get('/covers/:file', (req, res) => {
-  const fileName = String(req.params.file || '');
-  const fullPath = resolveSafeCoverPath(fileName);
-  if (!fullPath || !fs.existsSync(fullPath)) {
-    return res.status(404).send('Cover not found.');
-  }
-  const ext = path.extname(fileName).toLowerCase();
-  const mime =
-    ext === '.png' ? 'image/png' :
-    ext === '.jpg' ? 'image/jpeg' :
-    ext === '.webp' ? 'image/webp' :
-    ext === '.gif' ? 'image/gif' : 'application/octet-stream';
-  res.setHeader('Content-Type', mime);
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-  return res.sendFile(fullPath);
-});
 
 app.get('/share/:id', async (req, res) => {
   try {
@@ -1731,7 +1454,8 @@ app.get('/share/:id', async (req, res) => {
 // Admin Auth Routes
 // ========================
 
-app.get('/api/admin/auth-state', (req, res) => {
+app.get('/api/admin/auth-state', async (req, res) => {
+  await hydrateCloudState(false);
   const info = getAuthModeInfo();
   const session = getValidSession(req);
   res.json({
@@ -1744,7 +1468,8 @@ app.get('/api/admin/auth-state', (req, res) => {
   });
 });
 
-app.post('/api/admin/setup', (req, res) => {
+app.post('/api/admin/setup', async (req, res) => {
+  await hydrateCloudState(false);
   const envCreds = getEnvAdminCredentials();
   if (envCreds) {
     return res.status(409).json({
@@ -1771,19 +1496,32 @@ app.post('/api/admin/setup', (req, res) => {
 
   const salt = crypto.randomBytes(16).toString('hex');
   const passwordHash = hashPasswordScrypt(password, salt);
-  atomicWriteJson(ADMIN_AUTH_FILE, {
+  claimedAdminState = {
     email,
     salt,
     passwordHash,
     claimedAt: new Date().toISOString(),
-  });
+  };
 
   const token = createSession(email);
+  if (DARKRED_HOSTED_URL && DARKRED_DB_URL) {
+    try {
+      await persistCloudAuthNow();
+    } catch {
+      claimedAdminState = null;
+      deleteSessionByToken(token);
+      return res.status(503).json({
+        ok: false,
+        error: 'Could not save admin account to DarkRed Cloud DB. Check DARKRED_DB_URL and retry.',
+      });
+    }
+  }
   setAdminSessionCookie(req, res, token);
   return res.status(201).json({ ok: true, token, email, mode: 'claimed' });
 });
 
-app.post('/api/admin/login', (req, res) => {
+app.post('/api/admin/login', async (req, res) => {
+  await hydrateCloudState(false);
   const ip = getClientIp(req);
   if (isLoginRateLimited(ip)) {
     return res.status(429).json({ ok: false, error: 'Too many sign-in attempts. Please wait 15 minutes.' });
@@ -1805,6 +1543,7 @@ app.post('/api/admin/login', (req, res) => {
     }
     clearFailedLogin(ip);
     const token = createSession(envCreds.email);
+    await persistCloudAuthNow().catch(() => false);
     setAdminSessionCookie(req, res, token);
     return res.json({ ok: true, token, email: envCreds.email, mode: 'env' });
   }
@@ -1823,11 +1562,13 @@ app.post('/api/admin/login', (req, res) => {
 
   clearFailedLogin(ip);
   const token = createSession(claimed.email);
+  await persistCloudAuthNow().catch(() => false);
   setAdminSessionCookie(req, res, token);
   return res.json({ ok: true, token, email: claimed.email, mode: 'claimed' });
 });
 
-app.post('/api/admin/logout', (req, res) => {
+app.post('/api/admin/logout', async (req, res) => {
+  await hydrateCloudState(false);
   const bearer = getBearerToken(req);
   const cookieToken = getCookieAdminToken(req);
   if (!bearer && cookieToken && !isSameOriginMutationAllowed(req)) {
@@ -1835,6 +1576,7 @@ app.post('/api/admin/logout', (req, res) => {
   }
   if (bearer) deleteSessionByToken(bearer);
   if (cookieToken) deleteSessionByToken(cookieToken);
+  await persistCloudAuthNow().catch(() => false);
   clearAdminSessionCookie(req, res);
   return res.json({ ok: true });
 });
@@ -1853,6 +1595,7 @@ app.get('/api/admin/stats', requireAdmin, async (_req, res) => {
     return res.json({
       ok: true,
       siteName: SITE_NAME,
+      storageMode: 'DARKRED_NATIVE_S3_ONLY',
       summary,
       localCount,
       remoteCount,
@@ -1879,8 +1622,207 @@ app.get('/api/admin/mods', requireAdmin, async (_req, res) => {
   }
 });
 
-app.put('/api/admin/mods/:id', requireAdmin, coverUpload.single('photo'), (req, res) => {
+app.post('/api/admin/releases', requireAdmin, async (req, res) => {
   try {
+    if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) {
+      return res.status(503).json({
+        ok: false,
+        error: 'DarkRed Cloud Native S3 (DARKRED_DB_URL) is not connected. Local Render storage is disabled.',
+      });
+    }
+    await hydrateCloudState(false);
+
+    const primaryRemoteId = String(req.body?.primaryRemoteId || '').trim();
+    const originalName = path.basename(String(req.body?.originalName || '').trim() || 'file.bin');
+    if (!primaryRemoteId) {
+      return res.status(400).json({ ok: false, error: 'Missing primary Native S3 file ID.' });
+    }
+
+    const rawVideo = typeof req.body?.videoUrl === 'string' ? req.body.videoUrl : '';
+    const videoCheck = cleanYouTubeUrl(rawVideo);
+    if (!videoCheck.valid) {
+      return res.status(400).json({ ok: false, error: 'Enter a valid YouTube link (youtube.com or youtu.be).' });
+    }
+
+    const rawCategory = String(req.body?.category ?? '').trim().toLowerCase();
+    if (rawCategory && !ALLOWED_CATEGORIES.has(rawCategory)) {
+      return res.status(400).json({ ok: false, error: 'Choose a valid category: Mod, XAPK, APK, ZIP, or LUA.' });
+    }
+
+    const photoUrl = sanitizeCloudPhotoUrl(req.body?.photoUrl);
+    const photoWidth = photoUrl ? sanitizeDimension(req.body?.photoWidth) : 0;
+    const photoHeight = photoUrl ? sanitizeDimension(req.body?.photoHeight) : 0;
+
+    const rawAtts = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+    const attachments = [];
+    const childRemoteIds = [];
+    const nowIso = new Date().toISOString();
+
+    for (const rawAtt of rawAtts) {
+      if (!rawAtt || typeof rawAtt !== 'object') continue;
+      const childId = String(rawAtt.remoteId || rawAtt.id || '').trim();
+      if (!childId || childId === primaryRemoteId) continue;
+      const attId = 'att-' + Date.now() + '-' + crypto.randomBytes(4).toString('hex');
+      attachments.push({
+        id: attId,
+        originalName: path.basename(String(rawAtt.originalName || 'file.bin').trim() || 'file.bin'),
+        label: cleanFileLabel(rawAtt.label),
+        sizeBytes: Math.max(0, Number(rawAtt.sizeBytes) || 0),
+        storage: 'DARKRED_DB_URL',
+        remoteId: childId,
+        sha256: String(rawAtt.sha256 || '').trim().slice(0, 128),
+        uploadedAt: String(rawAtt.uploadedAt || nowIso),
+      });
+      childRemoteIds.push(childId);
+    }
+
+    const analytics = loadAnalytics();
+    analytics.hiddenRemoteIds = analytics.hiddenRemoteIds.filter((id) => id !== primaryRemoteId);
+    for (const childId of childRemoteIds) {
+      if (!analytics.hiddenRemoteIds.includes(childId)) {
+        analytics.hiddenRemoteIds.push(childId);
+      }
+    }
+
+    const category = rawCategory ? rawCategory : detectCategory(originalName, '');
+    analytics.remoteMeta[primaryRemoteId] = {
+      title: cleanDisplayTitle(req.body?.title, originalName),
+      version: cleanVersion(req.body?.version),
+      category,
+      description: cleanDescription(req.body?.description),
+      owner: cleanOwner(req.body?.owner),
+      videoUrl: videoCheck.url,
+      photoUrl,
+      photoWidth,
+      photoHeight,
+      primaryLabel: cleanFileLabel(req.body?.primaryLabel),
+      primaryRemoved: false,
+      attachments,
+    };
+    knownVisibleModIds.add(primaryRemoteId);
+
+    try {
+      await persistCloudStateNow();
+    } catch (err) {
+      return res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to save release metadata to DarkRed Cloud DB.',
+      });
+    }
+
+    broadcastCatalogUpdate('upload', primaryRemoteId);
+    return res.status(201).json({
+      ok: true,
+      mode: 'DARKRED_DB_URL',
+      id: primaryRemoteId,
+      category,
+      photoUrl,
+      photoWidth,
+      photoHeight,
+      fileCount: 1 + attachments.length,
+    });
+  } catch {
+    return res.status(500).json({ ok: false, error: 'Failed to save release.' });
+  }
+});
+
+app.post('/api/admin/mods/:id/attachments', requireAdmin, async (req, res) => {
+  try {
+    if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) {
+      return res.status(503).json({
+        ok: false,
+        error: 'DarkRed Cloud Native S3 (DARKRED_DB_URL) is not connected. Local Render storage is disabled.',
+      });
+    }
+    await hydrateCloudState(false);
+
+    const parentModId = String(req.params.id || '').trim();
+    if (!parentModId) {
+      return res.status(400).json({ ok: false, error: 'Invalid release id.' });
+    }
+
+    const childRemoteId = String(req.body?.remoteId || '').trim();
+    const originalName = path.basename(String(req.body?.originalName || '').trim() || 'file.bin');
+    if (!childRemoteId) {
+      return res.status(400).json({ ok: false, error: 'Missing Native S3 file ID.' });
+    }
+    if (childRemoteId === parentModId) {
+      return res.status(400).json({ ok: false, error: 'Attachment ID cannot match parent release ID.' });
+    }
+
+    const analytics = loadAnalytics();
+    const hidden = new Set(analytics.hiddenRemoteIds);
+    let parentExists = !hidden.has(parentModId) && knownVisibleModIds.has(parentModId);
+    if (!parentExists && !hidden.has(parentModId)) {
+      const remoteRaw = await fetchRemoteObjects();
+      parentExists = remoteRaw.some((o) => o && String(o.id) === parentModId && !isCoverStorageObject(o));
+    }
+    if (!parentExists) {
+      return res.status(404).json({ ok: false, error: 'Parent release not found in DarkRed Cloud.' });
+    }
+
+    const attId = 'att-' + Date.now() + '-' + crypto.randomBytes(4).toString('hex');
+    const uploadedAt = String(req.body?.uploadedAt || new Date().toISOString());
+    const attachment = {
+      id: attId,
+      originalName,
+      label: cleanFileLabel(req.body?.label),
+      sizeBytes: Math.max(0, Number(req.body?.sizeBytes) || 0),
+      storage: 'DARKRED_DB_URL',
+      remoteId: childRemoteId,
+      sha256: String(req.body?.sha256 || '').trim().slice(0, 128),
+      uploadedAt,
+    };
+
+    if (!analytics.hiddenRemoteIds.includes(childRemoteId)) {
+      analytics.hiddenRemoteIds.push(childRemoteId);
+    }
+    const existingOverlay = analytics.remoteMeta[parentModId] || {};
+    const existingAtts = Array.isArray(existingOverlay.attachments) ? existingOverlay.attachments : [];
+    analytics.remoteMeta[parentModId] = {
+      ...existingOverlay,
+      attachments: [...existingAtts, attachment],
+    };
+
+    try {
+      await persistCloudStateNow();
+    } catch (err) {
+      return res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to save attachment to DarkRed Cloud DB.',
+      });
+    }
+
+    broadcastCatalogUpdate('edit', parentModId);
+    return res.status(201).json({
+      ok: true,
+      mode: 'DARKRED_DB_URL',
+      parentModId,
+      attachment: {
+        id: attachment.id,
+        originalName: attachment.originalName,
+        label: attachment.label,
+        sizeBytes: attachment.sizeBytes,
+        storage: 'DARKRED_DB_URL',
+        downloadUrl: '/download/' + encodeURIComponent(parentModId) + '/' + encodeURIComponent(attachment.id),
+        uploadedAt: attachment.uploadedAt,
+      },
+    });
+  } catch {
+    return res.status(500).json({ ok: false, error: 'Failed to attach file.' });
+  }
+});
+
+app.put('/api/admin/mods/:id', requireAdmin, async (req, res) => {
+  try {
+    if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) {
+      return res.status(503).json({
+        ok: false,
+        error: 'DarkRed Cloud Native S3 (DARKRED_DB_URL) is not connected. Local Render storage is disabled.',
+      });
+    }
+    await hydrateCloudState(false);
+
     const modId = String(req.params.id || '').trim();
     if (!modId) return res.status(400).json({ ok: false, error: 'Invalid mod id.' });
 
@@ -1896,7 +1838,9 @@ app.put('/api/admin/mods/:id', requireAdmin, coverUpload.single('photo'), (req, 
     }
 
     let fileUpdates = null;
-    if (typeof req.body?.fileUpdates === 'string' && req.body.fileUpdates.trim()) {
+    if (req.body?.fileUpdates && typeof req.body.fileUpdates === 'object') {
+      fileUpdates = req.body.fileUpdates;
+    } else if (typeof req.body?.fileUpdates === 'string' && req.body.fileUpdates.trim()) {
       try {
         const parsed = JSON.parse(req.body.fileUpdates);
         if (parsed && typeof parsed === 'object') fileUpdates = parsed;
@@ -1904,6 +1848,7 @@ app.put('/api/admin/mods/:id', requireAdmin, coverUpload.single('photo'), (req, 
         return res.status(400).json({ ok: false, error: 'Invalid file update payload.' });
       }
     }
+
     const removeIds = new Set(
       fileUpdates && Array.isArray(fileUpdates.removeFileIds)
         ? fileUpdates.removeFileIds.map((x) => String(x || '').trim()).filter(Boolean)
@@ -1913,133 +1858,42 @@ app.put('/api/admin/mods/:id', requireAdmin, coverUpload.single('photo'), (req, 
       ? fileUpdates.labels
       : {};
 
-    const index = loadLocalIndex();
-    const itemIdx = index.findIndex((f) => f.id === modId);
     const analytics = loadAnalytics();
-
-    // Validate that at least one active file remains before writing any cover image
-    if (removeIds.size > 0) {
-      if (itemIdx !== -1) {
-        const existing = index[itemIdx];
-        const currentAtts = Array.isArray(existing.attachments) ? existing.attachments : [];
-        const primaryWillStay = !Boolean(existing.primaryRemoved) && !removeIds.has('primary');
-        const remainingAtts = currentAtts.filter((a) => a && !removeIds.has(String(a.id)));
-        if (!primaryWillStay && remainingAtts.length === 0) {
-          return res.status(400).json({ ok: false, error: 'A release must keep at least one file.' });
-        }
-      } else {
-        const existingOverlay = analytics.remoteMeta[modId] || {};
-        const currentAtts = Array.isArray(existingOverlay.attachments) ? existingOverlay.attachments : [];
-        const primaryWillStay = !Boolean(existingOverlay.primaryRemoved) && !removeIds.has('primary');
-        const remainingAtts = currentAtts.filter((a) => a && !removeIds.has(String(a.id)));
-        if (!primaryWillStay && remainingAtts.length === 0) {
-          return res.status(400).json({ ok: false, error: 'A release must keep at least one file.' });
-        }
-      }
-    }
-
-    const removePhoto = String(req.body?.removePhoto || '').toLowerCase() === 'true';
-    let newPhotoFileName = '';
-    let newPhotoWidth = 0;
-    let newPhotoHeight = 0;
-    if (req.file) {
-      const savedPhoto = saveCoverBuffer(req.file.buffer);
-      if (!savedPhoto.ok) {
-        return res.status(400).json({ ok: false, error: savedPhoto.error });
-      }
-      newPhotoFileName = savedPhoto.fileName;
-      newPhotoWidth = savedPhoto.width;
-      newPhotoHeight = savedPhoto.height;
-    }
-
-    if (itemIdx !== -1) {
-      const existing = index[itemIdx];
-      const oldPhoto = existing.photoFileName || '';
-      const nextPhoto = newPhotoFileName ? newPhotoFileName : (removePhoto ? '' : oldPhoto);
-      const nextWidth = newPhotoFileName ? newPhotoWidth : (removePhoto ? 0 : sanitizeDimension(existing.photoWidth));
-      const nextHeight = newPhotoFileName ? newPhotoHeight : (removePhoto ? 0 : sanitizeDimension(existing.photoHeight));
-
-      existing.title = cleanDisplayTitle(req.body?.title, existing.originalName);
-      existing.version = cleanVersion(req.body?.version);
-      existing.category = rawCategory
-        ? rawCategory
-        : detectCategory(existing.originalName, existing.category);
-      existing.description = cleanDescription(req.body?.description);
-      existing.owner = cleanOwner(req.body?.owner);
-      existing.videoUrl = videoCheck.url;
-      existing.photoFileName = nextPhoto;
-      existing.photoWidth = nextWidth;
-      existing.photoHeight = nextHeight;
-
-      if (Object.prototype.hasOwnProperty.call(labelMap, 'primary')) {
-        existing.primaryLabel = cleanFileLabel(labelMap.primary);
-      }
-      const currentAtts = Array.isArray(existing.attachments) ? existing.attachments : [];
-      const keptAtts = [];
-      for (const att of currentAtts) {
-        if (!att || !att.id) continue;
-        const attId = String(att.id);
-        if (removeIds.has(attId)) {
-          if (att.storage !== 'DARKRED_DB_URL' && att.storedFileName) {
-            const safeAttPath = resolveSafeFilePath(att.storedFileName);
-            if (safeAttPath && fs.existsSync(safeAttPath)) {
-              try { fs.unlinkSync(safeAttPath); } catch {}
-            }
-          }
-          continue;
-        }
-        if (Object.prototype.hasOwnProperty.call(labelMap, attId)) {
-          att.label = cleanFileLabel(labelMap[attId]);
-        }
-        keptAtts.push(att);
-      }
-      existing.attachments = keptAtts;
-      if (removeIds.has('primary') && !existing.primaryRemoved && keptAtts.length > 0) {
-        existing.primaryRemoved = true;
-        if (existing.storedFileName) {
-          const safePrimPath = resolveSafeFilePath(existing.storedFileName);
-          if (safePrimPath && fs.existsSync(safePrimPath)) {
-            try { fs.unlinkSync(safePrimPath); } catch {}
-          }
-          existing.storedFileName = '';
-        }
-      }
-
-      saveLocalIndex(index);
-      if (oldPhoto && oldPhoto !== nextPhoto) unlinkCoverSafely(oldPhoto);
-      broadcastCatalogUpdate('edit', modId);
-      const cover = getCoverInfo(nextPhoto, nextWidth, nextHeight);
-      return res.json({
-        ok: true,
-        id: modId,
-        scope: 'local',
-        category: existing.category,
-        photoUrl: cover.url,
-        photoWidth: cover.width,
-        photoHeight: cover.height,
-      });
-    }
-
     const existingOverlay = analytics.remoteMeta[modId] || {};
-    const oldPhoto = existingOverlay.photoFileName || '';
-    const nextPhoto = newPhotoFileName ? newPhotoFileName : (removePhoto ? '' : oldPhoto);
-    const nextWidth = newPhotoFileName ? newPhotoWidth : (removePhoto ? 0 : sanitizeDimension(existingOverlay.photoWidth));
-    const nextHeight = newPhotoFileName ? newPhotoHeight : (removePhoto ? 0 : sanitizeDimension(existingOverlay.photoHeight));
+    const currentAtts = Array.isArray(existingOverlay.attachments)
+      ? existingOverlay.attachments.filter((a) => a && a.id && a.remoteId)
+      : [];
+
+    // Validate that at least one active file remains
+    if (removeIds.size > 0) {
+      const primaryWillStay = !Boolean(existingOverlay.primaryRemoved) && !removeIds.has('primary');
+      const remainingAtts = currentAtts.filter((a) => !removeIds.has(String(a.id)));
+      if (!primaryWillStay && remainingAtts.length === 0) {
+        return res.status(400).json({ ok: false, error: 'A release must keep at least one file.' });
+      }
+    }
+
+    const removePhoto = req.body?.removePhoto === true || String(req.body?.removePhoto || '').toLowerCase() === 'true';
+    const incomingPhotoUrl = sanitizeCloudPhotoUrl(req.body?.photoUrl);
+    const oldPhotoUrl = sanitizeCloudPhotoUrl(existingOverlay.photoUrl);
+    const nextPhotoUrl = incomingPhotoUrl ? incomingPhotoUrl : (removePhoto ? '' : oldPhotoUrl);
+    const nextPhotoWidth = incomingPhotoUrl
+      ? sanitizeDimension(req.body?.photoWidth)
+      : (removePhoto ? 0 : sanitizeDimension(existingOverlay.photoWidth));
+    const nextPhotoHeight = incomingPhotoUrl
+      ? sanitizeDimension(req.body?.photoHeight)
+      : (removePhoto ? 0 : sanitizeDimension(existingOverlay.photoHeight));
+
     const nextRemoteCategory = rawCategory
       ? rawCategory
       : (ALLOWED_CATEGORIES.has(existingOverlay.category) ? existingOverlay.category : '');
 
-    const currentAtts = Array.isArray(existingOverlay.attachments) ? existingOverlay.attachments : [];
     const keptAtts = [];
     for (const att of currentAtts) {
-      if (!att || !att.id) continue;
       const attId = String(att.id);
       if (removeIds.has(attId)) {
-        if (att.storage !== 'DARKRED_DB_URL' && att.storedFileName) {
-          const safeAttPath = resolveSafeFilePath(att.storedFileName);
-          if (safeAttPath && fs.existsSync(safeAttPath)) {
-            try { fs.unlinkSync(safeAttPath); } catch {}
-          }
+        if (att.remoteId && !analytics.hiddenRemoteIds.includes(String(att.remoteId))) {
+          analytics.hiddenRemoteIds.push(String(att.remoteId));
         }
         continue;
       }
@@ -2049,6 +1903,7 @@ app.put('/api/admin/mods/:id', requireAdmin, coverUpload.single('photo'), (req, 
       }
       keptAtts.push(nextAtt);
     }
+
     const nextPrimaryRemoved = Boolean(existingOverlay.primaryRemoved) || (removeIds.has('primary') && keptAtts.length > 0);
     const nextPrimaryLabel = Object.prototype.hasOwnProperty.call(labelMap, 'primary')
       ? cleanFileLabel(labelMap.primary)
@@ -2061,21 +1916,29 @@ app.put('/api/admin/mods/:id', requireAdmin, coverUpload.single('photo'), (req, 
       description: cleanDescription(req.body?.description ?? existingOverlay.description),
       owner: cleanOwner(req.body?.owner ?? existingOverlay.owner),
       videoUrl: videoCheck.url,
-      photoFileName: nextPhoto,
-      photoWidth: nextWidth,
-      photoHeight: nextHeight,
+      photoUrl: nextPhotoUrl,
+      photoWidth: nextPhotoWidth,
+      photoHeight: nextPhotoHeight,
       primaryLabel: nextPrimaryLabel,
       primaryRemoved: nextPrimaryRemoved,
       attachments: keptAtts,
     };
-    saveAnalytics(analytics);
-    if (oldPhoto && oldPhoto !== nextPhoto) unlinkCoverSafely(oldPhoto);
+
+    try {
+      await persistCloudStateNow();
+    } catch (err) {
+      return res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to save changes to DarkRed Cloud DB.',
+      });
+    }
+
     broadcastCatalogUpdate('edit', modId);
-    const cover = getCoverInfo(nextPhoto, nextWidth, nextHeight);
+    const cover = getCoverInfo(nextPhotoUrl, nextPhotoWidth, nextPhotoHeight);
     return res.json({
       ok: true,
       id: modId,
-      scope: 'remote',
+      scope: 'cloud',
       category: nextRemoteCategory,
       photoUrl: cover.url,
       photoWidth: cover.width,
@@ -2086,57 +1949,26 @@ app.put('/api/admin/mods/:id', requireAdmin, coverUpload.single('photo'), (req, 
   }
 });
 
-app.delete('/api/admin/mods/:id', requireAdmin, (req, res) => {
+app.delete('/api/admin/mods/:id', requireAdmin, async (req, res) => {
   try {
+    if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) {
+      return res.status(503).json({
+        ok: false,
+        error: 'DarkRed Cloud Native S3 (DARKRED_DB_URL) is not connected.',
+      });
+    }
+    await hydrateCloudState(false);
+
     const modId = String(req.params.id || '').trim();
     if (!modId) return res.status(400).json({ ok: false, error: 'Invalid mod id.' });
 
-    const index = loadLocalIndex();
-    const itemIdx = index.findIndex((f) => f.id === modId);
     const analytics = loadAnalytics();
-
-    if (itemIdx !== -1) {
-      const [removed] = index.splice(itemIdx, 1);
-      saveLocalIndex(index);
-      if (removed.storedFileName) {
-        const safePath = resolveSafeFilePath(removed.storedFileName);
-        if (safePath && fs.existsSync(safePath)) {
-          try { fs.unlinkSync(safePath); } catch {}
-        }
-      }
-      if (Array.isArray(removed.attachments)) {
-        for (const att of removed.attachments) {
-          if (att && att.storage !== 'DARKRED_DB_URL' && att.storedFileName) {
-            const safeAttPath = resolveSafeFilePath(att.storedFileName);
-            if (safeAttPath && fs.existsSync(safeAttPath)) {
-              try { fs.unlinkSync(safeAttPath); } catch {}
-            }
-          }
-        }
-      }
-      if (removed.photoFileName) unlinkCoverSafely(removed.photoFileName);
-      delete analytics.loves[modId];
-      delete analytics.downloads[modId];
-      loveIndexes.delete(modId);
-      downloadIndexes.delete(modId);
-      knownVisibleModIds.delete(modId);
-      saveAnalytics(analytics);
-      broadcastCatalogUpdate('delete', modId);
-      return res.json({ ok: true, deletedId: modId, scope: 'local' });
-    }
-
     if (!analytics.hiddenRemoteIds.includes(modId)) {
       const oldOverlay = analytics.remoteMeta[modId];
-      if (oldOverlay && oldOverlay.photoFileName) {
-        unlinkCoverSafely(oldOverlay.photoFileName);
-      }
       if (oldOverlay && Array.isArray(oldOverlay.attachments)) {
         for (const att of oldOverlay.attachments) {
-          if (att && att.storage !== 'DARKRED_DB_URL' && att.storedFileName) {
-            const safeAttPath = resolveSafeFilePath(att.storedFileName);
-            if (safeAttPath && fs.existsSync(safeAttPath)) {
-              try { fs.unlinkSync(safeAttPath); } catch {}
-            }
+          if (att && att.remoteId && !analytics.hiddenRemoteIds.includes(String(att.remoteId))) {
+            analytics.hiddenRemoteIds.push(String(att.remoteId));
           }
         }
       }
@@ -2147,24 +1979,32 @@ app.delete('/api/admin/mods/:id', requireAdmin, (req, res) => {
       loveIndexes.delete(modId);
       downloadIndexes.delete(modId);
       knownVisibleModIds.delete(modId);
-      saveAnalytics(analytics);
+
+      try {
+        await persistCloudStateNow();
+      } catch (err) {
+        return res.status(502).json({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to update DarkRed Cloud DB.',
+        });
+      }
       broadcastCatalogUpdate('delete', modId);
     }
-    return res.json({ ok: true, deletedId: modId, scope: 'remote_hidden' });
+    return res.json({ ok: true, deletedId: modId, scope: 'cloud_hidden' });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to delete mod.' });
   }
 });
 
 app.get('/api/status', requireAdmin, async (_req, res) => {
-  const localCount = loadLocalIndex().length;
   const remote = await checkRemoteConnection();
   res.json({
     ok: true,
     siteName: SITE_NAME,
+    storageMode: 'DARKRED_NATIVE_S3_ONLY',
     hostedUrl: DARKRED_HOSTED_URL,
     hasDbUrl: Boolean(DARKRED_DB_URL),
-    localCount,
+    localCount: 0,
     remote,
   });
 });
@@ -2186,12 +2026,17 @@ app.post('/api/connect', requireAdmin, async (req, res) => {
       body: JSON.stringify({ dbUrl: nextDbUrl, siteName: SITE_NAME, siteOrigin: req.headers.origin || 'render-mediafire' }),
       signal: AbortSignal.timeout(7000),
     });
-    const j = await r.json();
+    const j = await r.json().catch(() => ({}));
     if (!r.ok || !j.ok) {
       return res.status(r.status || 400).json({ ok: false, error: j.error || 'Connect failed' });
     }
     DARKRED_HOSTED_URL = safeHostedUrl;
     DARKRED_DB_URL = nextDbUrl;
+    DEVICE_SALT = deriveDeviceSalt();
+    cloudStateHydrated = false;
+    await hydrateCloudState(true);
+    await persistCloudAuthNow().catch(() => false);
+    broadcastCatalogUpdate('connect', '');
     return res.json({ ok: true, connected: true, projectName: j.projectName, bucket: j.bucket });
   } catch (err) {
     return res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Network error' });
@@ -2207,626 +2052,287 @@ app.get('/api/files', requireAdmin, async (_req, res) => {
   }
 });
 
-async function finalizeUploadedRelease({
-  req,
-  tempPath,
-  originalName,
-  mimeType,
-  sizeBytes,
-  sha256,
-  meta,
-}) {
-  const safeOriginal = path.basename(String(originalName || 'file.bin'));
-  if (DARKRED_HOSTED_URL && DARKRED_DB_URL) {
-    const abortCtrl = new AbortController();
-    const onClose = () => {
-      if (req && req.aborted) abortCtrl.abort();
-    };
-    if (req) req.on('aborted', onClose);
-    try {
-      const safeHostedUrl = await validateExternalUrl(DARKRED_HOSTED_URL);
-      const fileBlob = await fs.openAsBlob(tempPath, { type: mimeType || 'application/octet-stream' });
-      const form = new FormData();
-      form.append('files', fileBlob, safeOriginal);
-      form.append('dbUrl', DARKRED_DB_URL);
-      form.append('siteName', SITE_NAME);
-      form.append('prefix', 'mediafire-render');
+// ========================
+// Zero-RAM, Zero-Disk Direct Streaming Proxy -> DarkRed Cloud Native S3
+// ========================
 
-      const r = await fetch(safeHostedUrl + '/api/hosted/upload', {
-        method: 'POST',
-        headers: { 'X-DarkRed-DB-URL': DARKRED_DB_URL },
-        body: form,
-        signal: abortCtrl.signal,
-      });
-      const j = await r.json();
-      if (r.ok && j.ok && Array.isArray(j.uploaded) && j.uploaded.length > 0) {
-        const analytics = loadAnalytics();
-        const remoteObj = j.uploaded[0];
-        if (remoteObj && remoteObj.id) {
-          analytics.remoteMeta[remoteObj.id] = meta;
-          knownVisibleModIds.add(String(remoteObj.id));
-        }
-        saveAnalytics(analytics);
-        unlinkTempFileSafely(tempPath);
-        broadcastCatalogUpdate('upload', remoteObj?.id || '');
-        return {
-          mode: 'DARKRED_DB_URL',
-          bucket: j.bucket,
-          item: remoteObj,
-        };
-      }
-    } catch {
-      // Fall through cleanly to local disk storage when remote host rejects/fails
-    } finally {
-      if (req) req.off('aborted', onClose);
-    }
-  }
-
-  const id = 'mf-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
-  const safeStored = `${Date.now()}-${crypto.randomBytes(2).toString('hex')}-${safeOriginal.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
-  const targetPath = resolveSafeFilePath(safeStored);
-  if (!targetPath) {
-    throw new Error('Could not determine safe storage path.');
-  }
-  await moveFileToVault(tempPath, targetPath);
-  const digest = sha256 || await sha256File(targetPath);
-  const stat = await fs.promises.stat(targetPath);
-  const finalSize = Number.isFinite(sizeBytes) && sizeBytes >= 0 ? sizeBytes : stat.size;
-
-  const item = {
-    id,
-    title: meta.title,
-    originalName: safeOriginal,
-    storedFileName: safeStored,
-    category: meta.category,
-    version: meta.version,
-    description: meta.description,
-    owner: meta.owner,
-    videoUrl: meta.videoUrl,
-    photoFileName: meta.photoFileName || '',
-    photoWidth: sanitizeDimension(meta.photoWidth),
-    photoHeight: sanitizeDimension(meta.photoHeight),
-    primaryLabel: cleanFileLabel(meta.primaryLabel),
-    primaryRemoved: false,
-    attachments: [],
-    sizeBytes: finalSize,
-    sha256: digest,
-    uploadedAt: new Date().toISOString(),
-  };
-  const index = loadLocalIndex();
-  index.unshift(item);
-  saveLocalIndex(index);
-  knownVisibleModIds.add(id);
-  broadcastCatalogUpdate('upload', id);
-  return {
-    mode: 'LOCAL_FALLBACK',
-    bucket: null,
-    item,
-  };
-}
-
-async function finalizeAttachedFile({
-  req,
-  parentModId,
-  tempPath,
-  originalName,
-  mimeType,
-  sizeBytes,
-  sha256,
-  label,
-}) {
-  const safeOriginal = path.basename(String(originalName || 'file.bin'));
-  const attId = 'att-' + Date.now() + '-' + crypto.randomBytes(4).toString('hex');
-  const uploadedAt = new Date().toISOString();
-  let attachment = null;
-  let mode = 'LOCAL_FALLBACK';
-  let bucket = null;
-  let hiddenRemoteChildId = null;
-
-  if (DARKRED_HOSTED_URL && DARKRED_DB_URL) {
-    const abortCtrl = new AbortController();
-    const onClose = () => {
-      if (req && req.aborted) abortCtrl.abort();
-    };
-    if (req) req.on('aborted', onClose);
-    try {
-      const safeHostedUrl = await validateExternalUrl(DARKRED_HOSTED_URL);
-      const fileBlob = await fs.openAsBlob(tempPath, { type: mimeType || 'application/octet-stream' });
-      const form = new FormData();
-      form.append('files', fileBlob, safeOriginal);
-      form.append('dbUrl', DARKRED_DB_URL);
-      form.append('siteName', SITE_NAME);
-      form.append('prefix', 'mediafire-render');
-
-      const r = await fetch(safeHostedUrl + '/api/hosted/upload', {
-        method: 'POST',
-        headers: { 'X-DarkRed-DB-URL': DARKRED_DB_URL },
-        body: form,
-        signal: abortCtrl.signal,
-      });
-      const j = await r.json();
-      if (r.ok && j.ok && Array.isArray(j.uploaded) && j.uploaded.length > 0 && j.uploaded[0]?.id) {
-        const remoteObj = j.uploaded[0];
-        hiddenRemoteChildId = String(remoteObj.id);
-        attachment = {
-          id: attId,
-          originalName: safeOriginal,
-          label: cleanFileLabel(label),
-          sizeBytes: Number.isFinite(sizeBytes) && sizeBytes >= 0 ? sizeBytes : (Number(remoteObj.sizeBytes) || 0),
-          storage: 'DARKRED_DB_URL',
-          remoteId: hiddenRemoteChildId,
-          sha256: sha256 || remoteObj.etagSha256 || '',
-          uploadedAt,
-        };
-        mode = 'DARKRED_DB_URL';
-        bucket = j.bucket || null;
-        unlinkTempFileSafely(tempPath);
-      }
-    } catch {
-      // Fall through cleanly to local disk storage when remote host rejects/fails
-    } finally {
-      if (req) req.off('aborted', onClose);
-    }
-  }
-
-  if (!attachment) {
-    const safeStored = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}-${safeOriginal.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
-    const targetPath = resolveSafeFilePath(safeStored);
-    if (!targetPath) {
-      throw new Error('Could not determine safe storage path.');
-    }
-    await moveFileToVault(tempPath, targetPath);
-    const digest = sha256 || await sha256File(targetPath);
-    const stat = await fs.promises.stat(targetPath);
-    const finalSize = Number.isFinite(sizeBytes) && sizeBytes >= 0 ? sizeBytes : stat.size;
-    attachment = {
-      id: attId,
-      originalName: safeOriginal,
-      label: cleanFileLabel(label),
-      sizeBytes: finalSize,
-      storage: 'LOCAL_FALLBACK',
-      storedFileName: safeStored,
-      sha256: digest,
-      uploadedAt,
+async function streamMultipartToDarkRedS3(req, res, { maxBytes = 0 } = {}) {
+  if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'DarkRed Cloud Native S3 (DARKRED_DB_URL) is not connected. Local Render storage is disabled.',
     };
   }
 
-  const index = loadLocalIndex();
-  const localIdx = index.findIndex((f) => f.id === parentModId);
-  const analytics = loadAnalytics();
-  if (hiddenRemoteChildId && !analytics.hiddenRemoteIds.includes(hiddenRemoteChildId)) {
-    analytics.hiddenRemoteIds.push(hiddenRemoteChildId);
-  }
-
-  if (localIdx !== -1) {
-    const parent = index[localIdx];
-    if (!Array.isArray(parent.attachments)) parent.attachments = [];
-    parent.attachments.push(attachment);
-    saveLocalIndex(index);
-    saveAnalytics(analytics);
-  } else {
-    const hidden = new Set(analytics.hiddenRemoteIds);
-    let remoteParentExists = !hidden.has(parentModId) && knownVisibleModIds.has(parentModId);
-    if (!remoteParentExists && !hidden.has(parentModId)) {
-      const remoteRaw = await fetchRemoteObjects();
-      remoteParentExists = remoteRaw.some((o) => o && String(o.id) === parentModId);
-    }
-    if (!remoteParentExists) {
-      if (hiddenRemoteChildId) saveAnalytics(analytics);
-      if (attachment.storedFileName) {
-        const orphanPath = resolveSafeFilePath(attachment.storedFileName);
-        if (orphanPath) unlinkTempFileSafely(orphanPath);
-      }
-      throw new Error('Parent release no longer exists.');
-    }
-    const existingOverlay = analytics.remoteMeta[parentModId] || {};
-    const existingAtts = Array.isArray(existingOverlay.attachments) ? existingOverlay.attachments : [];
-    analytics.remoteMeta[parentModId] = {
-      ...existingOverlay,
-      attachments: [...existingAtts, attachment],
+  const contentType = String(req.headers['content-type'] || '');
+  if (!/^multipart\/form-data\b/i.test(contentType)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Expected multipart/form-data upload stream.',
     };
-    saveAnalytics(analytics);
   }
 
-  broadcastCatalogUpdate('edit', parentModId);
-  return {
-    mode,
-    bucket,
-    parentModId,
-    attachment: {
-      id: attachment.id,
-      originalName: attachment.originalName,
-      label: attachment.label,
-      sizeBytes: attachment.sizeBytes,
-      storage: attachment.storage,
-      downloadUrl: '/download/' + encodeURIComponent(parentModId) + '/' + encodeURIComponent(attachment.id),
-      uploadedAt: attachment.uploadedAt,
-    },
-  };
-}
+  const rawContentLength = req.headers['content-length'];
+  const declaredLen = rawContentLength !== undefined ? Number(rawContentLength) : NaN;
+  if (maxBytes > 0 && Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    return {
+      ok: false,
+      status: 413,
+      error: 'Cover photo exceeds the 8 MB limit.',
+    };
+  }
 
-// Unlimited-GB chunked upload flow (8 MB chunks bypass reverse-proxy single-request limits)
-app.post('/api/upload/init', requireAdmin, async (req, res) => {
+  let safeHostedUrl;
   try {
-    const rawName = path.basename(String(req.body?.fileName || '').trim() || 'file.bin');
-    const sizeBytes = Number(req.body?.sizeBytes);
-    if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0) {
-      return res.status(400).json({ ok: false, error: 'Invalid file size.' });
-    }
-    const parentModId = String(req.body?.parentModId || '').trim();
-    const fileLabel = cleanFileLabel(req.body?.fileLabel);
-
-    let videoUrl = '';
-    if (parentModId) {
-      const localMatch = loadLocalIndex().some((f) => f.id === parentModId);
-      const analytics = loadAnalytics();
-      const hidden = new Set(analytics.hiddenRemoteIds);
-      let parentExists = localMatch || (!hidden.has(parentModId) && knownVisibleModIds.has(parentModId));
-      if (!parentExists && !hidden.has(parentModId)) {
-        const remoteRaw = await fetchRemoteObjects();
-        parentExists = remoteRaw.some((o) => o && String(o.id) === parentModId);
-      }
-      if (!parentExists) {
-        return res.status(404).json({ ok: false, error: 'Parent release not found.' });
-      }
-    } else {
-      const videoCheck = cleanYouTubeUrl(String(req.body?.videoUrl || ''));
-      if (!videoCheck.valid) {
-        return res.status(400).json({
-          ok: false,
-          error: `Invalid YouTube link for "${rawName}". Use youtube.com or youtu.be.`,
-        });
-      }
-      videoUrl = videoCheck.url;
-    }
-
-    const uploadId = `up-${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
-    const tempPath = resolveSafeTempPath(`${uploadId}.part`);
-    if (!tempPath) {
-      return res.status(500).json({ ok: false, error: 'Could not initialize upload.' });
-    }
-    fs.writeFileSync(tempPath, Buffer.alloc(0));
-
-    activeChunkUploads.set(uploadId, {
-      id: uploadId,
-      ownerEmail: req.adminSession.email,
-      parentModId,
-      fileLabel,
-      tempPath,
-      originalName: rawName,
-      mimeType: String(req.body?.mimeType || 'application/octet-stream').slice(0, 120),
-      expectedSize: sizeBytes,
-      receivedBytes: 0,
-      busy: false,
-      canceled: false,
-      hash: crypto.createHash('sha256'),
-      meta: {
-        title: cleanDisplayTitle(req.body?.title, rawName),
-        category: detectCategory(rawName, req.body?.category),
-        version: cleanVersion(req.body?.version),
-        description: cleanDescription(req.body?.description),
-        owner: cleanOwner(req.body?.owner),
-        videoUrl,
-        primaryLabel: fileLabel,
-        photoFileName: '',
-        photoWidth: 0,
-        photoHeight: 0,
-      },
-      lastActiveAt: Date.now(),
-    });
-
-    return res.status(201).json({
-      ok: true,
-      uploadId,
-      chunkSize: CHUNK_SIZE_BYTES,
-    });
+    safeHostedUrl = await validateExternalUrl(DARKRED_HOSTED_URL);
   } catch {
-    return res.status(500).json({ ok: false, error: 'Failed to initialize upload.' });
+    return {
+      ok: false,
+      status: 503,
+      error: 'Invalid DARKRED_HOSTED_URL configuration.',
+    };
   }
-});
 
-app.post(
-  '/api/upload/chunk/:uploadId',
-  requireAdmin,
-  express.raw({ type: 'application/octet-stream', limit: '24mb' }),
-  async (req, res) => {
-    const uploadId = String(req.params.uploadId || '').trim();
-    if (!/^up-\d+-[a-f0-9]{16}$/.test(uploadId)) {
-      return res.status(400).json({ ok: false, error: 'Invalid upload id.' });
-    }
-    const session = activeChunkUploads.get(uploadId);
-    if (!session || session.ownerEmail !== req.adminSession.email) {
-      return res.status(404).json({ ok: false, error: 'Upload session not found or expired.' });
-    }
-    if (session.busy) {
-      return res.status(409).json({
-        ok: false,
-        error: 'Previous chunk is still being written. Please retry.',
-        receivedBytes: session.receivedBytes,
-      });
-    }
-    const rawOffset = req.headers['x-chunk-offset'];
-    const offsetStr = rawOffset === undefined ? '' : String(rawOffset).trim();
-    const offset = offsetStr === '' ? NaN : Number(offsetStr);
-    if (!Number.isSafeInteger(offset) || offset !== session.receivedBytes) {
-      return res.status(409).json({
-        ok: false,
-        error: 'Chunk offset mismatch. Please retry.',
-        receivedBytes: session.receivedBytes,
-      });
-    }
-    const chunk = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-    if (session.receivedBytes + chunk.length > session.expectedSize) {
-      return res.status(400).json({ ok: false, error: 'Received more bytes than declared file size.' });
-    }
+  const targetUrl = new URL('/api/hosted/upload', safeHostedUrl);
+  const transport = targetUrl.protocol === 'https:' ? https : http;
 
-    session.busy = true;
-    try {
-      await fs.promises.appendFile(session.tempPath, chunk);
-      if (session.canceled || !activeChunkUploads.has(uploadId)) {
-        unlinkTempFileSafely(session.tempPath);
-        return res.status(409).json({ ok: false, error: 'Upload was canceled.' });
-      }
-      session.hash.update(chunk);
-      session.receivedBytes += chunk.length;
-      session.lastActiveAt = Date.now();
-      return res.json({ ok: true, receivedBytes: session.receivedBytes });
-    } catch {
-      return res.status(500).json({ ok: false, error: 'Failed to write uploaded chunk.' });
-    } finally {
-      session.busy = false;
-    }
-  }
-);
+  req.setTimeout(0);
+  res.setTimeout(0);
 
-app.post(
-  '/api/upload/complete/:uploadId',
-  requireAdmin,
-  coverUpload.single('photo'),
-  async (req, res) => {
-    req.setTimeout(0);
-    res.setTimeout(0);
-    const uploadId = String(req.params.uploadId || '').trim();
-    if (!/^up-\d+-[a-f0-9]{16}$/.test(uploadId)) {
-      return res.status(400).json({ ok: false, error: 'Invalid upload id.' });
-    }
-    const session = activeChunkUploads.get(uploadId);
-    if (!session || session.ownerEmail !== req.adminSession.email) {
-      return res.status(404).json({ ok: false, error: 'Upload session not found or expired.' });
-    }
-    if (session.busy) {
-      return res.status(409).json({ ok: false, error: 'Final chunk is still being written. Please retry.' });
-    }
-    if (session.receivedBytes !== session.expectedSize) {
-      return res.status(400).json({
-        ok: false,
-        error: `Upload incomplete (${session.receivedBytes} / ${session.expectedSize} bytes received).`,
-      });
-    }
+  return new Promise((resolve) => {
+    let settled = false;
+    let limitExceeded = false;
+    let clientAborted = false;
 
-    let savedCover = null;
-    if (req.file && !session.parentModId) {
-      savedCover = saveCoverBuffer(req.file.buffer);
-      if (!savedCover.ok) {
-        return res.status(400).json({ ok: false, error: savedCover.error });
-      }
-      session.meta.photoFileName = savedCover.fileName;
-      session.meta.photoWidth = savedCover.width;
-      session.meta.photoHeight = savedCover.height;
-    }
-
-    activeChunkUploads.delete(uploadId);
-    try {
-      const digest = session.hash.digest('hex');
-      if (session.parentModId) {
-        const attached = await finalizeAttachedFile({
-          req,
-          parentModId: session.parentModId,
-          tempPath: session.tempPath,
-          originalName: session.originalName,
-          mimeType: session.mimeType,
-          sizeBytes: session.receivedBytes,
-          sha256: digest,
-          label: session.fileLabel,
-        });
-        return res.status(201).json({
-          ok: true,
-          mode: attached.mode,
-          bucket: attached.bucket,
-          parentModId: attached.parentModId,
-          attachment: attached.attachment,
-        });
-      }
-      const result = await finalizeUploadedRelease({
-        req,
-        tempPath: session.tempPath,
-        originalName: session.originalName,
-        mimeType: session.mimeType,
-        sizeBytes: session.receivedBytes,
-        sha256: digest,
-        meta: session.meta,
-      });
-      return res.status(201).json({
-        ok: true,
-        mode: result.mode,
-        bucket: result.bucket,
-        uploaded: [result.item],
-      });
-    } catch {
-      unlinkTempFileSafely(session.tempPath);
-      if (savedCover && savedCover.fileName) unlinkCoverSafely(savedCover.fileName);
-      return res.status(500).json({ ok: false, error: 'Failed to finalize uploaded release.' });
-    }
-  }
-);
-
-app.delete('/api/upload/cancel/:uploadId', requireAdmin, (req, res) => {
-  const uploadId = String(req.params.uploadId || '').trim();
-  if (!/^up-\d+-[a-f0-9]{16}$/.test(uploadId)) {
-    return res.status(400).json({ ok: false, error: 'Invalid upload id.' });
-  }
-  const session = activeChunkUploads.get(uploadId);
-  if (session && session.ownerEmail === req.adminSession.email) {
-    session.canceled = true;
-    cleanupChunkUpload(uploadId);
-  }
-  return res.json({ ok: true });
-});
-
-// Direct unlimited-GB streaming upload endpoint (kept for API clients and non-chunked uploads)
-app.post(
-  '/api/upload',
-  requireAdmin,
-  (req, res, next) => {
-    req.setTimeout(0);
-    res.setTimeout(0);
-    next();
-  },
-  releaseUpload.fields([
-    { name: 'files', maxCount: 100 },
-    { name: 'photos', maxCount: 100 },
-  ]),
-  async (req, res) => {
-    const files = (req.files && Array.isArray(req.files.files)) ? req.files.files : [];
-    const photoFiles = (req.files && Array.isArray(req.files.photos)) ? req.files.photos : [];
-    const allTempPaths = new Set([...files, ...photoFiles].map((f) => f.path).filter(Boolean));
-    const cleanupAllTemps = () => {
-      for (const p of allTempPaths) unlinkTempFileSafely(p);
-      allTempPaths.clear();
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      req.off('aborted', onClientAbort);
+      res.off('close', onResClose);
+      resolve(outcome);
     };
 
-    if (files.length === 0) {
-      cleanupAllTemps();
-      return res.status(400).json({ ok: false, error: 'Select at least one .mod, .xapk, .apk, .zip, or .lua file.' });
+    const headers = {
+      'content-type': contentType,
+      'x-darkred-db-url': DARKRED_DB_URL,
+      'x-site-name': SITE_NAME,
+    };
+    if (rawContentLength !== undefined && Number.isFinite(declaredLen) && declaredLen >= 0) {
+      headers['content-length'] = String(declaredLen);
+    } else if (req.headers['transfer-encoding']) {
+      headers['transfer-encoding'] = String(req.headers['transfer-encoding']);
     }
 
-    let itemsMeta = [];
-    if (typeof req.body?.itemsMeta === 'string' && req.body.itemsMeta.trim()) {
-      try {
-        const parsed = JSON.parse(req.body.itemsMeta);
-        if (Array.isArray(parsed)) itemsMeta = parsed;
-      } catch {
-        itemsMeta = [];
-      }
-    }
+    const upReq = transport.request(
+      {
+        protocol: targetUrl.protocol,
+        hostname: targetUrl.hostname,
+        port: targetUrl.port || (targetUrl.protocol === 'https:' ? 443 : 80),
+        path: targetUrl.pathname + targetUrl.search,
+        method: 'POST',
+        headers,
+      },
+      (upRes) => {
+        const chunks = [];
+        let responseBytes = 0;
 
-    const fallbackTitle = String(req.body?.title || '').trim();
-    const fallbackVersion = cleanVersion(req.body?.version);
-    const fallbackCategory = String(req.body?.category || '').trim().toLowerCase();
-    const fallbackDescription = cleanDescription(req.body?.description);
-    const fallbackOwner = cleanOwner(req.body?.owner);
-    const fallbackVideo = String(req.body?.videoUrl || '').trim();
+        upRes.on('data', (chunk) => {
+          responseBytes += chunk.length;
+          if (responseBytes <= MAX_UPSTREAM_JSON_BYTES) {
+            chunks.push(chunk);
+          }
+        });
 
-    for (let idx = 0; idx < files.length; idx += 1) {
-      const raw = itemsMeta[idx] && typeof itemsMeta[idx] === 'object' ? itemsMeta[idx] : {};
-      const candidate = typeof raw.videoUrl === 'string' ? raw.videoUrl : fallbackVideo;
-      const check = cleanYouTubeUrl(candidate);
-      if (!check.valid) {
-        cleanupAllTemps();
-        return res.status(400).json({
-          ok: false,
-          error: `Invalid YouTube link for "${files[idx].originalname}". Use youtube.com or youtu.be.`,
+        upRes.on('end', () => {
+          const rawText = Buffer.concat(chunks).toString('utf8');
+          let parsed = {};
+          try {
+            parsed = JSON.parse(rawText || '{}');
+          } catch {
+            parsed = {};
+          }
+          const status = upRes.statusCode || 502;
+          if (status >= 200 && status < 300 && parsed.ok && Array.isArray(parsed.uploaded) && parsed.uploaded.length > 0) {
+            finish({
+              ok: true,
+              status: 201,
+              safeHostedUrl,
+              bucket: parsed.bucket || '',
+              uploaded: parsed.uploaded,
+            });
+            return;
+          }
+          finish({
+            ok: false,
+            status: status >= 400 && status < 600 ? status : 502,
+            error: parsed.error || `DarkRed Native S3 rejected the upload (HTTP ${status}).`,
+          });
+        });
+
+        upRes.on('error', () => {
+          finish({
+            ok: false,
+            status: 502,
+            error: 'Connection interrupted while reading DarkRed Native S3 response.',
+          });
         });
       }
-    }
+    );
 
-    const savedCoverNames = [];
-    const photoMetaByIdx = new Map();
-    for (let idx = 0; idx < files.length; idx += 1) {
-      const raw = itemsMeta[idx] && typeof itemsMeta[idx] === 'object' ? itemsMeta[idx] : {};
-      const pIdx = Number.isInteger(raw.photoIndex) ? raw.photoIndex : -1;
-      if (pIdx >= 0 && pIdx < photoFiles.length) {
-        const pf = photoFiles[pIdx];
-        if (pf.size > MAX_COVER_BYTES) {
-          savedCoverNames.forEach(unlinkCoverSafely);
-          cleanupAllTemps();
-          return res.status(400).json({ ok: false, error: 'Cover photo must be 8 MB or smaller.' });
-        }
-        const photoBuf = await fs.promises.readFile(pf.path);
-        const saved = saveCoverBuffer(photoBuf);
-        if (!saved.ok) {
-          savedCoverNames.forEach(unlinkCoverSafely);
-          cleanupAllTemps();
-          return res.status(400).json({ ok: false, error: saved.error });
-        }
-        savedCoverNames.push(saved.fileName);
-        photoMetaByIdx.set(idx, { fileName: saved.fileName, width: saved.width, height: saved.height });
+    upReq.setTimeout(0);
+
+    upReq.on('error', (err) => {
+      if (limitExceeded) {
+        finish({ ok: false, status: 413, error: 'Cover photo exceeds the 8 MB limit.' });
+        return;
       }
-    }
-    for (const pf of photoFiles) {
-      unlinkTempFileSafely(pf.path);
-      allTempPaths.delete(pf.path);
-    }
+      if (clientAborted) {
+        finish({ ok: false, status: 499, error: 'Upload canceled by client.' });
+        return;
+      }
+      finish({
+        ok: false,
+        status: 502,
+        error:
+          err && err.message
+            ? `DarkRed Native S3 upload failed: ${err.message}`
+            : 'Failed to stream file to DarkRed Native S3.',
+      });
+    });
 
-    const getFileMeta = (idx, originalName) => {
-      const raw = itemsMeta[idx] && typeof itemsMeta[idx] === 'object' ? itemsMeta[idx] : {};
-      const rawTitle = typeof raw.title === 'string' ? raw.title.trim() : '';
-      const rawVersion = typeof raw.version === 'string' ? raw.version : fallbackVersion;
-      const rawCat = typeof raw.category === 'string' ? raw.category : fallbackCategory;
-      const rawDesc = typeof raw.description === 'string' ? raw.description : fallbackDescription;
-      const rawOwner = typeof raw.owner === 'string' ? raw.owner : fallbackOwner;
-      const rawVideo = typeof raw.videoUrl === 'string' ? raw.videoUrl : fallbackVideo;
-      const videoCheck = cleanYouTubeUrl(rawVideo);
-      const pm = photoMetaByIdx.get(idx) || { fileName: '', width: 0, height: 0 };
-      return {
-        title: cleanDisplayTitle(rawTitle || (files.length === 1 ? fallbackTitle : ''), originalName),
-        category: detectCategory(originalName, rawCat),
-        version: cleanVersion(rawVersion),
-        description: cleanDescription(rawDesc),
-        owner: cleanOwner(rawOwner),
-        videoUrl: videoCheck.valid ? videoCheck.url : '',
-        photoFileName: pm.fileName,
-        photoWidth: pm.width,
-        photoHeight: pm.height,
-      };
+    const onClientAbort = () => {
+      clientAborted = true;
+      upReq.destroy(new Error('CLIENT_ABORTED'));
+      finish({ ok: false, status: 499, error: 'Upload canceled by client.' });
     };
 
-    try {
-      const uploadedItems = [];
-      let lastMode = 'LOCAL_FALLBACK';
-      let lastBucket = null;
-      for (let idx = 0; idx < files.length; idx += 1) {
-        const f = files[idx];
-        const meta = getFileMeta(idx, f.originalname);
-        allTempPaths.delete(f.path);
-        const result = await finalizeUploadedRelease({
-          req,
-          tempPath: f.path,
-          originalName: f.originalname,
-          mimeType: f.mimetype,
-          sizeBytes: Number(f.size) || 0,
-          sha256: '',
-          meta,
-        });
-        lastMode = result.mode;
-        lastBucket = result.bucket;
-        uploadedItems.push(result.item);
+    const onResClose = () => {
+      if (!res.writableEnded) {
+        clientAborted = true;
+        upReq.destroy(new Error('CLIENT_CLOSED'));
+        finish({ ok: false, status: 499, error: 'Upload connection closed.' });
       }
-      return res.status(201).json({
-        ok: true,
-        mode: lastMode,
-        bucket: lastBucket,
-        uploaded: uploadedItems,
+    };
+
+    req.on('aborted', onClientAbort);
+    res.on('close', onResClose);
+
+    if (maxBytes > 0) {
+      let seenBytes = 0;
+      const limiter = new Transform({
+        transform(chunk, _enc, cb) {
+          seenBytes += chunk.length;
+          if (seenBytes > maxBytes) {
+            limitExceeded = true;
+            const limitErr = new Error('LIMIT_EXCEEDED');
+            req.unpipe(limiter);
+            upReq.destroy(limitErr);
+            cb(limitErr);
+            return;
+          }
+          cb(null, chunk);
+        },
       });
-    } catch {
-      cleanupAllTemps();
-      return res.status(500).json({ ok: false, error: 'Failed to store uploaded file.' });
+      limiter.on('error', () => {
+        if (limitExceeded) {
+          finish({ ok: false, status: 413, error: 'Cover photo exceeds the 8 MB limit.' });
+        }
+      });
+      req.pipe(limiter).pipe(upReq);
+    } else {
+      req.pipe(upReq);
     }
+  });
+}
+
+// Direct unlimited-GB stream to DarkRed Cloud Native S3 (zero Render disk, zero Render RAM buffering)
+app.post('/api/cloud/upload-file', requireAdmin, async (req, res) => {
+  const result = await streamMultipartToDarkRedS3(req, res, { maxBytes: 0 });
+  if (res.writableEnded || res.destroyed) return;
+  if (!result.ok) {
+    return res.status(result.status || 502).json({ ok: false, error: result.error });
   }
-);
+  const obj = result.uploaded[0];
+  return res.status(201).json({
+    ok: true,
+    mode: 'DARKRED_DB_URL',
+    bucket: result.bucket || obj.bucket || '',
+    file: {
+      id: String(obj.id),
+      originalName: String(obj.originalName || obj.key || obj.id),
+      sizeBytes: Number(obj.sizeBytes) || 0,
+      sha256: String(obj.etagSha256 || ''),
+      uploadedAt: String(obj.uploadedAt || new Date().toISOString()),
+      key: String(obj.key || ''),
+      bucket: String(obj.bucket || result.bucket || ''),
+    },
+  });
+});
+
+// Direct cover photo stream to DarkRed Cloud Native S3 (8 MB cap, hidden from Store downloads)
+app.post('/api/cloud/upload-cover', requireAdmin, async (req, res) => {
+  const result = await streamMultipartToDarkRedS3(req, res, { maxBytes: MAX_COVER_STREAM_BYTES });
+  if (res.writableEnded || res.destroyed) return;
+  if (!result.ok) {
+    return res.status(result.status || 502).json({ ok: false, error: result.error });
+  }
+
+  const obj = result.uploaded[0];
+  const objId = String(obj.id || '');
+  const origName = String(obj.originalName || obj.key || '');
+  const ext = path.extname(origName).toLowerCase();
+
+  await hydrateCloudState(false);
+  const analytics = loadAnalytics();
+  if (objId && !analytics.hiddenRemoteIds.includes(objId)) {
+    analytics.hiddenRemoteIds.push(objId);
+    await persistCloudStateNow().catch(() => false);
+  }
+
+  if (!ALLOWED_COVER_EXTS.has(ext)) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Unsupported cover image format. Choose a PNG, JPG, WebP, or GIF image.',
+    });
+  }
+
+  const rawPath = obj.fullPublicUrl || obj.presignedUrl || obj.publicUrl || '';
+  const candidateUrl = rawPath.startsWith('http')
+    ? rawPath
+    : (rawPath ? result.safeHostedUrl + rawPath : '');
+  const photoUrl = sanitizeCloudPhotoUrl(candidateUrl);
+  if (!photoUrl) {
+    return res.status(502).json({
+      ok: false,
+      error: 'DarkRed Native S3 did not return a valid public cover URL.',
+    });
+  }
+
+  return res.status(201).json({
+    ok: true,
+    id: objId,
+    photoUrl,
+  });
+});
+
+// Legacy Render disk staging endpoints permanently disabled (100% DarkRed Native S3 only)
+app.all(['/api/upload', '/api/upload/*'], requireAdmin, (_req, res) => {
+  return res.status(410).json({
+    ok: false,
+    error: 'Local Render staging uploads are disabled. Files stream directly to DarkRed Cloud Native S3.',
+  });
+});
 
 app.use((err, _req, res, _next) => {
-  if (err && err.code === 'LIMIT_FILE_SIZE') {
-    return res.status(413).json({ ok: false, error: 'Cover photo exceeds the 8 MB limit.' });
-  }
   if (err && err.type === 'entity.too.large') {
-    return res.status(413).json({ ok: false, error: 'Chunk payload too large.' });
+    return res.status(413).json({ ok: false, error: 'Request payload too large.' });
   }
   return res.status(500).json({ ok: false, error: 'Internal server error.' });
 });
 
 function handleShutdown() {
-  flushAnalyticsSync();
   for (const res of publicSseClients) {
     try { res.end(); } catch {}
   }
@@ -2835,11 +2341,18 @@ function handleShutdown() {
   }
   publicSseClients.clear();
   adminSseClients.clear();
-  process.exit(0);
+  Promise.race([
+    persistCloudStateNow().catch(() => false),
+    new Promise((resolve) => setTimeout(resolve, 1500)),
+  ]).finally(() => {
+    process.exit(0);
+  });
 }
 
 process.on('SIGINT', handleShutdown);
 process.on('SIGTERM', handleShutdown);
+
+void hydrateCloudState(false);
 
 const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`${SITE_NAME} running on http://0.0.0.0:${PORT}`);

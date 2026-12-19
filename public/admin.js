@@ -31,9 +31,9 @@
     isSaving: false,
   };
   let uploadCanceled = false;
-  let activeChunkUploadId = '';
+  let isCloudConnected = false;
+  let currentCloudBucket = '';
   const MAX_STAGED_FILES = 100;
-  const DEFAULT_CHUNK_SIZE = 8 * 1024 * 1024;
   const MAX_COVER_BYTES = 8 * 1024 * 1024;
   const ALLOWED_CATEGORIES = new Set(['mod', 'xapk', 'apk', 'zip', 'lua']);
   const ALLOWED_YOUTUBE_HOSTS = new Set([
@@ -280,17 +280,10 @@
       activeXhr = null;
       xhr.abort();
     }
-    if (activeChunkUploadId) {
-      const idToCancel = activeChunkUploadId;
-      activeChunkUploadId = '';
-      void fetch('/api/upload/cancel/' + encodeURIComponent(idToCancel), {
-        method: 'DELETE',
-        credentials: 'same-origin',
-        headers: authHeaders(),
-      }).catch(() => {});
-    }
     closeAdminLiveStream();
     isAdminUnlocked = false;
+    isCloudConnected = false;
+    currentCloudBucket = '';
     isUploading = false;
     adminToken = '';
     adminMods = [];
@@ -381,7 +374,7 @@
       tdStorage.className = 'mono';
       tdStorage.style.fontSize = '12px';
       tdStorage.style.color = 'var(--text-muted)';
-      tdStorage.textContent = m.storage === 'DARKRED_DB_URL' ? 'Cloud' : 'Local';
+      tdStorage.textContent = 'Native S3';
       tr.appendChild(tdStorage);
 
       const tdAct = document.createElement('td');
@@ -493,15 +486,17 @@
           document.getElementById('hosted-url').value = statsData.hostedUrl;
         }
         const dbText = document.getElementById('db-status-text');
-        if (statsData.remote && statsData.remote.connected) {
-          dbText.textContent = 'Connected: ' + (statsData.remote.projectName || 'DarkRed') + ' (bucket ' + (statsData.remote.bucket || 'default') + ')';
+        isCloudConnected = Boolean(statsData.remote && statsData.remote.connected);
+        currentCloudBucket = (statsData.remote && statsData.remote.bucket) || '';
+        if (isCloudConnected) {
+          dbText.textContent = 'Native S3 Connected: ' + (statsData.remote.projectName || 'DarkRed') + ' (bucket ' + (currentCloudBucket || 'default') + ')';
           dbText.className = 'db-state is-ok';
         } else if (statsData.hasDbUrl) {
-          dbText.textContent = 'Local mode active (' + ((statsData.remote && statsData.remote.error) || 'remote unreachable') + ')';
+          dbText.textContent = 'DarkRed Native S3 unreachable (' + ((statsData.remote && statsData.remote.error) || 'disconnected') + ') — uploads blocked (Render storage disabled).';
           dbText.className = 'db-state is-warn';
         } else {
-          dbText.textContent = 'Local storage active. Connect DARKRED_DB_URL for cloud bucket sync.';
-          dbText.className = 'db-state';
+          dbText.textContent = 'DarkRed Native S3 not connected. Enter DARKRED_DB_URL below — local Render storage is disabled.';
+          dbText.className = 'db-state is-warn';
         }
       }
 
@@ -518,6 +513,7 @@
     try {
       const res = await fetch('/api/admin/mods/' + encodeURIComponent(modId), {
         method: 'DELETE',
+        credentials: 'same-origin',
         headers: authHeaders(),
       });
       if (res.status === 401) {
@@ -530,7 +526,7 @@
         return;
       }
       pendingDeleteId = '';
-      showToast(data.scope === 'remote_hidden' ? 'Remote item hidden from store.' : 'Release deleted.', 'ok');
+      showToast('Release removed from store.', 'ok');
       await loadDashboardData();
     } catch {
       showToast('Network error while deleting.', 'err');
@@ -1250,49 +1246,66 @@
       activeXhr = null;
       xhr.abort();
     }
-    if (activeChunkUploadId) {
-      const idToCancel = activeChunkUploadId;
-      activeChunkUploadId = '';
-      void fetch('/api/upload/cancel/' + encodeURIComponent(idToCancel), {
-        method: 'DELETE',
-        credentials: 'same-origin',
-        headers: authHeaders(),
-      }).catch(() => {});
-    }
     isUploading = false;
     resetProgressUi();
     renderStagedQueue();
     setBanner('admin-banner', 'Upload canceled. Your staged files and edits are still ready.', 'warn');
   }
 
-  function sendChunkXhr(uploadId, offset, blob, onProgress) {
+  function makeUniqueS3Prefix(folder) {
+    const rand = Math.random().toString(36).slice(2, 8);
+    return folder + '/' + Date.now().toString(36) + '-' + rand;
+  }
+
+  function streamFileToCloudS3({ file, endpoint, prefixFolder, onProgress, onFinalizing }) {
     return new Promise((resolve, reject) => {
+      if (uploadCanceled) {
+        resolve({ canceled: true });
+        return;
+      }
       const xhr = new XMLHttpRequest();
       activeXhr = xhr;
-      xhr.open('POST', '/api/upload/chunk/' + encodeURIComponent(uploadId));
+      xhr.open('POST', endpoint);
       xhr.withCredentials = true;
-      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-      xhr.setRequestHeader('X-Chunk-Offset', String(offset));
       xhr.setRequestHeader('X-Requested-With', 'DarkRedAdmin');
       if (adminToken) {
         xhr.setRequestHeader('Authorization', 'Bearer ' + adminToken);
       }
 
+      const fileSize = Number(file.size) || 0;
+      let finalizingNotified = false;
+
       xhr.upload.addEventListener('progress', (event) => {
         if (activeXhr !== xhr) return;
-        const loaded = Math.min(blob.size, event.loaded || 0);
+        const loaded = event.lengthComputable && event.total > 0
+          ? Math.min(fileSize, Math.round((event.loaded / event.total) * fileSize))
+          : Math.min(fileSize, event.loaded || 0);
         if (typeof onProgress === 'function') onProgress(loaded);
+        if (event.lengthComputable && event.loaded >= event.total && !finalizingNotified) {
+          finalizingNotified = true;
+          if (typeof onFinalizing === 'function') onFinalizing();
+        }
       });
 
       xhr.addEventListener('load', () => {
         if (activeXhr === xhr) activeXhr = null;
+        if (xhr.status === 401) {
+          forceLockout('Your admin session expired.');
+          resolve({ unauthorized: true });
+          return;
+        }
         let data = {};
         try {
           data = JSON.parse(xhr.responseText || '{}');
         } catch {
           data = {};
         }
-        resolve({ status: xhr.status, data });
+        if (xhr.status < 200 || xhr.status >= 300 || !data.ok) {
+          reject(new Error(data.error || 'DarkRed Native S3 upload failed (HTTP ' + xhr.status + ').'));
+          return;
+        }
+        if (typeof onProgress === 'function') onProgress(fileSize);
+        resolve({ ok: true, data });
       });
 
       xhr.addEventListener('error', () => {
@@ -1302,111 +1315,30 @@
 
       xhr.addEventListener('abort', () => {
         if (activeXhr === xhr) activeXhr = null;
-        reject(new Error('ABORTED'));
+        resolve({ canceled: true });
       });
 
-      xhr.send(blob);
+      const form = new FormData();
+      // Append unique prefix BEFORE file so identical filenames never collide in Native S3
+      form.append('prefix', makeUniqueS3Prefix(prefixFolder));
+      form.append('siteName', 'DarkRed MediaFire');
+      form.append('files', file, file.name);
+      xhr.send(form);
     });
-  }
-
-  async function uploadSingleFileChunked({ file, initPayload, photoFile, onProgress, onFinalizing }) {
-    const initRes = await fetch('/api/upload/init', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        fileName: file.name,
-        mimeType: file.type || 'application/octet-stream',
-        sizeBytes: Number(file.size) || 0,
-        ...initPayload,
-      }),
-    });
-    if (initRes.status === 401) {
-      forceLockout('Your admin session expired.');
-      return { unauthorized: true };
-    }
-    const initData = await initRes.json().catch(() => ({}));
-    if (!initRes.ok || !initData.ok || !initData.uploadId) {
-      throw new Error(initData.error || 'Could not start upload for "' + file.name + '".');
-    }
-
-    const uploadId = initData.uploadId;
-    const chunkSize = Number(initData.chunkSize) || DEFAULT_CHUNK_SIZE;
-    activeChunkUploadId = uploadId;
-
-    let offset = 0;
-    while (offset < file.size) {
-      if (uploadCanceled) return { canceled: true };
-      const end = Math.min(file.size, offset + chunkSize);
-      const slice = file.slice(offset, end);
-
-      let attempt = 0;
-      let chunkDone = false;
-      while (!chunkDone) {
-        attempt += 1;
-        try {
-          const res = await sendChunkXhr(uploadId, offset, slice, (inChunkLoaded) => {
-            if (typeof onProgress === 'function') onProgress(offset + inChunkLoaded);
-          });
-          if (res.status === 401) {
-            forceLockout('Your admin session expired.');
-            return { unauthorized: true };
-          }
-          if (res.status === 409 && res.data && Number.isFinite(Number(res.data.receivedBytes))) {
-            offset = Number(res.data.receivedBytes);
-            chunkDone = true;
-            break;
-          }
-          if (res.status < 200 || res.status >= 300 || !res.data.ok) {
-            if (attempt <= 2 && res.status >= 500) {
-              await new Promise((r) => setTimeout(r, 800 * attempt));
-              continue;
-            }
-            throw new Error(res.data.error || 'Chunk upload failed (HTTP ' + res.status + ').');
-          }
-          offset = Number(res.data.receivedBytes) || end;
-          if (typeof onProgress === 'function') onProgress(offset);
-          chunkDone = true;
-        } catch (err) {
-          if (uploadCanceled || (err && err.message === 'ABORTED')) return { canceled: true };
-          if (attempt <= 2 && err && err.message === 'NETWORK_ERROR') {
-            await new Promise((r) => setTimeout(r, 900 * attempt));
-            continue;
-          }
-          throw err;
-        }
-      }
-    }
-
-    if (uploadCanceled) return { canceled: true };
-    if (typeof onFinalizing === 'function') onFinalizing();
-
-    const completeForm = new FormData();
-    if (photoFile) {
-      completeForm.append('photo', photoFile);
-    }
-    const completeRes = await fetch('/api/upload/complete/' + encodeURIComponent(uploadId), {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: authHeaders(),
-      body: completeForm,
-    });
-    if (completeRes.status === 401) {
-      forceLockout('Your admin session expired.');
-      return { unauthorized: true };
-    }
-    const completeData = await completeRes.json().catch(() => ({}));
-    if (!completeRes.ok || !completeData.ok) {
-      throw new Error(completeData.error || 'Failed to finalize "' + file.name + '".');
-    }
-    activeChunkUploadId = '';
-    return { ok: true, data: completeData };
   }
 
   async function startStagedUpload() {
     if (isUploading) return;
     if (stagedFiles.length === 0) {
       setBanner('admin-banner', 'Select at least one file to stage before uploading.', 'err');
+      return;
+    }
+    if (!isCloudConnected) {
+      setBanner(
+        'admin-banner',
+        'DarkRed Cloud Native S3 (DARKRED_DB_URL) is not connected. Connect your cloud bucket before uploading — local Render storage is disabled.',
+        'err'
+      );
       return;
     }
 
@@ -1436,7 +1368,6 @@
 
     uploadCanceled = false;
     isUploading = true;
-    activeChunkUploadId = '';
     setBanner('admin-banner', '', '');
     renderStagedQueue();
 
@@ -1447,7 +1378,6 @@
     let uploadedBeforeCurrentFile = 0;
     let uploadedReleases = 0;
     let uploadedFilesDone = 0;
-    let lastMode = 'LOCAL_FALLBACK';
 
     const reportProgress = (loadedBytes, phaseText, forceFinishing) => {
       const now = performance.now();
@@ -1475,13 +1405,13 @@
         loaded: loadedBytes,
         total,
         etaText: forceFinishing
-          ? 'Finishing...'
+          ? 'Confirming in Native S3...'
           : formatEta(effectiveSpeed > 0 ? remainingBytes / effectiveSpeed : Infinity),
       });
     };
 
     updateProgressUi({
-      phase: 'Starting upload...',
+      phase: 'Connecting stream to DarkRed Native S3...',
       percent: 0,
       speedBps: 0,
       loaded: 0,
@@ -1495,7 +1425,29 @@
         const item = stagedFiles[i];
         if (!Array.isArray(item.files) || item.files.length === 0) continue;
 
-        let createdParentId = '';
+        let uploadedPhotoUrl = '';
+        if (item.photoFile) {
+          const coverPhase = 'Streaming cover photo to Native S3...';
+          const coverRes = await streamFileToCloudS3({
+            file: item.photoFile,
+            endpoint: '/api/cloud/upload-cover',
+            prefixFolder: 'mediafire-covers',
+            onProgress: (bytesInFile) => {
+              reportProgress(uploadedBeforeCurrentFile + bytesInFile, coverPhase, false);
+            },
+            onFinalizing: () => {
+              reportProgress(uploadedBeforeCurrentFile + (Number(item.photoFile.size) || 0), 'Confirming cover in Native S3...', true);
+            },
+          });
+          if (!coverRes || coverRes.unauthorized || coverRes.canceled) return;
+          uploadedPhotoUrl = coverRes.data && coverRes.data.photoUrl ? String(coverRes.data.photoUrl) : '';
+          uploadedBeforeCurrentFile += Number(item.photoFile.size) || 0;
+        }
+
+        let primaryCloudFile = null;
+        let primaryOriginalName = '';
+        let primaryLabel = '';
+        const attachments = [];
 
         for (let fIdx = 0; fIdx < item.files.length; fIdx += 1) {
           if (uploadCanceled) return;
@@ -1503,51 +1455,76 @@
           const file = entry.file;
           const globalIndex = uploadedFilesDone + 1;
           const fileLabel = totalFilesCount > 1
-            ? 'Uploading file ' + globalIndex + '/' + totalFilesCount + ': ' + file.name
-            : 'Uploading ' + item.title + '...';
+            ? 'Streaming file ' + globalIndex + '/' + totalFilesCount + ' to Native S3: ' + file.name
+            : 'Streaming ' + item.title + ' to Native S3...';
 
-          const isPrimary = fIdx === 0;
-          const initPayload = isPrimary
-            ? {
-                title: String(item.title || '').trim(),
-                version: String(item.version || '1.0').trim(),
-                category: String(item.category || 'mod').trim(),
-                description: String(item.description || '').trim(),
-                owner: String(item.owner || '').trim(),
-                videoUrl: String(item.videoUrl || '').trim(),
-                fileLabel: String(entry.label || '').trim(),
-              }
-            : {
-                parentModId: createdParentId,
-                fileLabel: String(entry.label || '').trim(),
-              };
-
-          const result = await uploadSingleFileChunked({
+          const streamRes = await streamFileToCloudS3({
             file,
-            initPayload,
-            photoFile: isPrimary ? item.photoFile : null,
+            endpoint: '/api/cloud/upload-file',
+            prefixFolder: 'mediafire-render',
             onProgress: (bytesInFile) => {
               reportProgress(uploadedBeforeCurrentFile + bytesInFile, fileLabel, false);
             },
             onFinalizing: () => {
-              reportProgress(uploadedBeforeCurrentFile + file.size, 'Saving release...', true);
+              reportProgress(uploadedBeforeCurrentFile + (Number(file.size) || 0), 'Confirming in Native S3...', true);
             },
           });
 
-          if (!result || result.unauthorized || result.canceled) return;
-          if (isPrimary) {
-            const firstUploaded = Array.isArray(result.data.uploaded) ? result.data.uploaded[0] : null;
-            createdParentId = firstUploaded && firstUploaded.id ? String(firstUploaded.id) : '';
-            if (item.files.length > 1 && !createdParentId) {
-              throw new Error('Release created without an ID; could not attach remaining files.');
-            }
+          if (!streamRes || streamRes.unauthorized || streamRes.canceled) return;
+          const cloudFile = streamRes.data && streamRes.data.file ? streamRes.data.file : null;
+          if (!cloudFile || !cloudFile.id) {
+            throw new Error('DarkRed Native S3 did not return a file ID for "' + file.name + '".');
           }
 
-          uploadedBeforeCurrentFile += (Number(file.size) || 0) + (isPrimary && item.photoFile ? Number(item.photoFile.size) || 0 : 0);
+          if (fIdx === 0) {
+            primaryCloudFile = cloudFile;
+            primaryOriginalName = file.name;
+            primaryLabel = String(entry.label || '').trim();
+          } else {
+            attachments.push({
+              remoteId: cloudFile.id,
+              originalName: file.name,
+              label: String(entry.label || '').trim(),
+              sizeBytes: Number(file.size) || Number(cloudFile.sizeBytes) || 0,
+              sha256: cloudFile.sha256 || '',
+              uploadedAt: cloudFile.uploadedAt || new Date().toISOString(),
+            });
+          }
+
+          uploadedBeforeCurrentFile += Number(file.size) || 0;
           uploadedFilesDone += 1;
-          lastMode = result.data.mode || lastMode;
-          const isVeryLast = uploadedFilesDone === totalFilesCount;
-          reportProgress(uploadedBeforeCurrentFile, isVeryLast ? 'Saving release...' : fileLabel, isVeryLast);
+        }
+
+        if (uploadCanceled) return;
+        reportProgress(uploadedBeforeCurrentFile, 'Saving release...', true);
+
+        const commitRes = await fetch('/api/admin/releases', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            primaryRemoteId: primaryCloudFile.id,
+            originalName: primaryOriginalName,
+            title: String(item.title || '').trim(),
+            version: String(item.version || '1.0').trim(),
+            category: String(item.category || 'mod').trim(),
+            description: String(item.description || '').trim(),
+            owner: String(item.owner || '').trim(),
+            videoUrl: String(item.videoUrl || '').trim(),
+            primaryLabel,
+            photoUrl: uploadedPhotoUrl,
+            photoWidth: uploadedPhotoUrl ? (Number(item.photoWidth) || 0) : 0,
+            photoHeight: uploadedPhotoUrl ? (Number(item.photoHeight) || 0) : 0,
+            attachments,
+          }),
+        });
+        if (commitRes.status === 401) {
+          forceLockout('Your admin session expired.');
+          return;
+        }
+        const commitData = await commitRes.json().catch(() => ({}));
+        if (!commitRes.ok || !commitData.ok) {
+          throw new Error(commitData.error || 'Failed to save release "' + item.title + '" to DarkRed Cloud DB.');
         }
 
         uploadedReleases += 1;
@@ -1557,7 +1534,6 @@
       const elapsedSec = Math.max((performance.now() - startedAt) / 1000, 0.01);
       const avgSpeedBps = totalFileBytes / elapsedSec;
       isUploading = false;
-      activeChunkUploadId = '';
       clearStagedFiles();
       resetProgressUi();
       renderStagedQueue();
@@ -1567,22 +1543,13 @@
           : uploadedReleases + (uploadedReleases === 1 ? ' release' : ' releases');
       setBanner(
         'admin-banner',
-        'Uploaded ' + summaryLabel + ' via ' + lastMode + ' (avg ' + formatSpeed(avgSpeedBps) + ').',
+        'Uploaded ' + summaryLabel + ' directly to DarkRed Native S3 (avg ' + formatSpeed(avgSpeedBps) + ').',
         'ok'
       );
-      showToast('Upload complete!', 'ok');
+      showToast('Uploaded to DarkRed Native S3!', 'ok');
       await loadDashboardData();
     } catch (err) {
       if (uploadCanceled) return;
-      if (activeChunkUploadId) {
-        const idToCancel = activeChunkUploadId;
-        activeChunkUploadId = '';
-        void fetch('/api/upload/cancel/' + encodeURIComponent(idToCancel), {
-          method: 'DELETE',
-          credentials: 'same-origin',
-          headers: authHeaders(),
-        }).catch(() => {});
-      }
       isUploading = false;
       resetProgressUi();
       renderStagedQueue();
@@ -1590,7 +1557,7 @@
         'admin-banner',
         err instanceof Error && err.message && err.message !== 'NETWORK_ERROR'
           ? err.message
-          : 'Network error during upload. Your staged files are still ready to retry.',
+          : 'DarkRed Native S3 upload failed. Nothing was saved to Render — check connection and retry.',
         'err'
       );
     }
@@ -1965,6 +1932,11 @@
     e.preventDefault();
     if (!editState.modId || editState.isSaving) return;
 
+    if (!isCloudConnected) {
+      setBanner('edit-banner', 'DarkRed Cloud Native S3 (DARKRED_DB_URL) is not connected. Connect before saving.', 'err');
+      return;
+    }
+
     const title = document.getElementById('edit-title').value.trim();
     const version = document.getElementById('edit-version').value.trim() || '1.0';
     const category = document.getElementById('edit-category').value;
@@ -1999,52 +1971,104 @@
     setBanner('edit-banner', '', '');
 
     try {
-      // 1. Upload any newly added files to this existing release first via chunked streaming
+      uploadCanceled = false;
+
+      // 1. Stream any newly added files directly to DarkRed Native S3 & attach in Cloud DB
       if (editState.pendingFiles.length > 0) {
-        uploadCanceled = false;
         const totalPendingBytes = editState.pendingFiles.reduce((s, pf) => s + (Number(pf.file.size) || 0), 0);
         let uploadedPendingBytes = 0;
         const pendingCopy = [...editState.pendingFiles];
 
         for (let i = 0; i < pendingCopy.length; i += 1) {
           const pf = pendingCopy[i];
-          const phase = 'Uploading file ' + (i + 1) + '/' + pendingCopy.length + ': ' + pf.file.name;
+          const phase = 'Streaming file ' + (i + 1) + '/' + pendingCopy.length + ' to Native S3: ' + pf.file.name;
           setEditProgressUi(true, phase, totalPendingBytes > 0 ? (uploadedPendingBytes / totalPendingBytes) * 100 : 0);
 
-          const attachRes = await uploadSingleFileChunked({
+          const streamRes = await streamFileToCloudS3({
             file: pf.file,
-            initPayload: {
-              parentModId: editState.modId,
-              fileLabel: String(pf.label || '').trim(),
-            },
-            photoFile: null,
+            endpoint: '/api/cloud/upload-file',
+            prefixFolder: 'mediafire-render',
             onProgress: (bytesInFile) => {
               const pct = totalPendingBytes > 0 ? ((uploadedPendingBytes + bytesInFile) / totalPendingBytes) * 100 : 100;
               setEditProgressUi(true, phase, pct);
             },
             onFinalizing: () => {
-              setEditProgressUi(true, 'Attaching ' + pf.file.name + '...', 99);
+              setEditProgressUi(true, 'Attaching ' + pf.file.name + ' in Cloud DB...', 99);
             },
           });
-          if (!attachRes || attachRes.unauthorized || attachRes.canceled) {
+          if (!streamRes || streamRes.unauthorized || streamRes.canceled) {
             return;
           }
+          const cloudFile = streamRes.data && streamRes.data.file ? streamRes.data.file : null;
+          if (!cloudFile || !cloudFile.id) {
+            throw new Error('DarkRed Native S3 did not return a file ID for "' + pf.file.name + '".');
+          }
+
+          const attachHttp = await fetch('/api/admin/mods/' + encodeURIComponent(editState.modId) + '/attachments', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({
+              remoteId: cloudFile.id,
+              originalName: pf.file.name,
+              label: String(pf.label || '').trim(),
+              sizeBytes: Number(pf.file.size) || Number(cloudFile.sizeBytes) || 0,
+              sha256: cloudFile.sha256 || '',
+              uploadedAt: cloudFile.uploadedAt || new Date().toISOString(),
+            }),
+          });
+          if (attachHttp.status === 401) {
+            forceLockout('Your admin session expired.');
+            return;
+          }
+          const attachData = await attachHttp.json().catch(() => ({}));
+          if (!attachHttp.ok || !attachData.ok) {
+            throw new Error(attachData.error || 'Could not attach "' + pf.file.name + '" in DarkRed Cloud DB.');
+          }
+
           uploadedPendingBytes += Number(pf.file.size) || 0;
           // Move uploaded file from pendingFiles into existing files list so retries never re-upload it
           editState.pendingFiles = editState.pendingFiles.filter((x) => x.fid !== pf.fid);
-          if (attachRes.data && attachRes.data.attachment) {
+          if (attachData.attachment) {
             editState.files.push({
-              id: attachRes.data.attachment.id,
-              originalName: attachRes.data.attachment.originalName,
-              label: attachRes.data.attachment.label || '',
-              sizeBytes: Number(attachRes.data.attachment.sizeBytes) || 0,
+              id: attachData.attachment.id,
+              originalName: attachData.attachment.originalName,
+              label: attachData.attachment.label || '',
+              sizeBytes: Number(attachData.attachment.sizeBytes) || 0,
             });
           }
         }
-        setEditProgressUi(true, 'Saving changes...', 100);
       }
 
-      // 2. Save metadata, cover photo, file labels, and file removals
+      // 2. Stream new/edited cover photo directly to DarkRed Native S3 (if selected)
+      let newPhotoUrl = '';
+      if (editState.photoFile) {
+        const photoSize = Number(editState.photoFile.size) || 0;
+        setEditProgressUi(true, 'Streaming cover photo to Native S3...', 10);
+        const coverRes = await streamFileToCloudS3({
+          file: editState.photoFile,
+          endpoint: '/api/cloud/upload-cover',
+          prefixFolder: 'mediafire-covers',
+          onProgress: (bytesInFile) => {
+            const pct = photoSize > 0 ? (bytesInFile / photoSize) * 100 : 100;
+            setEditProgressUi(true, 'Streaming cover photo to Native S3...', pct);
+          },
+          onFinalizing: () => {
+            setEditProgressUi(true, 'Confirming cover in Native S3...', 99);
+          },
+        });
+        if (!coverRes || coverRes.unauthorized || coverRes.canceled) {
+          return;
+        }
+        newPhotoUrl = coverRes.data && coverRes.data.photoUrl ? String(coverRes.data.photoUrl) : '';
+        if (!newPhotoUrl) {
+          throw new Error('DarkRed Native S3 did not return a cover photo URL.');
+        }
+      }
+
+      setEditProgressUi(true, 'Saving changes to DarkRed Cloud DB...', 100);
+
+      // 3. Save metadata, cover photo URL/dimensions, file labels, and file removals as pure JSON
       const labels = {};
       for (const f of editState.files) {
         if (!removedSet.has(f.id)) {
@@ -2052,29 +2076,28 @@
         }
       }
 
-      const form = new FormData();
-      form.append('title', title);
-      form.append('version', version);
-      form.append('category', category);
-      form.append('owner', owner);
-      form.append('videoUrl', videoUrl);
-      form.append('description', description);
-      form.append('fileUpdates', JSON.stringify({
-        labels,
-        removeFileIds: Array.from(removedSet),
-      }));
-      if (editState.removePhoto && !editState.photoFile) {
-        form.append('removePhoto', 'true');
-      }
-      if (editState.photoFile) {
-        form.append('photo', editState.photoFile);
-      }
+      const payload = {
+        title,
+        version,
+        category,
+        owner,
+        videoUrl,
+        description,
+        removePhoto: Boolean(editState.removePhoto && !newPhotoUrl),
+        photoUrl: newPhotoUrl || '',
+        photoWidth: newPhotoUrl ? (Number(editState.photoWidth) || 0) : 0,
+        photoHeight: newPhotoUrl ? (Number(editState.photoHeight) || 0) : 0,
+        fileUpdates: {
+          labels,
+          removeFileIds: Array.from(removedSet),
+        },
+      };
 
       const res = await fetch('/api/admin/mods/' + encodeURIComponent(editState.modId), {
         method: 'PUT',
         credentials: 'same-origin',
-        headers: authHeaders(),
-        body: form,
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
       });
       if (res.status === 401) {
         forceLockout('Your admin session expired.');
@@ -2107,23 +2130,14 @@
       }
       editState.isSaving = false;
       closeEditModal();
-      showToast('Release updated!', 'ok');
+      showToast('Release updated in DarkRed Cloud!', 'ok');
       await loadDashboardData();
     } catch (err) {
-      if (activeChunkUploadId) {
-        const idToCancel = activeChunkUploadId;
-        activeChunkUploadId = '';
-        void fetch('/api/upload/cancel/' + encodeURIComponent(idToCancel), {
-          method: 'DELETE',
-          credentials: 'same-origin',
-          headers: authHeaders(),
-        }).catch(() => {});
-      }
       setBanner(
         'edit-banner',
         err instanceof Error && err.message && err.message !== 'NETWORK_ERROR'
           ? err.message
-          : 'Network error while saving changes.',
+          : 'Network error while saving changes to DarkRed Cloud.',
         'err'
       );
     } finally {
