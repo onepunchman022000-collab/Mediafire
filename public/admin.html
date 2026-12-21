@@ -98,7 +98,14 @@
         <div class="panel-head">
           <div>
             <h2 class="panel-title">Upload Mod, XAPK, APK, ZIP or LUA</h2>
-            <p class="panel-sub">Select files to edit Name, Version, Category, Owner, YouTube Link, Description, and Cover Photo before streaming directly to DarkRed Native S3.</p>
+            <p class="panel-sub" id="upload-target-desc">Select files to edit Name, Version, Category, Owner, YouTube Link, Description, and Cover Photo before streaming directly to Cloud Storage.</p>
+          </div>
+          <div class="storage-target-wrap">
+            <span class="storage-target-label">Upload To</span>
+            <div class="segmented" role="tablist" aria-label="Active upload cloud storage">
+              <button type="button" id="target-terabox-btn" class="seg-btn" data-storage-target="TERABOX_CLOUD" role="tab" aria-selected="false">TeraBox Cloud</button>
+              <button type="button" id="target-s3-btn" class="seg-btn is-active" data-storage-target="DARKRED_DB_URL" role="tab" aria-selected="true">DarkRed S3</button>
+            </div>
           </div>
         </div>
 
@@ -155,28 +162,99 @@
         </div>
       </section>
 
-      <!-- DARKRED_DB_URL Panel -->
-      <section class="panel" aria-label="Database connection">
+      <!-- Cloud Storage Connections Panel (TeraBox + DarkRed Native S3) -->
+      <section class="panel" aria-label="Cloud storage connections">
         <div class="panel-head">
           <div>
             <h2 class="panel-title">Cloud Storage Connection</h2>
-            <p class="panel-sub">Required DARKRED_DB_URL Native S3 bucket &amp; Cloud DB (zero Render storage or RAM).</p>
+            <p class="panel-sub">Connect TeraBox Cloud (1 TB+) or DarkRed Native S3 (zero Render storage or RAM).</p>
+          </div>
+          <div class="segmented" role="tablist" aria-label="Cloud provider setup">
+            <button type="button" id="conn-tab-terabox" class="seg-btn is-active" data-conn-tab="terabox" role="tab" aria-selected="true">TeraBox</button>
+            <button type="button" id="conn-tab-darkred" class="seg-btn" data-conn-tab="darkred" role="tab" aria-selected="false">DarkRed S3</button>
           </div>
         </div>
 
-        <div id="db-status-text" class="db-state">Checking connection...</div>
+        <div class="cloud-status-stack">
+          <div id="tb-status-text" class="db-state" style="margin-bottom:6px;">TeraBox: Checking...</div>
+          <div id="db-status-text" class="db-state" style="margin-bottom:0;">DarkRed S3: Checking...</div>
+        </div>
 
-        <form id="connect-form">
-          <div class="field">
-            <label class="field-label" for="hosted-url">DARKRED_HOSTED_URL</label>
-            <input id="hosted-url" class="input mono" type="text" placeholder="https://example-darkred-host.onrender.com" />
+        <!-- TeraBox Connection Pane -->
+        <div id="conn-pane-terabox" class="conn-pane">
+          <div id="tb-quota-wrap" class="tb-quota-box" hidden>
+            <div class="tb-quota-top">
+              <span id="tb-account-label" class="tb-account-name">TeraBox</span>
+              <span id="tb-quota-text" class="mono tabular">0 B / 0 B</span>
+            </div>
+            <div class="progress-track" style="margin-bottom:10px;">
+              <div id="tb-quota-fill" class="progress-fill"></div>
+            </div>
+            <div class="tb-connected-actions">
+              <button type="button" id="tb-browse-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;flex:1 1 auto;">Browse Files</button>
+              <button type="button" id="tb-disconnect-btn" class="btn btn-danger" style="min-height:36px;padding:6px 12px;">Disconnect</button>
+            </div>
           </div>
-          <div class="field">
-            <label class="field-label" for="db-url">DARKRED_DB_URL</label>
-            <input id="db-url" class="input mono" type="password" autocomplete="off" placeholder="Enter DARKRED_DB_URL connection string" />
+
+          <div class="segmented tb-auth-tabs" role="tablist" aria-label="TeraBox sign-in method">
+            <button type="button" id="tb-mode-cookie-btn" class="seg-btn is-active" data-tb-auth-mode="cookie" role="tab" aria-selected="true">Session Cookie (ndus)</button>
+            <button type="button" id="tb-mode-oauth-btn" class="seg-btn" data-tb-auth-mode="oauth" role="tab" aria-selected="false">Open Platform OAuth</button>
           </div>
-          <button type="submit" id="connect-btn" class="btn btn-secondary" style="width:100%;">Connect Database</button>
-        </form>
+
+          <form id="tb-connect-form" novalidate>
+            <div class="form-grid-2">
+              <div class="field">
+                <label class="field-label" for="tb-domain">TeraBox Domain</label>
+                <select id="tb-domain" class="select">
+                  <option value="www.terabox.com">www.terabox.com</option>
+                  <option value="1024terabox.com">1024terabox.com</option>
+                  <option value="teraboxapp.com">teraboxapp.com</option>
+                  <option value="dm.terabox.com">dm.terabox.com</option>
+                </select>
+              </div>
+              <div class="field">
+                <label class="field-label" for="tb-folder">Vault Folder</label>
+                <input id="tb-folder" class="input mono" type="text" value="/DarkRedVault" placeholder="/DarkRedVault" />
+              </div>
+            </div>
+
+            <div id="tb-cookie-pane">
+              <div class="field">
+                <label class="field-label" for="tb-cookie">TeraBox Cookie (ndus)</label>
+                <input id="tb-cookie" class="input mono" type="password" autocomplete="off" placeholder="Paste ndus value or full Cookie header" />
+              </div>
+              <p class="tb-helper-note">Sign in on terabox.com, open DevTools (F12) -> Application -> Cookies, and copy the <span class="mono">ndus</span> value.</p>
+              <button type="submit" id="tb-connect-btn" class="btn btn-primary" style="width:100%;">Connect TeraBox</button>
+            </div>
+
+            <div id="tb-oauth-pane" hidden>
+              <div class="field">
+                <label class="field-label" for="tb-access-token">Access Token (Optional Direct Connect)</label>
+                <input id="tb-access-token" class="input mono" type="password" autocomplete="off" placeholder="Paste Open Platform access_token" />
+              </div>
+              <div class="tb-oauth-actions">
+                <button type="button" id="tb-connect-token-btn" class="btn btn-secondary">Connect Token</button>
+                <button type="button" id="tb-oauth-popup-btn" class="btn btn-primary">Authorize via OAuth</button>
+              </div>
+              <p class="tb-helper-note">OAuth Callback URL: <span id="tb-oauth-callback-url" class="mono"></span></p>
+            </div>
+          </form>
+        </div>
+
+        <!-- DarkRed Native S3 Connection Pane -->
+        <div id="conn-pane-darkred" class="conn-pane" hidden>
+          <form id="connect-form">
+            <div class="field">
+              <label class="field-label" for="hosted-url">DARKRED_HOSTED_URL</label>
+              <input id="hosted-url" class="input mono" type="text" placeholder="https://example-darkred-host.onrender.com" />
+            </div>
+            <div class="field">
+              <label class="field-label" for="db-url">DARKRED_DB_URL</label>
+              <input id="db-url" class="input mono" type="password" autocomplete="off" placeholder="Enter DARKRED_DB_URL connection string" />
+            </div>
+            <button type="submit" id="connect-btn" class="btn btn-secondary" style="width:100%;">Connect Database</button>
+          </form>
+        </div>
       </section>
     </div>
 
@@ -310,6 +388,26 @@
           <button type="submit" id="edit-save-btn" class="btn btn-primary">Save Changes</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Browse & Publish TeraBox Folder Modal -->
+  <div id="tb-browse-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="tb-browse-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="tb-browse-title" class="panel-title">TeraBox Cloud Folder</h2>
+          <p id="tb-browse-path" class="mod-cell-file">/DarkRedVault</p>
+        </div>
+        <div class="staged-top-actions">
+          <button type="button" id="tb-browse-up-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;">Up</button>
+          <button type="button" id="tb-browse-refresh-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;">Refresh</button>
+          <button type="button" id="tb-browse-close-btn" class="btn btn-ghost" style="min-height:36px;padding:6px 12px;">Close</button>
+        </div>
+      </div>
+
+      <div id="tb-browse-banner" class="banner" role="alert"></div>
+      <div id="tb-browse-list" class="tb-browse-list"></div>
     </div>
   </div>
 

@@ -31,9 +31,42 @@ const CLOUD_STATE_COLLECTION = 'vault_store_state';
 const CLOUD_STATE_KEY = 'primary_vault_state';
 const CLOUD_AUTH_COLLECTION = 'vault_store_auth';
 const CLOUD_AUTH_KEY = 'admin_auth_state';
+const TERABOX_CHUNK_SIZE = 4 * 1024 * 1024;
+const TERABOX_APP_ID = '250528';
+const TERABOX_DEFAULT_DOMAIN = 'www.terabox.com';
+const TERABOX_DEFAULT_FOLDER = '/DarkRedVault';
+const TERABOX_MANIFEST_NAME = '.darkred_vault_manifest.json';
+const TERABOX_DESKTOP_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
+let APP_URL = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
 let DARKRED_HOSTED_URL = (process.env.DARKRED_HOSTED_URL || '').trim().replace(/\/+$/, '');
 let DARKRED_DB_URL = (process.env.DARKRED_DB_URL || '').trim();
+
+const TERABOX_CLIENT_ID = (process.env.TERABOX_CLIENT_ID || '').trim();
+const TERABOX_CLIENT_SECRET = (process.env.TERABOX_CLIENT_SECRET || '').trim();
+const TERABOX_PRIVATE_SECRET = (process.env.TERABOX_PRIVATE_SECRET || '').trim();
+
+const ALLOWED_TERABOX_WEB_DOMAINS = new Set([
+  'www.terabox.com',
+  'terabox.com',
+  '1024terabox.com',
+  'www.1024terabox.com',
+  'teraboxapp.com',
+  'www.teraboxapp.com',
+  'dm.terabox.com',
+  'dubox.com',
+  'www.dubox.com',
+]);
+
+const ALLOWED_TERABOX_HOST_SUFFIXES = [
+  '.terabox.com',
+  '.1024terabox.com',
+  '.teraboxapp.com',
+  '.teraboxcdn.com',
+  '.baidupcs.com',
+  '.dubox.com',
+];
 
 const ALLOWED_YOUTUBE_HOSTS = new Set([
   'youtube.com',
@@ -84,10 +117,16 @@ const analyticsState = {
   downloads: {},
   remoteMeta: {},
   hiddenRemoteIds: [],
+  teraboxReleases: {},
 };
 
 let claimedAdminState = null;
 let adminSessionsState = [];
+let teraboxConfigState = null;
+let activeStorageProvider = 'DARKRED_DB_URL';
+
+const teraboxUploadSessions = new Map();
+const oauthPendingStates = globalThis.__tbOauthStates ?? (globalThis.__tbOauthStates = new Map());
 
 let visitIndex = buildTokenIndex(analyticsState.visits);
 const loveIndexes = new Map();
@@ -186,6 +225,10 @@ async function hydrateCloudState(force = false) {
         analyticsState.downloads = stateDoc.downloads && typeof stateDoc.downloads === 'object' ? stateDoc.downloads : {};
         analyticsState.remoteMeta = stateDoc.remoteMeta && typeof stateDoc.remoteMeta === 'object' ? stateDoc.remoteMeta : {};
         analyticsState.hiddenRemoteIds = Array.isArray(stateDoc.hiddenRemoteIds) ? stateDoc.hiddenRemoteIds : [];
+        analyticsState.teraboxReleases =
+          stateDoc.teraboxReleases && typeof stateDoc.teraboxReleases === 'object' && !Array.isArray(stateDoc.teraboxReleases)
+            ? stateDoc.teraboxReleases
+            : {};
         rebuildAnalyticsIndexes();
       }
 
@@ -207,6 +250,12 @@ async function hydrateCloudState(force = false) {
           for (const s of cloudSessions) mergedByHash.set(s.tokenHash, s);
           for (const s of adminSessionsState) mergedByHash.set(s.tokenHash, s);
           adminSessionsState = Array.from(mergedByHash.values()).slice(-50);
+        }
+        if (authDoc.teraboxConfig && typeof authDoc.teraboxConfig === 'object') {
+          teraboxConfigState = authDoc.teraboxConfig;
+        }
+        if (authDoc.activeStorageProvider === 'TERABOX_CLOUD' || authDoc.activeStorageProvider === 'DARKRED_DB_URL') {
+          activeStorageProvider = authDoc.activeStorageProvider;
         }
       }
 
@@ -234,12 +283,18 @@ function buildCloudStateSnapshot() {
     downloads: analyticsState.downloads,
     remoteMeta: analyticsState.remoteMeta,
     hiddenRemoteIds: analyticsState.hiddenRemoteIds,
+    teraboxReleases: analyticsState.teraboxReleases,
     updatedAt: new Date().toISOString(),
   };
 }
 
 function persistCloudStateNow() {
-  if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) return Promise.resolve(false);
+  if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) {
+    if (teraboxConfigState) {
+      scheduleTeraBoxManifestSync();
+    }
+    return Promise.resolve(false);
+  }
   if (analyticsFlushTimer) {
     clearTimeout(analyticsFlushTimer);
     analyticsFlushTimer = null;
@@ -257,7 +312,10 @@ function persistCloudStateNow() {
 }
 
 function scheduleAnalyticsSave() {
-  if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) return;
+  if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) {
+    if (teraboxConfigState) scheduleTeraBoxManifestSync();
+    return;
+  }
   if (analyticsFlushTimer) return;
   analyticsFlushTimer = setTimeout(() => {
     analyticsFlushTimer = null;
@@ -274,6 +332,8 @@ function persistCloudAuthNow() {
     stateKey: CLOUD_AUTH_KEY,
     claimedAdmin: claimedAdminState,
     sessions: adminSessionsState.slice(-50),
+    teraboxConfig: teraboxConfigState,
+    activeStorageProvider,
     updatedAt: new Date().toISOString(),
   };
   const job = cloudAuthSyncQueue
@@ -532,6 +592,9 @@ function sanitizeDimension(val) {
 function sanitizeCloudPhotoUrl(rawUrl) {
   const s = String(rawUrl || '').trim();
   if (!s) return '';
+  if (/^\/api\/terabox\/cover\/[a-zA-Z0-9_-]{1,64}$/.test(s)) {
+    return s;
+  }
   try {
     const parsed = new URL(s);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
@@ -612,6 +675,745 @@ async function validateExternalUrl(rawUrl) {
     throw new Error('Could not resolve remote host.');
   }
   return parsed.toString().replace(/\/+$/, '');
+}
+
+function isAllowedTeraBoxHost(hostname) {
+  const host = String(hostname || '').trim().toLowerCase();
+  if (!host) return false;
+  if (ALLOWED_TERABOX_WEB_DOMAINS.has(host)) return true;
+  return ALLOWED_TERABOX_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix) && host.length > suffix.length);
+}
+
+async function validateTeraBoxUrl(rawUrl) {
+  const safeStr = await validateExternalUrl(rawUrl);
+  const parsed = new URL(safeStr);
+  if (!isAllowedTeraBoxHost(parsed.hostname)) {
+    throw new Error('Blocked non-TeraBox remote host.');
+  }
+  return safeStr;
+}
+
+function normalizeTeraBoxDomain(rawDomain) {
+  const raw = String(rawDomain || '').trim();
+  if (!raw) return TERABOX_DEFAULT_DOMAIN;
+  let host = raw.toLowerCase();
+  if (host.includes('://')) {
+    try {
+      host = new URL(raw).hostname.toLowerCase();
+    } catch {
+      throw new Error('Invalid TeraBox domain.');
+    }
+  } else {
+    host = host.split('/')[0].split(':')[0].trim().toLowerCase();
+  }
+  if (!ALLOWED_TERABOX_WEB_DOMAINS.has(host)) {
+    throw new Error('Choose an official TeraBox domain (terabox.com, 1024terabox.com, teraboxapp.com).');
+  }
+  return host;
+}
+
+function normalizeTeraBoxFolder(rawFolder) {
+  let s = String(rawFolder || TERABOX_DEFAULT_FOLDER).trim().replace(/\\/g, '/');
+  if (!s) s = TERABOX_DEFAULT_FOLDER;
+  if (!s.startsWith('/')) s = '/' + s;
+  const parts = s.split('/').filter((seg) => seg && seg !== '.' && seg !== '..');
+  if (parts.length === 0) return TERABOX_DEFAULT_FOLDER;
+  return '/' + parts.map((seg) => seg.replace(/[<>:"|?*\x00-\x1f]/g, '_')).join('/').slice(0, 180);
+}
+
+function normalizeTeraBoxCookie(rawCookie) {
+  const clean = String(rawCookie || '').replace(/[\r\n]/g, '').trim();
+  if (!clean) throw new Error('Enter your TeraBox ndus cookie or cookie header.');
+  if (!clean.includes('=')) {
+    const val = clean.replace(/^["']|["']$/g, '').trim();
+    if (val.length < 8) throw new Error('Invalid TeraBox ndus cookie value.');
+    return `ndus=${val}`;
+  }
+  const hasNdus = /(?:^|;\s*)ndus=([^;\s]+)/i.test(clean);
+  if (!hasNdus) {
+    throw new Error('TeraBox cookie string must include the ndus=... token.');
+  }
+  return clean;
+}
+
+function sanitizeTeraBoxFileName(rawName) {
+  const base = path.basename(String(rawName || 'file.bin').trim() || 'file.bin');
+  const cleaned = base.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim();
+  return (cleaned || 'file.bin').slice(0, 180);
+}
+
+function getEffectiveTeraBoxConfig() {
+  if (teraboxConfigState && (teraboxConfigState.cookie || teraboxConfigState.accessToken)) {
+    return teraboxConfigState;
+  }
+  const envCookie = String(process.env.TERABOX_COOKIE || '').replace(/[\r\n]/g, '').trim();
+  const envToken = String(process.env.TERABOX_ACCESS_TOKEN || '').replace(/[\r\n]/g, '').trim();
+  if (!envCookie && !envToken) return null;
+  let domain = TERABOX_DEFAULT_DOMAIN;
+  try {
+    domain = normalizeTeraBoxDomain(process.env.TERABOX_DOMAIN || TERABOX_DEFAULT_DOMAIN);
+  } catch {
+    domain = TERABOX_DEFAULT_DOMAIN;
+  }
+  const folder = normalizeTeraBoxFolder(process.env.TERABOX_FOLDER || TERABOX_DEFAULT_FOLDER);
+  if (envToken) {
+    return {
+      mode: 'oauth',
+      domain,
+      folder,
+      accessToken: envToken,
+      apiDomain: `https://${domain}`,
+      uploadDomain: 'https://c-jp.terabox.com',
+      fromEnv: true,
+    };
+  }
+  try {
+    return {
+      mode: 'cookie',
+      domain,
+      folder,
+      cookie: normalizeTeraBoxCookie(envCookie),
+      apiDomain: `https://${domain}`,
+      uploadDomain: 'https://c-jp.terabox.com',
+      fromEnv: true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function getEffectiveStorageProvider() {
+  const tb = getEffectiveTeraBoxConfig();
+  const hasDb = Boolean(DARKRED_HOSTED_URL && DARKRED_DB_URL);
+  if (activeStorageProvider === 'TERABOX_CLOUD' && tb) return 'TERABOX_CLOUD';
+  if (activeStorageProvider === 'DARKRED_DB_URL' && hasDb) return 'DARKRED_DB_URL';
+  if (tb && !hasDb) return 'TERABOX_CLOUD';
+  return 'DARKRED_DB_URL';
+}
+
+function extractTeraBoxTokensFromHtml(html) {
+  const text = String(html || '');
+  let jsToken = '';
+  let bdstoken = '';
+  const jsPatterns = [
+    /window\.jsToken\s*=\s*['"]([A-Za-z0-9_-]{16,128})['"]/i,
+    /["']jsToken["']\s*:\s*["']([A-Za-z0-9_-]{16,128})["']/i,
+    /decodeURIComponent\(['"]fn%28%22([A-Fa-f0-9]{32,128})%22%29['"]\)/i,
+    /fn%28%22([A-Fa-f0-9]{32,128})%22%29/i,
+  ];
+  for (const re of jsPatterns) {
+    const m = text.match(re);
+    if (m && m[1]) {
+      jsToken = m[1];
+      break;
+    }
+  }
+  const bdsPatterns = [
+    /["']bdstoken["']\s*:\s*["']([A-Za-z0-9_-]{8,128})["']/i,
+    /bdstoken\s*=\s*['"]([A-Za-z0-9_-]{8,128})['"]/i,
+  ];
+  for (const re of bdsPatterns) {
+    const m = text.match(re);
+    if (m && m[1] && m[1] !== 'null') {
+      bdstoken = m[1];
+      break;
+    }
+  }
+  return { jsToken, bdstoken };
+}
+
+function teraBoxRequestHeaders(cfg, extra = {}) {
+  const domain = cfg?.domain || TERABOX_DEFAULT_DOMAIN;
+  const headers = {
+    'User-Agent': TERABOX_DESKTOP_UA,
+    Accept: 'application/json, text/plain, */*',
+    Referer: `https://${domain}/main`,
+    Origin: `https://${domain}`,
+    ...extra,
+  };
+  if (cfg?.mode !== 'oauth' && cfg?.cookie) {
+    headers.Cookie = cfg.cookie;
+  }
+  return headers;
+}
+
+async function teraBoxFetchJson(urlStr, cfg, options = {}) {
+  const safeUrl = await validateTeraBoxUrl(urlStr);
+  const res = await fetch(safeUrl, {
+    ...options,
+    headers: teraBoxRequestHeaders(cfg, options.headers || {}),
+    signal: options.signal || AbortSignal.timeout(options.timeoutMs || 15000),
+  });
+  const text = await res.text();
+  let json = {};
+  try {
+    json = JSON.parse(text || '{}');
+  } catch {
+    json = {};
+  }
+  return { status: res.status, ok: res.ok, json, rawText: text };
+}
+
+async function ensureTeraBoxFolderExists(cfg, folderPath) {
+  const cleanFolder = normalizeTeraBoxFolder(folderPath || cfg.folder);
+  const baseApi = cfg.apiDomain || `https://${cfg.domain || TERABOX_DEFAULT_DOMAIN}`;
+  const body = new URLSearchParams({
+    path: cleanFolder,
+    isdir: '1',
+    rtype: '1',
+  });
+  if (cfg.mode === 'oauth') {
+    const url = `${baseApi}/openapi/api/create?access_tokens=${encodeURIComponent(cfg.accessToken)}`;
+    await teraBoxFetchJson(url, cfg, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    }).catch(() => {});
+  } else {
+    const qp = new URLSearchParams({
+      isdir: '1',
+      rtype: '1',
+      app_id: TERABOX_APP_ID,
+      web: '1',
+      channel: 'chunlei',
+      clienttype: '0',
+    });
+    if (cfg.jsToken) qp.set('jsToken', cfg.jsToken);
+    if (cfg.bdstoken) qp.set('bdstoken', cfg.bdstoken);
+    await teraBoxFetchJson(`${baseApi}/api/create?${qp.toString()}`, cfg, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    }).catch(() => {});
+  }
+}
+
+async function locateTeraBoxUploadHost(cfg) {
+  const domain = cfg.domain || TERABOX_DEFAULT_DOMAIN;
+  const fallback = 'https://c-jp.terabox.com';
+  try {
+    const url =
+      cfg.mode === 'oauth'
+        ? `https://${domain}/rest/2.0/pcs/file?method=locateupload&app_id=${TERABOX_APP_ID}&access_tokens=${encodeURIComponent(cfg.accessToken)}`
+        : `https://${domain}/rest/2.0/pcs/file?method=locateupload&app_id=${TERABOX_APP_ID}&web=1`;
+    const { json } = await teraBoxFetchJson(url, cfg, { timeoutMs: 8000 });
+    const candidates = [];
+    if (typeof json.host === 'string' && json.host) candidates.push(json.host);
+    if (Array.isArray(json.servers)) {
+      for (const s of json.servers) {
+        if (s && typeof s.server === 'string') candidates.push(s.server);
+        else if (typeof s === 'string') candidates.push(s);
+      }
+    }
+    for (const raw of candidates) {
+      const candidateUrl = raw.startsWith('http') ? raw : `https://${raw}`;
+      try {
+        return await validateTeraBoxUrl(candidateUrl);
+      } catch {
+        // Try next candidate
+      }
+    }
+  } catch {
+    // Fallback to default official upload cluster
+  }
+  return fallback;
+}
+
+async function verifyTeraBoxCookieConnection({ domain, folder, cookie }) {
+  const safeDomain = normalizeTeraBoxDomain(domain);
+  const safeFolder = normalizeTeraBoxFolder(folder);
+  const safeCookie = normalizeTeraBoxCookie(cookie);
+  const cfg = {
+    mode: 'cookie',
+    domain: safeDomain,
+    folder: safeFolder,
+    cookie: safeCookie,
+    apiDomain: `https://${safeDomain}`,
+    uploadDomain: 'https://c-jp.terabox.com',
+  };
+
+  // 1. Fetch /main for jsToken and bdstoken (optional if endpoint doesn't require)
+  try {
+    const mainUrl = await validateTeraBoxUrl(`https://${safeDomain}/main`);
+    const mainRes = await fetch(mainUrl, {
+      headers: teraBoxRequestHeaders(cfg, { Accept: 'text/html,application/xhtml+xml' }),
+      signal: AbortSignal.timeout(12000),
+    });
+    const html = await mainRes.text();
+    const tokens = extractTeraBoxTokensFromHtml(html);
+    cfg.jsToken = tokens.jsToken;
+    cfg.bdstoken = tokens.bdstoken;
+  } catch {
+    // Continue to quota check
+  }
+
+  // 2. Verify authenticated session & storage quota
+  const quotaRes = await teraBoxFetchJson(
+    `https://${safeDomain}/api/quota?checkfree=1&app_id=${TERABOX_APP_ID}&web=1`,
+    cfg,
+    { timeoutMs: 12000 }
+  );
+  if (!quotaRes.ok || Number(quotaRes.json.errno) !== 0) {
+    throw new Error(
+      'TeraBox session cookie is invalid or expired. Sign in to TeraBox and copy a fresh ndus cookie.'
+    );
+  }
+
+  const total = Number(quotaRes.json.total) || 0;
+  const used = Number(quotaRes.json.used) || 0;
+  const free = Number(quotaRes.json.free) || Math.max(0, total - used);
+  cfg.quota = { total, used, free };
+
+  // 3. Optional account metadata
+  try {
+    const infoRes = await teraBoxFetchJson(
+      `https://${safeDomain}/api/home/info?app_id=${TERABOX_APP_ID}&web=1`,
+      cfg,
+      { timeoutMs: 8000 }
+    );
+    const data = infoRes.json?.data || infoRes.json || {};
+    cfg.accountLabel =
+      String(data.display_name || data.uname || data.terabox_name || '').trim() ||
+      (data.uk ? `UID ${data.uk}` : safeDomain);
+    cfg.uid = data.uk ? String(data.uk) : '';
+  } catch {
+    cfg.accountLabel = safeDomain;
+  }
+
+  // 4. Discover upload cluster & ensure target vault folder exists
+  cfg.uploadDomain = await locateTeraBoxUploadHost(cfg);
+  await ensureTeraBoxFolderExists(cfg, safeFolder);
+  await ensureTeraBoxFolderExists(cfg, `${safeFolder}/.covers`);
+  cfg.connectedAt = new Date().toISOString();
+  return cfg;
+}
+
+async function verifyTeraBoxOAuthConnection({ accessToken, refreshToken = '', expiresIn = 0, domain, folder }) {
+  const cleanToken = String(accessToken || '').replace(/[\r\n]/g, '').trim();
+  if (!cleanToken) throw new Error('TeraBox Open Platform access token is required.');
+  const safeDomain = normalizeTeraBoxDomain(domain || TERABOX_DEFAULT_DOMAIN);
+  const safeFolder = normalizeTeraBoxFolder(folder || TERABOX_DEFAULT_FOLDER);
+
+  let apiDomain = `https://${safeDomain}`;
+  let uploadDomain = 'https://c-jp.terabox.com';
+  let uid = '';
+
+  try {
+    const tokenInfoUrl = `https://${safeDomain}/oauth/tokeninfo?access_tokens=${encodeURIComponent(cleanToken)}`;
+    const infoRes = await teraBoxFetchJson(tokenInfoUrl, { mode: 'oauth', domain: safeDomain }, { timeoutMs: 10000 });
+    const d = infoRes.json?.data || infoRes.json || {};
+    if (d.api_domain) {
+      const candidateApi = String(d.api_domain).startsWith('http') ? d.api_domain : `https://${d.api_domain}`;
+      apiDomain = await validateTeraBoxUrl(candidateApi);
+    }
+    if (d.upload_domain) {
+      const candidateUp = String(d.upload_domain).startsWith('http') ? d.upload_domain : `https://${d.upload_domain}`;
+      uploadDomain = await validateTeraBoxUrl(candidateUp);
+    }
+    if (d.openid || d.uk) uid = String(d.openid || d.uk);
+  } catch {
+    // Fallback to selected domain
+  }
+
+  const cfg = {
+    mode: 'oauth',
+    domain: safeDomain,
+    folder: safeFolder,
+    accessToken: cleanToken,
+    refreshToken: String(refreshToken || '').trim(),
+    expiresAt: expiresIn ? Date.now() + Number(expiresIn) * 1000 : 0,
+    apiDomain,
+    uploadDomain,
+    uid,
+    accountLabel: uid ? `OAuth (${uid.slice(0, 12)})` : 'TeraBox Open Platform',
+  };
+
+  const quotaUrl = `${apiDomain}/openapi/api/quota?access_tokens=${encodeURIComponent(cleanToken)}`;
+  const quotaRes = await teraBoxFetchJson(quotaUrl, cfg, { timeoutMs: 12000 });
+  if (!quotaRes.ok || (quotaRes.json.errno !== undefined && Number(quotaRes.json.errno) !== 0)) {
+    throw new Error('TeraBox access token was rejected or expired.');
+  }
+
+  const total = Number(quotaRes.json.total) || 0;
+  const used = Number(quotaRes.json.used) || 0;
+  const free = Number(quotaRes.json.free) || Math.max(0, total - used);
+  cfg.quota = { total, used, free };
+
+  await ensureTeraBoxFolderExists(cfg, safeFolder);
+  await ensureTeraBoxFolderExists(cfg, `${safeFolder}/.covers`);
+  cfg.connectedAt = new Date().toISOString();
+  return cfg;
+}
+
+async function teraBoxPrecreate(cfg, { remotePath, sizeBytes, blockList }) {
+  const baseApi = cfg.apiDomain || `https://${cfg.domain || TERABOX_DEFAULT_DOMAIN}`;
+  const form = new URLSearchParams({
+    path: remotePath,
+    size: String(sizeBytes),
+    isdir: '0',
+    autoinit: '1',
+    block_list: JSON.stringify(blockList),
+    rtype: '1',
+  });
+
+  if (cfg.mode === 'oauth') {
+    const url = `${baseApi}/openapi/api/precreate?access_tokens=${encodeURIComponent(cfg.accessToken)}`;
+    return teraBoxFetchJson(url, cfg, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+      timeoutMs: 20000,
+    });
+  }
+
+  const qp = new URLSearchParams({
+    app_id: TERABOX_APP_ID,
+    web: '1',
+    channel: 'chunlei',
+    clienttype: '0',
+  });
+  if (cfg.jsToken) qp.set('jsToken', cfg.jsToken);
+  if (cfg.bdstoken) qp.set('bdstoken', cfg.bdstoken);
+  return teraBoxFetchJson(`${baseApi}/api/precreate?${qp.toString()}`, cfg, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: form.toString(),
+    timeoutMs: 20000,
+  });
+}
+
+async function teraBoxCreateFile(cfg, { remotePath, sizeBytes, uploadId = '', blockList }) {
+  const baseApi = cfg.apiDomain || `https://${cfg.domain || TERABOX_DEFAULT_DOMAIN}`;
+  const form = new URLSearchParams({
+    path: remotePath,
+    size: String(sizeBytes),
+    isdir: '0',
+    block_list: JSON.stringify(blockList),
+    rtype: '1',
+  });
+  if (uploadId) form.set('uploadid', uploadId);
+
+  if (cfg.mode === 'oauth') {
+    const url = `${baseApi}/openapi/api/create?access_tokens=${encodeURIComponent(cfg.accessToken)}`;
+    return teraBoxFetchJson(url, cfg, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+      timeoutMs: 20000,
+    });
+  }
+
+  const qp = new URLSearchParams({
+    isdir: '0',
+    rtype: '1',
+    app_id: TERABOX_APP_ID,
+    web: '1',
+    channel: 'chunlei',
+    clienttype: '0',
+  });
+  if (cfg.jsToken) qp.set('jsToken', cfg.jsToken);
+  if (cfg.bdstoken) qp.set('bdstoken', cfg.bdstoken);
+  return teraBoxFetchJson(`${baseApi}/api/create?${qp.toString()}`, cfg, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: form.toString(),
+    timeoutMs: 20000,
+  });
+}
+
+async function teraBoxListDirectory(cfg, dirPath) {
+  const cleanDir = normalizeTeraBoxFolder(dirPath || cfg.folder);
+  const baseApi = cfg.apiDomain || `https://${cfg.domain || TERABOX_DEFAULT_DOMAIN}`;
+  if (cfg.mode === 'oauth') {
+    const qp = new URLSearchParams({
+      access_tokens: cfg.accessToken,
+      dir: cleanDir,
+      order: 'time',
+      desc: '1',
+      start: '0',
+      limit: '200',
+    });
+    return teraBoxFetchJson(`${baseApi}/openapi/api/list?${qp.toString()}`, cfg, { timeoutMs: 15000 });
+  }
+  const qp = new URLSearchParams({
+    dir: cleanDir,
+    order: 'time',
+    desc: '1',
+    num: '200',
+    page: '1',
+    web: '1',
+    app_id: TERABOX_APP_ID,
+    channel: 'chunlei',
+    clienttype: '0',
+  });
+  if (cfg.jsToken) qp.set('jsToken', cfg.jsToken);
+  return teraBoxFetchJson(`${baseApi}/api/list?${qp.toString()}`, cfg, { timeoutMs: 15000 });
+}
+
+async function resolveTeraBoxDlink(cfg, fsId, remotePath) {
+  const baseApi = cfg.apiDomain || `https://${cfg.domain || TERABOX_DEFAULT_DOMAIN}`;
+  const numericFsId = Number(fsId);
+  const fsidsParam = JSON.stringify([Number.isSafeInteger(numericFsId) && numericFsId > 0 ? numericFsId : String(fsId)]);
+
+  let url;
+  if (cfg.mode === 'oauth') {
+    const qp = new URLSearchParams({
+      access_tokens: cfg.accessToken,
+      fsids: fsidsParam,
+      dlink: '1',
+    });
+    if (remotePath) qp.set('target', JSON.stringify([remotePath]));
+    url = `${baseApi}/openapi/api/filemetas?${qp.toString()}`;
+  } else {
+    const qp = new URLSearchParams({
+      app_id: TERABOX_APP_ID,
+      web: '1',
+      channel: 'chunlei',
+      clienttype: '0',
+      dlink: '1',
+      fsids: fsidsParam,
+    });
+    if (cfg.jsToken) qp.set('jsToken', cfg.jsToken);
+    url = `${baseApi}/api/filemetas?${qp.toString()}`;
+  }
+
+  const { json } = await teraBoxFetchJson(url, cfg, { timeoutMs: 15000 });
+  const list = Array.isArray(json.list) ? json.list : Array.isArray(json.info) ? json.info : [];
+  const item = list.find((entry) => entry && (entry.dlink || entry.fs_id)) || list[0];
+  let dlink = item && item.dlink ? String(item.dlink).trim() : '';
+  if (!dlink) {
+    throw new Error(json.errmsg || 'TeraBox did not return a download link for this file.');
+  }
+  if (cfg.mode === 'oauth' && !dlink.includes('access_tokens=')) {
+    dlink += (dlink.includes('?') ? '&' : '?') + 'access_tokens=' + encodeURIComponent(cfg.accessToken);
+  }
+  return validateTeraBoxUrl(dlink);
+}
+
+function buildContentDisposition(fileName, inline = false) {
+  const safeName = sanitizeTeraBoxFileName(fileName).replace(/"/g, '_');
+  const encoded = encodeURIComponent(sanitizeTeraBoxFileName(fileName));
+  const mode = inline ? 'inline' : 'attachment';
+  return `${mode}; filename="${safeName}"; filename*=UTF-8''${encoded}`;
+}
+
+async function streamTeraBoxDownloadToClient(req, res, dlinkUrl, cfg, downloadFileName, { inlineImage = false } = {}) {
+  let currentUrl = await validateTeraBoxUrl(dlinkUrl);
+  const clientRange = String(req.headers.range || '').trim();
+
+  for (let hop = 0; hop < 6; hop += 1) {
+    const parsed = new URL(currentUrl);
+    const transport = parsed.protocol === 'https:' ? https : http;
+    const reqHeaders = teraBoxRequestHeaders(cfg, {
+      Accept: inlineImage ? 'image/*,*/*;q=0.8' : '*/*',
+    });
+    if (clientRange) reqHeaders.Range = clientRange;
+
+    const outcome = await new Promise((resolve, reject) => {
+      let finished = false;
+      const upReq = transport.request(
+        {
+          protocol: parsed.protocol,
+          hostname: parsed.hostname,
+          port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+          path: parsed.pathname + parsed.search,
+          method: 'GET',
+          headers: reqHeaders,
+        },
+        (upRes) => {
+          const code = upRes.statusCode || 502;
+          const loc = upRes.headers.location;
+          if ([301, 302, 303, 307, 308].includes(code) && loc) {
+            upRes.resume();
+            let nextCandidate = loc;
+            try {
+              nextCandidate = new URL(loc, currentUrl).toString();
+            } catch {
+              reject(new Error('Invalid redirect from TeraBox CDN.'));
+              return;
+            }
+            finished = true;
+            resolve({ redirect: nextCandidate });
+            return;
+          }
+
+          if (code >= 400) {
+            upRes.resume();
+            finished = true;
+            reject(new Error(`TeraBox CDN returned HTTP ${code}`));
+            return;
+          }
+
+          res.status(code);
+          const upstreamType = String(upRes.headers['content-type'] || '');
+          if (inlineImage && /^image\//i.test(upstreamType)) {
+            res.setHeader('Content-Type', upstreamType);
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+          } else {
+            res.setHeader('Content-Type', inlineImage ? 'image/jpeg' : 'application/octet-stream');
+          }
+          if (upRes.headers['content-length']) {
+            res.setHeader('Content-Length', upRes.headers['content-length']);
+          }
+          if (upRes.headers['content-range']) {
+            res.setHeader('Content-Range', upRes.headers['content-range']);
+          }
+          if (upRes.headers['accept-ranges']) {
+            res.setHeader('Accept-Ranges', upRes.headers['accept-ranges']);
+          }
+          res.setHeader('Content-Disposition', buildContentDisposition(downloadFileName, inlineImage));
+
+          const onClose = () => {
+            if (!res.writableEnded) {
+              upReq.destroy();
+              upRes.destroy();
+            }
+          };
+          res.on('close', onClose);
+          upRes.on('error', () => {
+            res.off('close', onClose);
+            if (!res.headersSent) res.status(502).end('Stream error');
+            else res.end();
+          });
+          upRes.on('end', () => {
+            res.off('close', onClose);
+            finished = true;
+            resolve({ streamed: true });
+          });
+
+          upRes.pipe(res);
+        }
+      );
+
+      upReq.setTimeout(30000, () => {
+        if (!finished) {
+          upReq.destroy(new Error('TeraBox download connection timed out.'));
+        }
+      });
+      upReq.on('error', (err) => {
+        if (!finished) reject(err);
+      });
+      upReq.end();
+    });
+
+    if (outcome.streamed) return;
+    if (outcome.redirect) {
+      currentUrl = await validateTeraBoxUrl(outcome.redirect);
+      continue;
+    }
+  }
+  throw new Error('Too many redirects from TeraBox download servers.');
+}
+
+let teraBoxManifestTimer = null;
+function scheduleTeraBoxManifestSync() {
+  const cfg = getEffectiveTeraBoxConfig();
+  if (!cfg || (DARKRED_HOSTED_URL && DARKRED_DB_URL)) return;
+  if (teraBoxManifestTimer) return;
+  teraBoxManifestTimer = setTimeout(() => {
+    teraBoxManifestTimer = null;
+    void saveTeraBoxManifest(cfg).catch(() => {});
+  }, 600);
+  if (typeof teraBoxManifestTimer.unref === 'function') {
+    teraBoxManifestTimer.unref();
+  }
+}
+
+async function saveTeraBoxManifest(cfg) {
+  if (!cfg) return false;
+  const manifestPath = `${normalizeTeraBoxFolder(cfg.folder)}/${TERABOX_MANIFEST_NAME}`;
+  const payload = Buffer.from(
+    JSON.stringify({
+      teraboxReleases: analyticsState.teraboxReleases,
+      hiddenRemoteIds: analyticsState.hiddenRemoteIds,
+      visits: analyticsState.visits,
+      loves: analyticsState.loves,
+      downloads: analyticsState.downloads,
+      updatedAt: new Date().toISOString(),
+    }),
+    'utf8'
+  );
+  const md5Hex = crypto.createHash('md5').update(payload).digest('hex');
+  const pre = await teraBoxPrecreate(cfg, {
+    remotePath: manifestPath,
+    sizeBytes: payload.length,
+    blockList: [md5Hex],
+  });
+  if (Number(pre.json.errno) !== 0 && Number(pre.json.return_type) !== 2) return false;
+  if (Number(pre.json.return_type) === 2) {
+    await teraBoxCreateFile(cfg, { remotePath: manifestPath, sizeBytes: payload.length, blockList: [md5Hex] });
+    return true;
+  }
+  const uploadId = String(pre.json.uploadid || '');
+  if (!uploadId) return false;
+  const upBase = await validateTeraBoxUrl(cfg.uploadDomain || 'https://c-jp.terabox.com');
+  const boundary = '----DarkRedTBManifest' + crypto.randomBytes(6).toString('hex');
+  const head = Buffer.from(
+    `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${TERABOX_MANIFEST_NAME}"\r\nContent-Type: application/json\r\n\r\n`
+  );
+  const tail = Buffer.from(`\r\n--${boundary}--\r\n`);
+  const bodyBuf = Buffer.concat([head, payload, tail]);
+  const qp = new URLSearchParams({
+    method: 'upload',
+    app_id: TERABOX_APP_ID,
+    type: 'tmpfile',
+    path: manifestPath,
+    uploadid: uploadId,
+    partseq: '0',
+  });
+  if (cfg.mode === 'oauth') {
+    qp.set('access_tokens', cfg.accessToken);
+  } else {
+    qp.set('web', '1');
+    qp.set('channel', 'chunlei');
+    qp.set('clienttype', '0');
+  }
+  await teraBoxFetchJson(`${upBase}/rest/2.0/pcs/superfile2?${qp.toString()}`, cfg, {
+    method: 'POST',
+    headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+    body: bodyBuf,
+  });
+  await teraBoxCreateFile(cfg, {
+    remotePath: manifestPath,
+    sizeBytes: payload.length,
+    uploadId,
+    blockList: [md5Hex],
+  });
+  return true;
+}
+
+async function loadTeraBoxManifestIfStandalone() {
+  if (DARKRED_HOSTED_URL && DARKRED_DB_URL) return false;
+  const cfg = getEffectiveTeraBoxConfig();
+  if (!cfg) return false;
+  try {
+    const listRes = await teraBoxListDirectory(cfg, cfg.folder);
+    const list = Array.isArray(listRes.json.list) ? listRes.json.list : [];
+    const manifestItem = list.find((it) => it && String(it.server_filename || '') === TERABOX_MANIFEST_NAME);
+    if (!manifestItem || !manifestItem.fs_id) return false;
+    const dlink = await resolveTeraBoxDlink(cfg, String(manifestItem.fs_id), manifestItem.path);
+    const dlRes = await fetch(dlink, {
+      headers: teraBoxRequestHeaders(cfg),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!dlRes.ok) return false;
+    const data = await dlRes.json();
+    if (data && typeof data === 'object') {
+      if (data.teraboxReleases && typeof data.teraboxReleases === 'object') {
+        analyticsState.teraboxReleases = { ...data.teraboxReleases, ...analyticsState.teraboxReleases };
+      }
+      if (Array.isArray(data.visits) && analyticsState.visits.length === 0) analyticsState.visits = data.visits;
+      if (data.loves && typeof data.loves === 'object') analyticsState.loves = { ...data.loves, ...analyticsState.loves };
+      if (data.downloads && typeof data.downloads === 'object') {
+        analyticsState.downloads = { ...data.downloads, ...analyticsState.downloads };
+      }
+      rebuildAnalyticsIndexes();
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
 }
 
 function isSafeHref(urlStr) {
@@ -958,40 +1760,47 @@ function buildReleaseFilesList({
 }) {
   const files = [];
   if (!primaryRemoved && primaryFile) {
+    const primaryStorage = primaryFile.storage === 'TERABOX_CLOUD' ? 'TERABOX_CLOUD' : 'DARKRED_DB_URL';
     const entry = {
       id: 'primary',
       originalName: String(primaryFile.originalName || modId),
       label: cleanFileLabel(primaryFile.label),
       sizeBytes: Number(primaryFile.sizeBytes) || 0,
-      storage: 'DARKRED_DB_URL',
+      storage: primaryStorage,
       downloadUrl: '/download/' + encodeURIComponent(modId) + '/primary',
       uploadedAt: primaryFile.uploadedAt || '',
     };
     if (includeAdminFields) {
-      entry.sha256 = primaryFile.sha256 || '';
+      entry.sha256 = primaryFile.sha256 || primaryFile.md5 || '';
       if (primaryFile.remoteId) entry.remoteId = primaryFile.remoteId;
+      if (primaryFile.fsId) entry.fsId = String(primaryFile.fsId);
+      if (primaryFile.remotePath) entry.remotePath = String(primaryFile.remotePath);
     }
     files.push(entry);
   }
 
   const rawAtts = Array.isArray(attachments) ? attachments : [];
   for (const att of rawAtts) {
-    if (!att || typeof att !== 'object' || !att.id || !att.remoteId) continue;
+    if (!att || typeof att !== 'object' || !att.id) continue;
+    const isTeraBoxAtt = att.storage === 'TERABOX_CLOUD' || Boolean(att.fsId);
+    if (!isTeraBoxAtt && !att.remoteId) continue;
     const attId = String(att.id);
-    const remoteObj = remoteById ? remoteById.get(String(att.remoteId)) : null;
+    const remoteObj = !isTeraBoxAtt && remoteById && att.remoteId ? remoteById.get(String(att.remoteId)) : null;
     const sizeBytes = Number(att.sizeBytes) || Number(remoteObj?.sizeBytes) || 0;
     const entry = {
       id: attId,
       originalName: String(att.originalName || remoteObj?.originalName || attId),
       label: cleanFileLabel(att.label),
       sizeBytes,
-      storage: 'DARKRED_DB_URL',
+      storage: isTeraBoxAtt ? 'TERABOX_CLOUD' : 'DARKRED_DB_URL',
       downloadUrl: '/download/' + encodeURIComponent(modId) + '/' + encodeURIComponent(attId),
       uploadedAt: att.uploadedAt || remoteObj?.uploadedAt || '',
     };
     if (includeAdminFields) {
-      entry.sha256 = att.sha256 || remoteObj?.etagSha256 || '';
-      entry.remoteId = String(att.remoteId);
+      entry.sha256 = att.sha256 || att.md5 || remoteObj?.etagSha256 || '';
+      if (att.remoteId) entry.remoteId = String(att.remoteId);
+      if (att.fsId) entry.fsId = String(att.fsId);
+      if (att.remotePath) entry.remotePath = String(att.remotePath);
     }
     files.push(entry);
   }
@@ -1002,6 +1811,9 @@ function buildReleaseFilesList({
 async function getMergedMods(deviceTokens, includeAdminFields = false) {
   await hydrateCloudState(false);
   const analytics = loadAnalytics();
+  if (!(DARKRED_HOSTED_URL && DARKRED_DB_URL) && Object.keys(analytics.teraboxReleases || {}).length === 0) {
+    await loadTeraBoxManifestIfStandalone();
+  }
   const hidden = new Set(analytics.hiddenRemoteIds);
   const remoteRaw = await fetchRemoteObjects();
   const remoteById = new Map();
@@ -1023,7 +1835,7 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
       const safeVideo = cleanYouTubeUrl(overlay.videoUrl);
       const cover = getCoverInfo(overlay.photoUrl, overlay.photoWidth, overlay.photoHeight);
       const validAtts = Array.isArray(overlay.attachments)
-        ? overlay.attachments.filter((a) => a && a.id && a.remoteId)
+        ? overlay.attachments.filter((a) => a && a.id && (a.remoteId || a.fsId))
         : [];
       const files = buildReleaseFilesList({
         modId,
@@ -1076,10 +1888,82 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
       return baseRecord;
     });
 
-  remoteMods.sort((a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime());
+  const tbMap = analytics.teraboxReleases && typeof analytics.teraboxReleases === 'object'
+    ? analytics.teraboxReleases
+    : {};
+  const teraboxMods = Object.entries(tbMap)
+    .filter(([modId, rel]) => rel && typeof rel === 'object' && !hidden.has(String(modId)))
+    .map(([modId, rel]) => {
+      const loveList = Array.isArray(analytics.loves[modId]) ? analytics.loves[modId] : [];
+      const dlList = Array.isArray(analytics.downloads[modId]) ? analytics.downloads[modId] : [];
+      const safeVideo = cleanYouTubeUrl(rel.videoUrl);
+      const cover = getCoverInfo(rel.photoUrl, rel.photoWidth, rel.photoHeight);
+      const validAtts = Array.isArray(rel.attachments)
+        ? rel.attachments.filter((a) => a && a.id && (a.fsId || a.remoteId))
+        : [];
+      const files = buildReleaseFilesList({
+        modId,
+        primaryRemoved: Boolean(rel.primaryRemoved) && validAtts.length > 0,
+        primaryFile: {
+          originalName: String(rel.originalName || modId),
+          label: rel.primaryLabel || '',
+          sizeBytes: Number(rel.sizeBytes) || 0,
+          storage: 'TERABOX_CLOUD',
+          fsId: String(rel.fsId || ''),
+          remotePath: String(rel.remotePath || ''),
+          md5: String(rel.md5 || ''),
+          uploadedAt: rel.uploadedAt || new Date().toISOString(),
+        },
+        attachments: validAtts,
+        remoteById,
+        includeAdminFields,
+      });
+      const totalSizeBytes = files.reduce((sum, f) => sum + (Number(f.sizeBytes) || 0), 0);
+      const leadFile = files[0];
+      const baseRecord = {
+        id: modId,
+        title: cleanDisplayTitle(rel.title, leadFile ? leadFile.originalName : rel.originalName),
+        originalName: leadFile ? leadFile.originalName : String(rel.originalName || modId),
+        category: detectCategory(rel.originalName, rel.category),
+        version: cleanVersion(rel.version),
+        description: cleanDescription(rel.description),
+        owner: cleanOwner(rel.owner),
+        videoUrl: safeVideo.valid ? safeVideo.url : '',
+        photoUrl: cover.url,
+        photoWidth: cover.width,
+        photoHeight: cover.height,
+        sizeBytes: totalSizeBytes || Number(rel.sizeBytes) || 0,
+        totalSizeBytes: totalSizeBytes || Number(rel.sizeBytes) || 0,
+        fileCount: files.length,
+        files,
+        uploadedAt: rel.uploadedAt || new Date().toISOString(),
+        storage: 'TERABOX_CLOUD',
+        loveCount: loveList.length,
+        downloadCount: dlList.length,
+        lovedByDevice: listMatchesDevice(loveList, deviceTokens, loveIndexes.get(modId)),
+        downloadedByDevice: listMatchesDevice(dlList, deviceTokens, downloadIndexes.get(modId)),
+        shareUrl: '/share/' + encodeURIComponent(modId),
+        downloadUrl: leadFile ? leadFile.downloadUrl : '/download/' + encodeURIComponent(modId),
+      };
+      if (includeAdminFields) {
+        baseRecord.fsId = String(rel.fsId || '');
+        baseRecord.remotePath = String(rel.remotePath || '');
+        baseRecord.sha256 = String(rel.md5 || '');
+      }
+      return baseRecord;
+    });
+
+  const combined = [...remoteMods, ...teraboxMods];
+  combined.sort((a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime());
   knownVisibleModIds.clear();
-  for (const m of remoteMods) knownVisibleModIds.add(m.id);
-  return { merged: remoteMods, analytics, localCount: 0, remoteCount: remoteMods.length };
+  for (const m of combined) knownVisibleModIds.add(m.id);
+  return {
+    merged: combined,
+    analytics,
+    localCount: 0,
+    remoteCount: remoteMods.length,
+    teraboxCount: teraboxMods.length,
+  };
 }
 
 function buildSummary(mods, analytics) {
@@ -1303,20 +2187,92 @@ async function handleDownloadRequest(req, res) {
       return res.status(404).send('File not found.');
     }
 
+    const tbRel =
+      analytics.teraboxReleases && typeof analytics.teraboxReleases === 'object'
+        ? analytics.teraboxReleases[modId]
+        : null;
+
+    if (tbRel && typeof tbRel === 'object') {
+      const attachments = Array.isArray(tbRel.attachments)
+        ? tbRel.attachments.filter((a) => a && a.id && (a.fsId || a.remoteId))
+        : [];
+      const primaryActive = !(Boolean(tbRel.primaryRemoved) && attachments.length > 0);
+      let chosenFile = null;
+
+      if (requestedFileId && requestedFileId !== 'primary') {
+        chosenFile = attachments.find((a) => String(a.id) === requestedFileId) || null;
+      } else if (!requestedFileId && !primaryActive && attachments[0]) {
+        chosenFile = attachments[0];
+      } else if ((!requestedFileId || requestedFileId === 'primary') && primaryActive) {
+        chosenFile = {
+          storage: 'TERABOX_CLOUD',
+          fsId: tbRel.fsId,
+          remotePath: tbRel.remotePath,
+          originalName: tbRel.originalName || modId,
+        };
+      }
+
+      if (!chosenFile) {
+        return res.status(404).send('File not found.');
+      }
+
+      if (chosenFile.storage === 'TERABOX_CLOUD' || chosenFile.fsId) {
+        const cfg = getEffectiveTeraBoxConfig();
+        if (!cfg) {
+          return res.status(503).send('TeraBox Cloud Storage is not connected.');
+        }
+        const dlink = await resolveTeraBoxDlink(cfg, chosenFile.fsId, chosenFile.remotePath);
+        recordReleaseDownload(modId, deviceTokens);
+        await streamTeraBoxDownloadToClient(req, res, dlink, cfg, chosenFile.originalName || 'download.bin');
+        return undefined;
+      }
+
+      const remoteRaw = await fetchRemoteObjects();
+      const remoteItem = remoteRaw.find((o) => o && String(o.id) === String(chosenFile.remoteId));
+      if (!remoteItem || isCoverStorageObject(remoteItem)) {
+        return res.status(404).send('File not found.');
+      }
+      const remoteDownloadPath = remoteItem.fullPublicUrl || remoteItem.presignedUrl || remoteItem.publicUrl || '';
+      const rawUrl = remoteDownloadPath.startsWith('http')
+        ? remoteDownloadPath
+        : remoteItem._safeBase + remoteDownloadPath;
+      if (!isSafeHref(rawUrl)) {
+        return res.status(400).send('Invalid remote download link.');
+      }
+      recordReleaseDownload(modId, deviceTokens);
+      return res.redirect(302, rawUrl);
+    }
+
     const overlay = analytics.remoteMeta[modId] || {};
     const attachments = Array.isArray(overlay.attachments)
-      ? overlay.attachments.filter((a) => a && a.id && a.remoteId)
+      ? overlay.attachments.filter((a) => a && a.id && (a.remoteId || a.fsId))
       : [];
     const primaryActive = !(Boolean(overlay.primaryRemoved) && attachments.length > 0);
 
+    let targetAtt = null;
     let targetRemoteId = '';
     if (requestedFileId && requestedFileId !== 'primary') {
       const att = attachments.find((a) => String(a.id) === requestedFileId);
-      if (att && att.remoteId) targetRemoteId = String(att.remoteId);
-    } else if (!requestedFileId && !primaryActive && attachments[0]?.remoteId) {
-      targetRemoteId = String(attachments[0].remoteId);
+      if (att) {
+        targetAtt = att;
+        targetRemoteId = String(att.remoteId || '');
+      }
+    } else if (!requestedFileId && !primaryActive && attachments[0]) {
+      targetAtt = attachments[0];
+      targetRemoteId = String(attachments[0].remoteId || '');
     } else if ((!requestedFileId || requestedFileId === 'primary') && primaryActive) {
       targetRemoteId = modId;
+    }
+
+    if (targetAtt && (targetAtt.storage === 'TERABOX_CLOUD' || targetAtt.fsId)) {
+      const cfg = getEffectiveTeraBoxConfig();
+      if (!cfg) {
+        return res.status(503).send('TeraBox Cloud Storage is not connected.');
+      }
+      const dlink = await resolveTeraBoxDlink(cfg, targetAtt.fsId, targetAtt.remotePath);
+      recordReleaseDownload(modId, deviceTokens);
+      await streamTeraBoxDownloadToClient(req, res, dlink, cfg, targetAtt.originalName || 'download.bin');
+      return undefined;
     }
 
     if (!targetRemoteId) {
@@ -1338,7 +2294,10 @@ async function handleDownloadRequest(req, res) {
     recordReleaseDownload(modId, deviceTokens);
     return res.redirect(302, rawUrl);
   } catch {
-    return res.status(500).send('Download error.');
+    if (!res.headersSent) {
+      return res.status(500).send('Download error.');
+    }
+    return undefined;
   }
 }
 
@@ -1585,24 +2544,57 @@ app.post('/api/admin/logout', async (req, res) => {
 // Protected Admin Routes
 // ========================
 
+function buildSafeTeraBoxSummary() {
+  const cfg = getEffectiveTeraBoxConfig();
+  const oauthConfigured = Boolean(TERABOX_CLIENT_ID && TERABOX_CLIENT_SECRET && TERABOX_PRIVATE_SECRET);
+  if (!cfg) {
+    return {
+      connected: false,
+      mode: '',
+      domain: TERABOX_DEFAULT_DOMAIN,
+      folder: TERABOX_DEFAULT_FOLDER,
+      accountLabel: '',
+      quota: null,
+      connectedAt: '',
+      fromEnv: false,
+      oauthConfigured,
+    };
+  }
+  return {
+    connected: true,
+    mode: cfg.mode || 'cookie',
+    domain: cfg.domain || TERABOX_DEFAULT_DOMAIN,
+    folder: cfg.folder || TERABOX_DEFAULT_FOLDER,
+    accountLabel: cfg.accountLabel || cfg.domain || TERABOX_DEFAULT_DOMAIN,
+    quota: cfg.quota || null,
+    connectedAt: cfg.connectedAt || '',
+    fromEnv: Boolean(cfg.fromEnv),
+    oauthConfigured,
+  };
+}
+
 app.get('/api/admin/stats', requireAdmin, async (_req, res) => {
   try {
-    const [{ merged, analytics, localCount, remoteCount }, remote] = await Promise.all([
+    const [{ merged, analytics, localCount, remoteCount, teraboxCount }, remote] = await Promise.all([
       getMergedMods(null, true),
       checkRemoteConnection(),
     ]);
     const summary = buildSummary(merged, analytics);
+    const activeProvider = getEffectiveStorageProvider();
     return res.json({
       ok: true,
       siteName: SITE_NAME,
-      storageMode: 'DARKRED_NATIVE_S3_ONLY',
+      storageMode: activeProvider === 'TERABOX_CLOUD' ? 'TERABOX_CLOUD' : 'DARKRED_NATIVE_S3_ONLY',
+      activeStorageProvider: activeProvider,
       summary,
       localCount,
       remoteCount,
+      teraboxCount,
       hostedUrl: DARKRED_HOSTED_URL,
       hasDbUrl: Boolean(DARKRED_DB_URL),
       authMode: getAuthModeInfo().mode,
       remote,
+      terabox: buildSafeTeraBoxSummary(),
     });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to load admin statistics.' });
@@ -1624,18 +2616,29 @@ app.get('/api/admin/mods', requireAdmin, async (_req, res) => {
 
 app.post('/api/admin/releases', requireAdmin, async (req, res) => {
   try {
-    if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) {
+    await hydrateCloudState(false);
+
+    const requestedStorage = String(req.body?.storage || getEffectiveStorageProvider()).trim().toUpperCase();
+    const isTeraBoxRelease = requestedStorage === 'TERABOX_CLOUD';
+
+    if (isTeraBoxRelease) {
+      if (!getEffectiveTeraBoxConfig()) {
+        return res.status(503).json({
+          ok: false,
+          error: 'TeraBox Cloud Storage is not connected.',
+        });
+      }
+    } else if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) {
       return res.status(503).json({
         ok: false,
         error: 'DarkRed Cloud Native S3 (DARKRED_DB_URL) is not connected. Local Render storage is disabled.',
       });
     }
-    await hydrateCloudState(false);
 
     const primaryRemoteId = String(req.body?.primaryRemoteId || '').trim();
     const originalName = path.basename(String(req.body?.originalName || '').trim() || 'file.bin');
     if (!primaryRemoteId) {
-      return res.status(400).json({ ok: false, error: 'Missing primary Native S3 file ID.' });
+      return res.status(400).json({ ok: false, error: 'Missing primary cloud file ID.' });
     }
 
     const rawVideo = typeof req.body?.videoUrl === 'string' ? req.body.videoUrl : '';
@@ -1660,19 +2663,26 @@ app.post('/api/admin/releases', requireAdmin, async (req, res) => {
 
     for (const rawAtt of rawAtts) {
       if (!rawAtt || typeof rawAtt !== 'object') continue;
-      const childId = String(rawAtt.remoteId || rawAtt.id || '').trim();
+      const attStorage = rawAtt.storage === 'TERABOX_CLOUD' || rawAtt.fsId ? 'TERABOX_CLOUD' : 'DARKRED_DB_URL';
+      const childId = String(rawAtt.remoteId || rawAtt.id || (rawAtt.fsId ? 'tb-' + rawAtt.fsId : '')).trim();
       if (!childId || childId === primaryRemoteId) continue;
       const attId = 'att-' + Date.now() + '-' + crypto.randomBytes(4).toString('hex');
-      attachments.push({
+      const attObj = {
         id: attId,
         originalName: path.basename(String(rawAtt.originalName || 'file.bin').trim() || 'file.bin'),
         label: cleanFileLabel(rawAtt.label),
         sizeBytes: Math.max(0, Number(rawAtt.sizeBytes) || 0),
-        storage: 'DARKRED_DB_URL',
+        storage: attStorage,
         remoteId: childId,
-        sha256: String(rawAtt.sha256 || '').trim().slice(0, 128),
+        sha256: String(rawAtt.sha256 || rawAtt.md5 || '').trim().slice(0, 128),
         uploadedAt: String(rawAtt.uploadedAt || nowIso),
-      });
+      };
+      if (attStorage === 'TERABOX_CLOUD') {
+        attObj.fsId = String(rawAtt.fsId || childId.replace(/^tb-/, '')).trim();
+        attObj.remotePath = String(rawAtt.remotePath || '').trim();
+        attObj.md5 = String(rawAtt.md5 || rawAtt.sha256 || '').trim().slice(0, 128);
+      }
+      attachments.push(attObj);
       childRemoteIds.push(childId);
     }
 
@@ -1685,20 +2695,49 @@ app.post('/api/admin/releases', requireAdmin, async (req, res) => {
     }
 
     const category = rawCategory ? rawCategory : detectCategory(originalName, '');
-    analytics.remoteMeta[primaryRemoteId] = {
-      title: cleanDisplayTitle(req.body?.title, originalName),
-      version: cleanVersion(req.body?.version),
-      category,
-      description: cleanDescription(req.body?.description),
-      owner: cleanOwner(req.body?.owner),
-      videoUrl: videoCheck.url,
-      photoUrl,
-      photoWidth,
-      photoHeight,
-      primaryLabel: cleanFileLabel(req.body?.primaryLabel),
-      primaryRemoved: false,
-      attachments,
-    };
+
+    if (isTeraBoxRelease) {
+      if (!analytics.teraboxReleases || typeof analytics.teraboxReleases !== 'object') {
+        analytics.teraboxReleases = {};
+      }
+      analytics.teraboxReleases[primaryRemoteId] = {
+        id: primaryRemoteId,
+        fsId: String(req.body?.fsId || primaryRemoteId.replace(/^tb-/, '')).trim(),
+        remotePath: String(req.body?.remotePath || '').trim(),
+        originalName,
+        sizeBytes: Math.max(0, Number(req.body?.sizeBytes) || 0),
+        md5: String(req.body?.md5 || req.body?.sha256 || '').trim().slice(0, 128),
+        title: cleanDisplayTitle(req.body?.title, originalName),
+        version: cleanVersion(req.body?.version),
+        category,
+        description: cleanDescription(req.body?.description),
+        owner: cleanOwner(req.body?.owner),
+        videoUrl: videoCheck.url,
+        photoUrl,
+        photoWidth,
+        photoHeight,
+        primaryLabel: cleanFileLabel(req.body?.primaryLabel),
+        primaryRemoved: false,
+        attachments,
+        uploadedAt: String(req.body?.uploadedAt || nowIso),
+        storage: 'TERABOX_CLOUD',
+      };
+    } else {
+      analytics.remoteMeta[primaryRemoteId] = {
+        title: cleanDisplayTitle(req.body?.title, originalName),
+        version: cleanVersion(req.body?.version),
+        category,
+        description: cleanDescription(req.body?.description),
+        owner: cleanOwner(req.body?.owner),
+        videoUrl: videoCheck.url,
+        photoUrl,
+        photoWidth,
+        photoHeight,
+        primaryLabel: cleanFileLabel(req.body?.primaryLabel),
+        primaryRemoved: false,
+        attachments,
+      };
+    }
     knownVisibleModIds.add(primaryRemoteId);
 
     try {
@@ -1706,14 +2745,14 @@ app.post('/api/admin/releases', requireAdmin, async (req, res) => {
     } catch (err) {
       return res.status(502).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Failed to save release metadata to DarkRed Cloud DB.',
+        error: err instanceof Error ? err.message : 'Failed to save release metadata to cloud database.',
       });
     }
 
     broadcastCatalogUpdate('upload', primaryRemoteId);
     return res.status(201).json({
       ok: true,
-      mode: 'DARKRED_DB_URL',
+      mode: isTeraBoxRelease ? 'TERABOX_CLOUD' : 'DARKRED_DB_URL',
       id: primaryRemoteId,
       category,
       photoUrl,
@@ -1728,12 +2767,6 @@ app.post('/api/admin/releases', requireAdmin, async (req, res) => {
 
 app.post('/api/admin/mods/:id/attachments', requireAdmin, async (req, res) => {
   try {
-    if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) {
-      return res.status(503).json({
-        ok: false,
-        error: 'DarkRed Cloud Native S3 (DARKRED_DB_URL) is not connected. Local Render storage is disabled.',
-      });
-    }
     await hydrateCloudState(false);
 
     const parentModId = String(req.params.id || '').trim();
@@ -1741,10 +2774,13 @@ app.post('/api/admin/mods/:id/attachments', requireAdmin, async (req, res) => {
       return res.status(400).json({ ok: false, error: 'Invalid release id.' });
     }
 
-    const childRemoteId = String(req.body?.remoteId || '').trim();
+    const attStorage = req.body?.storage === 'TERABOX_CLOUD' || req.body?.fsId ? 'TERABOX_CLOUD' : 'DARKRED_DB_URL';
+    const childRemoteId = String(
+      req.body?.remoteId || (req.body?.fsId ? 'tb-' + req.body.fsId : '')
+    ).trim();
     const originalName = path.basename(String(req.body?.originalName || '').trim() || 'file.bin');
     if (!childRemoteId) {
-      return res.status(400).json({ ok: false, error: 'Missing Native S3 file ID.' });
+      return res.status(400).json({ ok: false, error: 'Missing cloud file ID.' });
     }
     if (childRemoteId === parentModId) {
       return res.status(400).json({ ok: false, error: 'Attachment ID cannot match parent release ID.' });
@@ -1752,13 +2788,25 @@ app.post('/api/admin/mods/:id/attachments', requireAdmin, async (req, res) => {
 
     const analytics = loadAnalytics();
     const hidden = new Set(analytics.hiddenRemoteIds);
-    let parentExists = !hidden.has(parentModId) && knownVisibleModIds.has(parentModId);
-    if (!parentExists && !hidden.has(parentModId)) {
+    const tbParent =
+      analytics.teraboxReleases && typeof analytics.teraboxReleases === 'object'
+        ? analytics.teraboxReleases[parentModId]
+        : null;
+
+    let parentExists = !hidden.has(parentModId) && (Boolean(tbParent) || knownVisibleModIds.has(parentModId));
+    if (!parentExists && !hidden.has(parentModId) && DARKRED_HOSTED_URL && DARKRED_DB_URL) {
       const remoteRaw = await fetchRemoteObjects();
       parentExists = remoteRaw.some((o) => o && String(o.id) === parentModId && !isCoverStorageObject(o));
     }
     if (!parentExists) {
-      return res.status(404).json({ ok: false, error: 'Parent release not found in DarkRed Cloud.' });
+      return res.status(404).json({ ok: false, error: 'Parent release not found in cloud storage.' });
+    }
+
+    if (!tbParent && (!DARKRED_HOSTED_URL || !DARKRED_DB_URL)) {
+      return res.status(503).json({
+        ok: false,
+        error: 'DarkRed Cloud DB is not connected.',
+      });
     }
 
     const attId = 'att-' + Date.now() + '-' + crypto.randomBytes(4).toString('hex');
@@ -1768,42 +2816,53 @@ app.post('/api/admin/mods/:id/attachments', requireAdmin, async (req, res) => {
       originalName,
       label: cleanFileLabel(req.body?.label),
       sizeBytes: Math.max(0, Number(req.body?.sizeBytes) || 0),
-      storage: 'DARKRED_DB_URL',
+      storage: attStorage,
       remoteId: childRemoteId,
-      sha256: String(req.body?.sha256 || '').trim().slice(0, 128),
+      sha256: String(req.body?.sha256 || req.body?.md5 || '').trim().slice(0, 128),
       uploadedAt,
     };
+    if (attStorage === 'TERABOX_CLOUD') {
+      attachment.fsId = String(req.body?.fsId || childRemoteId.replace(/^tb-/, '')).trim();
+      attachment.remotePath = String(req.body?.remotePath || '').trim();
+      attachment.md5 = String(req.body?.md5 || req.body?.sha256 || '').trim().slice(0, 128);
+    }
 
     if (!analytics.hiddenRemoteIds.includes(childRemoteId)) {
       analytics.hiddenRemoteIds.push(childRemoteId);
     }
-    const existingOverlay = analytics.remoteMeta[parentModId] || {};
-    const existingAtts = Array.isArray(existingOverlay.attachments) ? existingOverlay.attachments : [];
-    analytics.remoteMeta[parentModId] = {
-      ...existingOverlay,
-      attachments: [...existingAtts, attachment],
-    };
+
+    if (tbParent) {
+      const existingAtts = Array.isArray(tbParent.attachments) ? tbParent.attachments : [];
+      tbParent.attachments = [...existingAtts, attachment];
+    } else {
+      const existingOverlay = analytics.remoteMeta[parentModId] || {};
+      const existingAtts = Array.isArray(existingOverlay.attachments) ? existingOverlay.attachments : [];
+      analytics.remoteMeta[parentModId] = {
+        ...existingOverlay,
+        attachments: [...existingAtts, attachment],
+      };
+    }
 
     try {
       await persistCloudStateNow();
     } catch (err) {
       return res.status(502).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Failed to save attachment to DarkRed Cloud DB.',
+        error: err instanceof Error ? err.message : 'Failed to save attachment to cloud database.',
       });
     }
 
     broadcastCatalogUpdate('edit', parentModId);
     return res.status(201).json({
       ok: true,
-      mode: 'DARKRED_DB_URL',
+      mode: attStorage,
       parentModId,
       attachment: {
         id: attachment.id,
         originalName: attachment.originalName,
         label: attachment.label,
         sizeBytes: attachment.sizeBytes,
-        storage: 'DARKRED_DB_URL',
+        storage: attStorage,
         downloadUrl: '/download/' + encodeURIComponent(parentModId) + '/' + encodeURIComponent(attachment.id),
         uploadedAt: attachment.uploadedAt,
       },
@@ -1815,16 +2874,23 @@ app.post('/api/admin/mods/:id/attachments', requireAdmin, async (req, res) => {
 
 app.put('/api/admin/mods/:id', requireAdmin, async (req, res) => {
   try {
-    if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) {
+    await hydrateCloudState(false);
+
+    const modId = String(req.params.id || '').trim();
+    if (!modId) return res.status(400).json({ ok: false, error: 'Invalid mod id.' });
+
+    const analytics = loadAnalytics();
+    const tbRel =
+      analytics.teraboxReleases && typeof analytics.teraboxReleases === 'object'
+        ? analytics.teraboxReleases[modId]
+        : null;
+
+    if (!tbRel && (!DARKRED_HOSTED_URL || !DARKRED_DB_URL)) {
       return res.status(503).json({
         ok: false,
         error: 'DarkRed Cloud Native S3 (DARKRED_DB_URL) is not connected. Local Render storage is disabled.',
       });
     }
-    await hydrateCloudState(false);
-
-    const modId = String(req.params.id || '').trim();
-    if (!modId) return res.status(400).json({ ok: false, error: 'Invalid mod id.' });
 
     const rawVideo = typeof req.body?.videoUrl === 'string' ? req.body.videoUrl : '';
     const videoCheck = cleanYouTubeUrl(rawVideo);
@@ -1858,15 +2924,13 @@ app.put('/api/admin/mods/:id', requireAdmin, async (req, res) => {
       ? fileUpdates.labels
       : {};
 
-    const analytics = loadAnalytics();
-    const existingOverlay = analytics.remoteMeta[modId] || {};
-    const currentAtts = Array.isArray(existingOverlay.attachments)
-      ? existingOverlay.attachments.filter((a) => a && a.id && a.remoteId)
+    const existingRecord = tbRel || analytics.remoteMeta[modId] || {};
+    const currentAtts = Array.isArray(existingRecord.attachments)
+      ? existingRecord.attachments.filter((a) => a && a.id && (a.remoteId || a.fsId))
       : [];
 
-    // Validate that at least one active file remains
     if (removeIds.size > 0) {
-      const primaryWillStay = !Boolean(existingOverlay.primaryRemoved) && !removeIds.has('primary');
+      const primaryWillStay = !Boolean(existingRecord.primaryRemoved) && !removeIds.has('primary');
       const remainingAtts = currentAtts.filter((a) => !removeIds.has(String(a.id)));
       if (!primaryWillStay && remainingAtts.length === 0) {
         return res.status(400).json({ ok: false, error: 'A release must keep at least one file.' });
@@ -1875,18 +2939,18 @@ app.put('/api/admin/mods/:id', requireAdmin, async (req, res) => {
 
     const removePhoto = req.body?.removePhoto === true || String(req.body?.removePhoto || '').toLowerCase() === 'true';
     const incomingPhotoUrl = sanitizeCloudPhotoUrl(req.body?.photoUrl);
-    const oldPhotoUrl = sanitizeCloudPhotoUrl(existingOverlay.photoUrl);
+    const oldPhotoUrl = sanitizeCloudPhotoUrl(existingRecord.photoUrl);
     const nextPhotoUrl = incomingPhotoUrl ? incomingPhotoUrl : (removePhoto ? '' : oldPhotoUrl);
     const nextPhotoWidth = incomingPhotoUrl
       ? sanitizeDimension(req.body?.photoWidth)
-      : (removePhoto ? 0 : sanitizeDimension(existingOverlay.photoWidth));
+      : (removePhoto ? 0 : sanitizeDimension(existingRecord.photoWidth));
     const nextPhotoHeight = incomingPhotoUrl
       ? sanitizeDimension(req.body?.photoHeight)
-      : (removePhoto ? 0 : sanitizeDimension(existingOverlay.photoHeight));
+      : (removePhoto ? 0 : sanitizeDimension(existingRecord.photoHeight));
 
     const nextRemoteCategory = rawCategory
       ? rawCategory
-      : (ALLOWED_CATEGORIES.has(existingOverlay.category) ? existingOverlay.category : '');
+      : (ALLOWED_CATEGORIES.has(existingRecord.category) ? existingRecord.category : '');
 
     const keptAtts = [];
     for (const att of currentAtts) {
@@ -1904,32 +2968,50 @@ app.put('/api/admin/mods/:id', requireAdmin, async (req, res) => {
       keptAtts.push(nextAtt);
     }
 
-    const nextPrimaryRemoved = Boolean(existingOverlay.primaryRemoved) || (removeIds.has('primary') && keptAtts.length > 0);
+    const nextPrimaryRemoved = Boolean(existingRecord.primaryRemoved) || (removeIds.has('primary') && keptAtts.length > 0);
     const nextPrimaryLabel = Object.prototype.hasOwnProperty.call(labelMap, 'primary')
       ? cleanFileLabel(labelMap.primary)
-      : cleanFileLabel(existingOverlay.primaryLabel);
+      : cleanFileLabel(existingRecord.primaryLabel);
 
-    analytics.remoteMeta[modId] = {
-      title: String(req.body?.title || existingOverlay.title || '').trim().slice(0, 120),
-      version: cleanVersion(req.body?.version ?? existingOverlay.version),
-      category: nextRemoteCategory,
-      description: cleanDescription(req.body?.description ?? existingOverlay.description),
-      owner: cleanOwner(req.body?.owner ?? existingOverlay.owner),
-      videoUrl: videoCheck.url,
-      photoUrl: nextPhotoUrl,
-      photoWidth: nextPhotoWidth,
-      photoHeight: nextPhotoHeight,
-      primaryLabel: nextPrimaryLabel,
-      primaryRemoved: nextPrimaryRemoved,
-      attachments: keptAtts,
-    };
+    if (tbRel) {
+      analytics.teraboxReleases[modId] = {
+        ...tbRel,
+        title: String(req.body?.title || tbRel.title || '').trim().slice(0, 120),
+        version: cleanVersion(req.body?.version ?? tbRel.version),
+        category: nextRemoteCategory || detectCategory(tbRel.originalName, ''),
+        description: cleanDescription(req.body?.description ?? tbRel.description),
+        owner: cleanOwner(req.body?.owner ?? tbRel.owner),
+        videoUrl: videoCheck.url,
+        photoUrl: nextPhotoUrl,
+        photoWidth: nextPhotoWidth,
+        photoHeight: nextPhotoHeight,
+        primaryLabel: nextPrimaryLabel,
+        primaryRemoved: nextPrimaryRemoved,
+        attachments: keptAtts,
+      };
+    } else {
+      analytics.remoteMeta[modId] = {
+        title: String(req.body?.title || existingRecord.title || '').trim().slice(0, 120),
+        version: cleanVersion(req.body?.version ?? existingRecord.version),
+        category: nextRemoteCategory,
+        description: cleanDescription(req.body?.description ?? existingRecord.description),
+        owner: cleanOwner(req.body?.owner ?? existingRecord.owner),
+        videoUrl: videoCheck.url,
+        photoUrl: nextPhotoUrl,
+        photoWidth: nextPhotoWidth,
+        photoHeight: nextPhotoHeight,
+        primaryLabel: nextPrimaryLabel,
+        primaryRemoved: nextPrimaryRemoved,
+        attachments: keptAtts,
+      };
+    }
 
     try {
       await persistCloudStateNow();
     } catch (err) {
       return res.status(502).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Failed to save changes to DarkRed Cloud DB.',
+        error: err instanceof Error ? err.message : 'Failed to save changes to cloud database.',
       });
     }
 
@@ -1938,7 +3020,7 @@ app.put('/api/admin/mods/:id', requireAdmin, async (req, res) => {
     return res.json({
       ok: true,
       id: modId,
-      scope: 'cloud',
+      scope: tbRel ? 'terabox' : 'cloud',
       category: nextRemoteCategory,
       photoUrl: cover.url,
       photoWidth: cover.width,
@@ -1951,28 +3033,39 @@ app.put('/api/admin/mods/:id', requireAdmin, async (req, res) => {
 
 app.delete('/api/admin/mods/:id', requireAdmin, async (req, res) => {
   try {
-    if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) {
-      return res.status(503).json({
-        ok: false,
-        error: 'DarkRed Cloud Native S3 (DARKRED_DB_URL) is not connected.',
-      });
-    }
     await hydrateCloudState(false);
 
     const modId = String(req.params.id || '').trim();
     if (!modId) return res.status(400).json({ ok: false, error: 'Invalid mod id.' });
 
     const analytics = loadAnalytics();
-    if (!analytics.hiddenRemoteIds.includes(modId)) {
-      const oldOverlay = analytics.remoteMeta[modId];
-      if (oldOverlay && Array.isArray(oldOverlay.attachments)) {
-        for (const att of oldOverlay.attachments) {
+    const tbRel =
+      analytics.teraboxReleases && typeof analytics.teraboxReleases === 'object'
+        ? analytics.teraboxReleases[modId]
+        : null;
+
+    if (!tbRel && (!DARKRED_HOSTED_URL || !DARKRED_DB_URL)) {
+      return res.status(503).json({
+        ok: false,
+        error: 'DarkRed Cloud Native S3 (DARKRED_DB_URL) is not connected.',
+      });
+    }
+
+    if (tbRel || !analytics.hiddenRemoteIds.includes(modId)) {
+      const oldRecord = tbRel || analytics.remoteMeta[modId];
+      if (oldRecord && Array.isArray(oldRecord.attachments)) {
+        for (const att of oldRecord.attachments) {
           if (att && att.remoteId && !analytics.hiddenRemoteIds.includes(String(att.remoteId))) {
             analytics.hiddenRemoteIds.push(String(att.remoteId));
           }
         }
       }
-      analytics.hiddenRemoteIds.push(modId);
+      if (!analytics.hiddenRemoteIds.includes(modId)) {
+        analytics.hiddenRemoteIds.push(modId);
+      }
+      if (tbRel) {
+        delete analytics.teraboxReleases[modId];
+      }
       delete analytics.loves[modId];
       delete analytics.downloads[modId];
       delete analytics.remoteMeta[modId];
@@ -1985,12 +3078,12 @@ app.delete('/api/admin/mods/:id', requireAdmin, async (req, res) => {
       } catch (err) {
         return res.status(502).json({
           ok: false,
-          error: err instanceof Error ? err.message : 'Failed to update DarkRed Cloud DB.',
+          error: err instanceof Error ? err.message : 'Failed to update cloud database.',
         });
       }
       broadcastCatalogUpdate('delete', modId);
     }
-    return res.json({ ok: true, deletedId: modId, scope: 'cloud_hidden' });
+    return res.json({ ok: true, deletedId: modId, scope: tbRel ? 'terabox_removed' : 'cloud_hidden' });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to delete mod.' });
   }
@@ -1998,14 +3091,17 @@ app.delete('/api/admin/mods/:id', requireAdmin, async (req, res) => {
 
 app.get('/api/status', requireAdmin, async (_req, res) => {
   const remote = await checkRemoteConnection();
+  const activeProvider = getEffectiveStorageProvider();
   res.json({
     ok: true,
     siteName: SITE_NAME,
-    storageMode: 'DARKRED_NATIVE_S3_ONLY',
+    storageMode: activeProvider === 'TERABOX_CLOUD' ? 'TERABOX_CLOUD' : 'DARKRED_NATIVE_S3_ONLY',
+    activeStorageProvider: activeProvider,
     hostedUrl: DARKRED_HOSTED_URL,
     hasDbUrl: Boolean(DARKRED_DB_URL),
     localCount: 0,
     remote,
+    terabox: buildSafeTeraBoxSummary(),
   });
 });
 
@@ -2317,11 +3413,757 @@ app.post('/api/cloud/upload-cover', requireAdmin, async (req, res) => {
   });
 });
 
-// Legacy Render disk staging endpoints permanently disabled (100% DarkRed Native S3 only)
+// ========================
+// TeraBox Cloud Storage Integration & Zero-RAM Streaming Proxy
+// ========================
+
+const knownCoverFsIds = new Set();
+
+function isAllowedTeraBoxCoverFsId(fsId) {
+  const clean = String(fsId || '').trim();
+  if (!clean) return false;
+  if (knownCoverFsIds.has(clean)) return true;
+  const expectedPath = '/api/terabox/cover/' + clean;
+  const tbMap = analyticsState.teraboxReleases || {};
+  for (const rel of Object.values(tbMap)) {
+    if (rel && rel.photoUrl === expectedPath) return true;
+  }
+  const metaMap = analyticsState.remoteMeta || {};
+  for (const meta of Object.values(metaMap)) {
+    if (meta && meta.photoUrl === expectedPath) return true;
+  }
+  return false;
+}
+
+function buildTeraBoxRedirectUri(req) {
+  if (APP_URL) return `${APP_URL}/auth/terabox/callback`;
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+    .split(',')[0]
+    .trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim();
+  return `${proto}://${host}/auth/terabox/callback`;
+}
+
+function pruneExpiredMapEntries(map, maxEntries, ttlMs) {
+  const now = Date.now();
+  for (const [k, v] of map.entries()) {
+    if (!v || now - (v.createdAt || 0) > ttlMs) {
+      map.delete(k);
+    }
+  }
+  while (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (!oldestKey) break;
+    map.delete(oldestKey);
+  }
+}
+
+function renderOAuthPopupResultHtml(ok, errorMessage = '') {
+  const payload = ok
+    ? { type: 'OAUTH_AUTH_SUCCESS', provider: 'terabox' }
+    : { type: 'OAUTH_AUTH_ERROR', provider: 'terabox', error: errorMessage || 'Authorization failed.' };
+  const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+  const titleText = ok ? 'TeraBox Connected' : 'TeraBox Connection Failed';
+  const bodyText = ok
+    ? 'TeraBox authorization completed. Returning to Admin Panel...'
+    : escapeHtml(errorMessage || 'Authorization failed.');
+  return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>${titleText}</title></head>
+<body style="background:#0a0708;color:#f5ecee;font-family:sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;text-align:center;">
+  <div>
+    <p style="font-size:15px;">${bodyText}</p>
+  </div>
+  <script>
+    (function() {
+      var msg = ${safeJson};
+      try {
+        if (window.opener && !window.opener.closed) {
+          window.opener.postMessage(msg, window.location.origin);
+        }
+      } catch (e) {}
+      setTimeout(function() {
+        try { window.close(); } catch (e) {}
+      }, 400);
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+app.get('/api/terabox/oauth/url', requireAdmin, (req, res) => {
+  const redirectUri = buildTeraBoxRedirectUri(req);
+  if (!TERABOX_CLIENT_ID || !TERABOX_CLIENT_SECRET || !TERABOX_PRIVATE_SECRET) {
+    return res.status(400).json({
+      ok: false,
+      error:
+        'TeraBox Open Platform OAuth requires TERABOX_CLIENT_ID, TERABOX_CLIENT_SECRET, and TERABOX_PRIVATE_SECRET environment variables. Or connect right now using Session Cookie (ndus).',
+      redirectUri,
+    });
+  }
+
+  let safeDomain = TERABOX_DEFAULT_DOMAIN;
+  try {
+    safeDomain = normalizeTeraBoxDomain(req.query?.domain || TERABOX_DEFAULT_DOMAIN);
+  } catch {
+    safeDomain = TERABOX_DEFAULT_DOMAIN;
+  }
+  const safeFolder = normalizeTeraBoxFolder(req.query?.folder || TERABOX_DEFAULT_FOLDER);
+
+  pruneExpiredMapEntries(oauthPendingStates, 200, 10 * 60 * 1000);
+  const state = crypto.randomBytes(24).toString('hex');
+  const nonce = crypto.randomBytes(24).toString('hex');
+  const nonceHash = sha256Hex(nonce);
+  oauthPendingStates.set(state, {
+    nonceHash,
+    domain: safeDomain,
+    folder: safeFolder,
+    createdAt: Date.now(),
+  });
+
+  const cookieAttrs = [
+    `oauth_state_nonce=${encodeURIComponent(nonce)}`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=600',
+  ];
+  if (isHttpsRequest(req)) {
+    cookieAttrs.push('Secure', 'SameSite=None');
+  } else {
+    cookieAttrs.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', cookieAttrs.join('; '));
+
+  const qp = new URLSearchParams({
+    response_type: 'code',
+    clientId: TERABOX_CLIENT_ID,
+    client_id: TERABOX_CLIENT_ID,
+    redirect_uri: redirectUri,
+    scope: 'basic,netdisk',
+    state,
+  });
+  const authUrl = `https://${safeDomain}/outside/authorize?${qp.toString()}`;
+  return res.json({ ok: true, url: authUrl, redirectUri });
+});
+
+app.get(['/auth/terabox/callback', '/auth/terabox/callback/'], async (req, res) => {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  const clearNonceCookie = () => {
+    const attrs = ['oauth_state_nonce=', 'Path=/', 'HttpOnly', 'Max-Age=0'];
+    if (isHttpsRequest(req)) attrs.push('Secure', 'SameSite=None');
+    else attrs.push('SameSite=Lax');
+    res.append('Set-Cookie', attrs.join('; '));
+  };
+
+  try {
+    const errParam = String(req.query?.error || '').trim();
+    if (errParam) {
+      clearNonceCookie();
+      return res.status(400).send(renderOAuthPopupResultHtml(false, 'TeraBox denied authorization.'));
+    }
+    const code = String(req.query?.code || '').trim();
+    const state = String(req.query?.state || '').trim();
+    if (!code || !state) {
+      clearNonceCookie();
+      return res.status(400).send(renderOAuthPopupResultHtml(false, 'Missing OAuth code or state.'));
+    }
+
+    const stored = oauthPendingStates.get(state);
+    oauthPendingStates.delete(state);
+    const cookies = parseCookies(req);
+    const rawNonce = String(cookies.oauth_state_nonce || '').trim();
+    clearNonceCookie();
+
+    if (
+      !stored ||
+      !rawNonce ||
+      Date.now() - stored.createdAt > 10 * 60 * 1000 ||
+      !timingSafeTextEqual(sha256Hex(rawNonce), stored.nonceHash)
+    ) {
+      return res.status(400).send(renderOAuthPopupResultHtml(false, 'Invalid or expired OAuth state.'));
+    }
+
+    if (!TERABOX_CLIENT_ID || !TERABOX_CLIENT_SECRET || !TERABOX_PRIVATE_SECRET) {
+      return res.status(500).send(renderOAuthPopupResultHtml(false, 'TeraBox OAuth credentials not configured.'));
+    }
+
+    const timestamp = Math.floor(Date.now() / 1000);
+    const signInput = `${TERABOX_CLIENT_ID}_${timestamp}_${TERABOX_CLIENT_SECRET}_${TERABOX_PRIVATE_SECRET}`;
+    const sign = crypto.createHash('md5').update(signInput).digest('hex');
+
+    const tokenForm = new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      client_id: TERABOX_CLIENT_ID,
+      client_secret: TERABOX_CLIENT_SECRET,
+      private_secret: TERABOX_PRIVATE_SECRET,
+      timestamp: String(timestamp),
+      sign,
+      redirect_uri: buildTeraBoxRedirectUri(req),
+    });
+
+    const tokenRes = await teraBoxFetchJson(
+      `https://${stored.domain}/rest/2.0/oauth/token`,
+      { mode: 'oauth', domain: stored.domain },
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: tokenForm.toString(),
+        timeoutMs: 15000,
+      }
+    );
+
+    const accessToken = String(tokenRes.json?.access_token || tokenRes.json?.access_tokens || '').trim();
+    if (!tokenRes.ok || !accessToken) {
+      return res
+        .status(400)
+        .send(renderOAuthPopupResultHtml(false, tokenRes.json?.error_description || 'Token exchange failed.'));
+    }
+
+    const verifiedCfg = await verifyTeraBoxOAuthConnection({
+      accessToken,
+      refreshToken: String(tokenRes.json?.refresh_token || ''),
+      expiresIn: Number(tokenRes.json?.expires_in) || 0,
+      domain: stored.domain,
+      folder: stored.folder,
+    });
+
+    await hydrateCloudState(false);
+    teraboxConfigState = verifiedCfg;
+    activeStorageProvider = 'TERABOX_CLOUD';
+    await persistCloudAuthNow().catch(() => false);
+    broadcastCatalogUpdate('terabox-connect', '');
+    return res.send(renderOAuthPopupResultHtml(true));
+  } catch (err) {
+    clearNonceCookie();
+    return res
+      .status(500)
+      .send(renderOAuthPopupResultHtml(false, err instanceof Error ? err.message : 'OAuth error.'));
+  }
+});
+
+app.post('/api/terabox/connect', requireAdmin, async (req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const mode = String(req.body?.mode || 'cookie').trim().toLowerCase() === 'oauth' ? 'oauth' : 'cookie';
+    const domain = req.body?.domain || TERABOX_DEFAULT_DOMAIN;
+    const folder = req.body?.folder || TERABOX_DEFAULT_FOLDER;
+
+    let verifiedCfg;
+    if (mode === 'oauth') {
+      verifiedCfg = await verifyTeraBoxOAuthConnection({
+        accessToken: req.body?.accessToken,
+        domain,
+        folder,
+      });
+    } else {
+      verifiedCfg = await verifyTeraBoxCookieConnection({
+        domain,
+        folder,
+        cookie: req.body?.cookie,
+      });
+    }
+
+    teraboxConfigState = verifiedCfg;
+    activeStorageProvider = 'TERABOX_CLOUD';
+    await persistCloudAuthNow().catch(() => false);
+    if (!(DARKRED_HOSTED_URL && DARKRED_DB_URL)) {
+      await loadTeraBoxManifestIfStandalone().catch(() => false);
+    }
+    broadcastCatalogUpdate('terabox-connect', '');
+    return res.json({
+      ok: true,
+      terabox: buildSafeTeraBoxSummary(),
+      activeStorageProvider: getEffectiveStorageProvider(),
+    });
+  } catch (err) {
+    return res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to connect TeraBox.',
+    });
+  }
+});
+
+app.post('/api/terabox/disconnect', requireAdmin, async (_req, res) => {
+  await hydrateCloudState(false);
+  teraboxConfigState = null;
+  activeStorageProvider = DARKRED_HOSTED_URL && DARKRED_DB_URL ? 'DARKRED_DB_URL' : 'TERABOX_CLOUD';
+  await persistCloudAuthNow().catch(() => false);
+  broadcastCatalogUpdate('terabox-disconnect', '');
+  return res.json({
+    ok: true,
+    terabox: buildSafeTeraBoxSummary(),
+    activeStorageProvider: getEffectiveStorageProvider(),
+  });
+});
+
+app.post('/api/storage/provider', requireAdmin, async (req, res) => {
+  await hydrateCloudState(false);
+  const nextProvider = String(req.body?.provider || '').trim().toUpperCase();
+  if (nextProvider !== 'TERABOX_CLOUD' && nextProvider !== 'DARKRED_DB_URL') {
+    return res.status(400).json({ ok: false, error: 'Choose TERABOX_CLOUD or DARKRED_DB_URL.' });
+  }
+  if (nextProvider === 'TERABOX_CLOUD' && !getEffectiveTeraBoxConfig()) {
+    return res.status(400).json({ ok: false, error: 'Connect TeraBox Cloud Storage first.' });
+  }
+  if (nextProvider === 'DARKRED_DB_URL' && (!DARKRED_HOSTED_URL || !DARKRED_DB_URL)) {
+    return res.status(400).json({ ok: false, error: 'Connect DarkRed Native S3 (DARKRED_DB_URL) first.' });
+  }
+  activeStorageProvider = nextProvider;
+  await persistCloudAuthNow().catch(() => false);
+  return res.json({ ok: true, activeStorageProvider: getEffectiveStorageProvider() });
+});
+
+app.get('/api/terabox/files', requireAdmin, async (req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const cfg = getEffectiveTeraBoxConfig();
+    if (!cfg) {
+      return res.status(503).json({ ok: false, error: 'TeraBox Cloud Storage is not connected.' });
+    }
+    const reqDir = req.query?.dir ? normalizeTeraBoxFolder(req.query.dir) : cfg.folder;
+    const { ok, json } = await teraBoxListDirectory(cfg, reqDir);
+    if (!ok || (json.errno !== undefined && Number(json.errno) !== 0 && Number(json.errno) !== -9)) {
+      return res.status(502).json({ ok: false, error: json.errmsg || 'Unable to list TeraBox folder.' });
+    }
+    const existingTb = analyticsState.teraboxReleases || {};
+    const publishedFsIds = new Set();
+    for (const rel of Object.values(existingTb)) {
+      if (rel && rel.fsId) publishedFsIds.add(String(rel.fsId));
+      if (rel && Array.isArray(rel.attachments)) {
+        for (const att of rel.attachments) {
+          if (att && att.fsId) publishedFsIds.add(String(att.fsId));
+        }
+      }
+    }
+
+    const rawList = Array.isArray(json.list) ? json.list : [];
+    const items = rawList
+      .filter((it) => {
+        if (!it || typeof it !== 'object') return false;
+        const name = String(it.server_filename || '');
+        if (!name || name === TERABOX_MANIFEST_NAME || name === '.covers') return false;
+        return true;
+      })
+      .map((it) => {
+        const fsId = String(it.fs_id || '');
+        return {
+          fsId,
+          name: String(it.server_filename || ''),
+          path: String(it.path || ''),
+          isDir: Number(it.isdir) === 1,
+          sizeBytes: Number(it.size) || 0,
+          md5: String(it.md5 || ''),
+          mtime: it.server_mtime ? new Date(Number(it.server_mtime) * 1000).toISOString() : '',
+          published: publishedFsIds.has(fsId),
+        };
+      });
+
+    return res.json({ ok: true, dir: reqDir, items });
+  } catch (err) {
+    return res.status(502).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to browse TeraBox folder.',
+    });
+  }
+});
+
+app.post('/api/terabox/import', requireAdmin, async (req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const cfg = getEffectiveTeraBoxConfig();
+    if (!cfg) {
+      return res.status(503).json({ ok: false, error: 'TeraBox Cloud Storage is not connected.' });
+    }
+    const fsId = String(req.body?.fsId || '').trim();
+    const remotePath = String(req.body?.path || '').trim();
+    const originalName = sanitizeTeraBoxFileName(req.body?.originalName || path.basename(remotePath || 'file.bin'));
+    const sizeBytes = Math.max(0, Number(req.body?.sizeBytes) || 0);
+    if (!fsId || !remotePath) {
+      return res.status(400).json({ ok: false, error: 'Missing TeraBox file ID or path.' });
+    }
+
+    const modId = 'tb-' + fsId;
+    const analytics = loadAnalytics();
+    if (!analytics.teraboxReleases || typeof analytics.teraboxReleases !== 'object') {
+      analytics.teraboxReleases = {};
+    }
+    analytics.hiddenRemoteIds = analytics.hiddenRemoteIds.filter((id) => id !== modId);
+    const category = detectCategory(originalName, req.body?.category || '');
+    analytics.teraboxReleases[modId] = {
+      id: modId,
+      fsId,
+      remotePath,
+      originalName,
+      sizeBytes,
+      md5: String(req.body?.md5 || '').trim().slice(0, 128),
+      title: cleanDisplayTitle(req.body?.title, originalName),
+      version: cleanVersion(req.body?.version),
+      category,
+      description: cleanDescription(req.body?.description),
+      owner: cleanOwner(req.body?.owner),
+      videoUrl: '',
+      photoUrl: '',
+      photoWidth: 0,
+      photoHeight: 0,
+      primaryLabel: '',
+      primaryRemoved: false,
+      attachments: [],
+      uploadedAt: new Date().toISOString(),
+      storage: 'TERABOX_CLOUD',
+    };
+    knownVisibleModIds.add(modId);
+    await persistCloudStateNow();
+    broadcastCatalogUpdate('upload', modId);
+    return res.status(201).json({ ok: true, id: modId });
+  } catch (err) {
+    return res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to publish TeraBox file.',
+    });
+  }
+});
+
+app.get('/api/terabox/cover/:fsId', async (req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const fsId = String(req.params.fsId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(fsId) || !isAllowedTeraBoxCoverFsId(fsId)) {
+      return res.status(404).send('Cover not found.');
+    }
+    const cfg = getEffectiveTeraBoxConfig();
+    if (!cfg) return res.status(503).send('TeraBox not connected.');
+    const dlink = await resolveTeraBoxDlink(cfg, fsId, '');
+    await streamTeraBoxDownloadToClient(req, res, dlink, cfg, 'cover-' + fsId + '.jpg', { inlineImage: true });
+    return undefined;
+  } catch {
+    if (!res.headersSent) return res.status(404).send('Cover unavailable.');
+    return undefined;
+  }
+});
+
+app.post('/api/terabox/upload/init', requireAdmin, async (req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const cfg = getEffectiveTeraBoxConfig();
+    if (!cfg) {
+      return res.status(503).json({
+        ok: false,
+        error: 'TeraBox Cloud Storage is not connected.',
+      });
+    }
+
+    const purpose = req.body?.purpose === 'cover' ? 'cover' : 'release';
+    const safeName = sanitizeTeraBoxFileName(req.body?.fileName || 'file.bin');
+    const sizeBytes = Number(req.body?.sizeBytes);
+    const blockList = Array.isArray(req.body?.blockList)
+      ? req.body.blockList.map((x) => String(x || '').trim().toLowerCase())
+      : [];
+
+    if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) {
+      return res.status(400).json({ ok: false, error: 'File must be larger than 0 bytes.' });
+    }
+    if (purpose === 'cover') {
+      const ext = path.extname(safeName).toLowerCase();
+      if (!ALLOWED_COVER_EXTS.has(ext)) {
+        return res.status(400).json({ ok: false, error: 'Choose a PNG, JPG, WebP, or GIF image.' });
+      }
+      if (sizeBytes > MAX_COVER_BYTES) {
+        return res.status(413).json({ ok: false, error: 'Cover photo exceeds the 8 MB limit.' });
+      }
+    }
+    if (blockList.length === 0 || blockList.length > 4096 || blockList.some((h) => !/^[a-f0-9]{32}$/.test(h))) {
+      return res.status(400).json({ ok: false, error: 'Invalid MD5 block list for TeraBox upload.' });
+    }
+
+    const baseFolder = normalizeTeraBoxFolder(cfg.folder);
+    const uniqueSub = Date.now().toString(36) + '-' + crypto.randomBytes(3).toString('hex');
+    const remotePath =
+      purpose === 'cover'
+        ? `${baseFolder}/.covers/${uniqueSub}/${safeName}`
+        : `${baseFolder}/${uniqueSub}/${safeName}`;
+
+    const pre = await teraBoxPrecreate(cfg, { remotePath, sizeBytes, blockList });
+    const preErrno = Number(pre.json?.errno);
+    const returnType = Number(pre.json?.return_type);
+
+    if (preErrno !== 0 && returnType !== 2) {
+      return res.status(502).json({
+        ok: false,
+        error: pre.json?.errmsg || `TeraBox precreate failed (errno ${pre.json?.errno ?? pre.status}).`,
+      });
+    }
+
+    if (returnType === 2) {
+      const created = await teraBoxCreateFile(cfg, { remotePath, sizeBytes, blockList });
+      const fsId = String(created.json?.fs_id || '').trim();
+      if (!fsId || (created.json?.errno !== undefined && Number(created.json.errno) !== 0)) {
+        return res.status(502).json({
+          ok: false,
+          error: created.json?.errmsg || 'TeraBox rapid upload finalize failed.',
+        });
+      }
+      if (purpose === 'cover') {
+        knownCoverFsIds.add(fsId);
+        return res.status(201).json({
+          ok: true,
+          rapidUpload: true,
+          id: 'tb-' + fsId,
+          photoUrl: '/api/terabox/cover/' + encodeURIComponent(fsId),
+        });
+      }
+      return res.status(201).json({
+        ok: true,
+        rapidUpload: true,
+        mode: 'TERABOX_CLOUD',
+        file: {
+          id: 'tb-' + fsId,
+          fsId,
+          remotePath: String(created.json?.path || remotePath),
+          originalName: safeName,
+          sizeBytes: Number(created.json?.size) || sizeBytes,
+          md5: blockList[0],
+          storage: 'TERABOX_CLOUD',
+          uploadedAt: new Date().toISOString(),
+        },
+      });
+    }
+
+    const uploadId = String(pre.json?.uploadid || '').trim();
+    if (!uploadId) {
+      return res.status(502).json({ ok: false, error: 'TeraBox did not return an upload ID.' });
+    }
+
+    pruneExpiredMapEntries(teraboxUploadSessions, 200, 2 * 60 * 60 * 1000);
+    const localSessionId = 'tbs_' + crypto.randomBytes(12).toString('hex');
+    teraboxUploadSessions.set(localSessionId, {
+      uploadId,
+      remotePath,
+      safeName,
+      sizeBytes,
+      blockList,
+      purpose,
+      createdAt: Date.now(),
+    });
+
+    return res.json({
+      ok: true,
+      rapidUpload: false,
+      uploadSessionId: localSessionId,
+      chunkSize: TERABOX_CHUNK_SIZE,
+      totalParts: blockList.length,
+    });
+  } catch (err) {
+    return res.status(502).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to initialize TeraBox upload.',
+    });
+  }
+});
+
+// Direct chunk pipe to TeraBox superfile2 (zero Render disk, zero Render RAM buffering)
+app.post('/api/terabox/upload/part/:sessionId', requireAdmin, async (req, res) => {
+  const sessionId = String(req.params.sessionId || '').trim();
+  const session = teraboxUploadSessions.get(sessionId);
+  if (!session) {
+    return res.status(404).json({ ok: false, error: 'TeraBox upload session not found or expired.' });
+  }
+  const partseq = Number(req.query?.partseq);
+  if (!Number.isInteger(partseq) || partseq < 0 || partseq >= session.blockList.length) {
+    return res.status(400).json({ ok: false, error: 'Invalid TeraBox chunk index.' });
+  }
+  const contentType = String(req.headers['content-type'] || '');
+  if (!/^multipart\/form-data\b/i.test(contentType)) {
+    return res.status(400).json({ ok: false, error: 'Expected multipart/form-data chunk stream.' });
+  }
+
+  const cfg = getEffectiveTeraBoxConfig();
+  if (!cfg) {
+    return res.status(503).json({ ok: false, error: 'TeraBox Cloud Storage is not connected.' });
+  }
+
+  let uploadBase;
+  try {
+    uploadBase = await validateTeraBoxUrl(cfg.uploadDomain || 'https://c-jp.terabox.com');
+  } catch {
+    uploadBase = 'https://c-jp.terabox.com';
+  }
+
+  const qp = new URLSearchParams({
+    method: 'upload',
+    app_id: TERABOX_APP_ID,
+    type: 'tmpfile',
+    path: session.remotePath,
+    uploadid: session.uploadId,
+    partseq: String(partseq),
+  });
+  if (cfg.mode === 'oauth') {
+    qp.set('access_tokens', cfg.accessToken);
+  } else {
+    qp.set('web', '1');
+    qp.set('channel', 'chunlei');
+    qp.set('clienttype', '0');
+    qp.set('BDUSS', 'null');
+  }
+
+  const targetUrl = new URL(`/rest/2.0/pcs/superfile2?${qp.toString()}`, uploadBase);
+  const transport = targetUrl.protocol === 'https:' ? https : http;
+  req.setTimeout(0);
+  res.setTimeout(0);
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let clientAborted = false;
+    const finish = (status, body) => {
+      if (settled) return;
+      settled = true;
+      req.off('aborted', onAbort);
+      res.off('close', onClose);
+      if (!res.writableEnded && !res.destroyed) {
+        res.status(status).json(body);
+      }
+      resolve();
+    };
+
+    const headers = teraBoxRequestHeaders(cfg, { 'content-type': contentType });
+    const rawLen = req.headers['content-length'];
+    if (rawLen !== undefined && Number.isFinite(Number(rawLen))) {
+      headers['content-length'] = String(Number(rawLen));
+    } else if (req.headers['transfer-encoding']) {
+      headers['transfer-encoding'] = String(req.headers['transfer-encoding']);
+    }
+
+    const upReq = transport.request(
+      {
+        protocol: targetUrl.protocol,
+        hostname: targetUrl.hostname,
+        port: targetUrl.port || (targetUrl.protocol === 'https:' ? 443 : 80),
+        path: targetUrl.pathname + targetUrl.search,
+        method: 'POST',
+        headers,
+      },
+      (upRes) => {
+        const chunks = [];
+        let responseBytes = 0;
+        upRes.on('data', (c) => {
+          responseBytes += c.length;
+          if (responseBytes <= MAX_UPSTREAM_JSON_BYTES) chunks.push(c);
+        });
+        upRes.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let parsed = {};
+          try {
+            parsed = JSON.parse(text || '{}');
+          } catch {
+            parsed = {};
+          }
+          const code = upRes.statusCode || 502;
+          if (code >= 200 && code < 300 && parsed.md5) {
+            finish(200, { ok: true, partseq, md5: parsed.md5 });
+            return;
+          }
+          finish(code >= 400 && code < 600 ? code : 502, {
+            ok: false,
+            error: parsed.error_msg || `TeraBox chunk ${partseq + 1} failed (HTTP ${code}).`,
+          });
+        });
+        upRes.on('error', () => {
+          finish(502, { ok: false, error: 'Connection lost reading TeraBox chunk response.' });
+        });
+      }
+    );
+
+    upReq.setTimeout(0);
+    upReq.on('error', (err) => {
+      if (clientAborted) {
+        finish(499, { ok: false, error: 'Upload canceled by client.' });
+      } else {
+        finish(502, {
+          ok: false,
+          error: err?.message ? `TeraBox chunk upload failed: ${err.message}` : 'TeraBox chunk upload failed.',
+        });
+      }
+    });
+
+    const onAbort = () => {
+      clientAborted = true;
+      upReq.destroy(new Error('CLIENT_ABORTED'));
+    };
+    const onClose = () => {
+      if (!res.writableEnded) {
+        clientAborted = true;
+        upReq.destroy(new Error('CLIENT_CLOSED'));
+      }
+    };
+    req.on('aborted', onAbort);
+    res.on('close', onClose);
+    req.pipe(upReq);
+  });
+});
+
+app.post('/api/terabox/upload/complete/:sessionId', requireAdmin, async (req, res) => {
+  const sessionId = String(req.params.sessionId || '').trim();
+  const session = teraboxUploadSessions.get(sessionId);
+  if (!session) {
+    return res.status(404).json({ ok: false, error: 'TeraBox upload session not found or expired.' });
+  }
+  const cfg = getEffectiveTeraBoxConfig();
+  if (!cfg) {
+    return res.status(503).json({ ok: false, error: 'TeraBox Cloud Storage is not connected.' });
+  }
+  try {
+    const created = await teraBoxCreateFile(cfg, session);
+    teraboxUploadSessions.delete(sessionId);
+    const fsId = String(created.json?.fs_id || '').trim();
+    if (!fsId || (created.json?.errno !== undefined && Number(created.json.errno) !== 0)) {
+      return res.status(502).json({
+        ok: false,
+        error: created.json?.errmsg || `TeraBox create failed (errno ${created.json?.errno ?? created.status}).`,
+      });
+    }
+    if (session.purpose === 'cover') {
+      knownCoverFsIds.add(fsId);
+      return res.status(201).json({
+        ok: true,
+        id: 'tb-' + fsId,
+        photoUrl: '/api/terabox/cover/' + encodeURIComponent(fsId),
+      });
+    }
+    return res.status(201).json({
+      ok: true,
+      mode: 'TERABOX_CLOUD',
+      file: {
+        id: 'tb-' + fsId,
+        fsId,
+        remotePath: String(created.json?.path || session.remotePath),
+        originalName: session.safeName,
+        sizeBytes: Number(created.json?.size) || session.sizeBytes,
+        md5: session.blockList[0] || '',
+        storage: 'TERABOX_CLOUD',
+        uploadedAt: new Date().toISOString(),
+      },
+    });
+  } catch (err) {
+    return res.status(502).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to finalize file on TeraBox.',
+    });
+  }
+});
+
+app.delete('/api/terabox/upload/cancel/:sessionId', requireAdmin, (req, res) => {
+  const sessionId = String(req.params.sessionId || '').trim();
+  teraboxUploadSessions.delete(sessionId);
+  return res.json({ ok: true });
+});
+
+// Legacy Render disk staging endpoints permanently disabled (Cloud Storage Only)
 app.all(['/api/upload', '/api/upload/*'], requireAdmin, (_req, res) => {
   return res.status(410).json({
     ok: false,
-    error: 'Local Render staging uploads are disabled. Files stream directly to DarkRed Cloud Native S3.',
+    error: 'Local Render staging uploads are disabled. Files stream directly to Cloud Storage.',
   });
 });
 

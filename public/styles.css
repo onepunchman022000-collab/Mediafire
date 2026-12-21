@@ -2072,3 +2072,134 @@ button, input, select, textarea {
   grid-template-columns: minmax(0, 1fr);
 }
 
+/* TeraBox Cloud Connection & Upload Target */
+.storage-target-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.storage-target-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.cloud-status-stack {
+  padding: 12px 14px;
+  background: var(--surface-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  margin-bottom: 16px;
+}
+
+.conn-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.conn-pane[hidden] {
+  display: none;
+}
+
+.tb-quota-box {
+  padding: 12px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  background: var(--surface-input);
+}
+
+.tb-quota-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.tb-account-name {
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tb-connected-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tb-auth-tabs {
+  width: 100%;
+}
+
+.tb-auth-tabs .seg-btn {
+  flex: 1 1 50%;
+}
+
+.tb-oauth-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.tb-helper-note {
+  margin: 0 0 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-dim);
+  word-break: break-word;
+}
+
+.tb-browse-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+  max-height: 440px;
+  overflow-y: auto;
+}
+
+.tb-browse-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.tb-browse-row:last-child {
+  border-bottom: 0;
+}
+
+.tb-browse-info {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.tb-browse-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tb-browse-meta {
+  font-size: 12px;
+  color: var(--text-dim);
+  margin-top: 2px;
+}
+
+@media (max-width: 720px) {
+  .tb-oauth-actions {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
