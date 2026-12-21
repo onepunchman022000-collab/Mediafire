@@ -98,15 +98,7 @@
         <div class="panel-head">
           <div>
             <h2 class="panel-title">Upload Mod, XAPK, APK, ZIP or LUA</h2>
-            <p class="panel-sub" id="upload-target-desc">Select files to edit Name, Version, Category, Owner, YouTube Link, Description, and Cover Photo before streaming directly to Cloud Storage.</p>
-          </div>
-          <div class="storage-target-wrap">
-            <span class="storage-target-label">Upload To</span>
-            <div class="segmented" role="tablist" aria-label="Active upload cloud storage">
-              <button type="button" id="target-gdrive-btn" class="seg-btn" data-storage-target="GOOGLE_DRIVE" role="tab" aria-selected="false">Google Drive</button>
-              <button type="button" id="target-terabox-btn" class="seg-btn" data-storage-target="TERABOX_CLOUD" role="tab" aria-selected="false">TeraBox Cloud</button>
-              <button type="button" id="target-s3-btn" class="seg-btn is-active" data-storage-target="DARKRED_DB_URL" role="tab" aria-selected="true">DarkRed S3</button>
-            </div>
+            <p class="panel-sub" id="upload-target-desc">Select files to edit Name, Version, Category, Owner, YouTube Link, Description, and Cover Photo before streaming directly in 8 MB chunks to Google Drive.</p>
           </div>
         </div>
 
@@ -163,24 +155,17 @@
         </div>
       </section>
 
-      <!-- Cloud Storage Connections Panel (Google Drive + TeraBox + DarkRed Native S3) -->
-      <section class="panel" aria-label="Cloud storage connections">
+      <!-- Cloud Storage Connection Panel (Google Drive Only) -->
+      <section class="panel" aria-label="Google Drive storage connection">
         <div class="panel-head">
           <div>
-            <h2 class="panel-title">Cloud Storage Connection</h2>
-            <p class="panel-sub">Connect Google Drive (1-tap Sign-In), TeraBox Cloud (1 TB+), or DarkRed Native S3 (zero Render storage or RAM).</p>
-          </div>
-          <div class="segmented" role="tablist" aria-label="Cloud provider setup">
-            <button type="button" id="conn-tab-gdrive" class="seg-btn is-active" data-conn-tab="gdrive" role="tab" aria-selected="true">Google Drive</button>
-            <button type="button" id="conn-tab-terabox" class="seg-btn" data-conn-tab="terabox" role="tab" aria-selected="false">TeraBox</button>
-            <button type="button" id="conn-tab-darkred" class="seg-btn" data-conn-tab="darkred" role="tab" aria-selected="false">DarkRed S3</button>
+            <h2 class="panel-title">Google Drive Vault</h2>
+            <p class="panel-sub">Connect Google Drive (saved login) to stream APKs, ZIPs, LUAs, and covers with zero Render storage or RAM.</p>
           </div>
         </div>
 
         <div class="cloud-status-stack">
-          <div id="gd-status-text" class="db-state" style="margin-bottom:6px;">Google Drive: Checking...</div>
-          <div id="tb-status-text" class="db-state" style="margin-bottom:6px;">TeraBox: Checking...</div>
-          <div id="db-status-text" class="db-state" style="margin-bottom:0;">DarkRed S3: Checking...</div>
+          <div id="gd-status-text" class="db-state" style="margin-bottom:0;">Google Drive: Checking...</div>
         </div>
 
         <!-- Google Drive Connection Pane -->
@@ -206,98 +191,35 @@
 
           <div id="gd-signedout-box" class="gd-signedout-box">
             <p id="gd-signin-note" class="tb-helper-note" style="margin-bottom:10px;">Sign in with Google to stream APKs, XAPKs, ZIPs, LUAs, and cover photos directly into your Google Drive vault folder — zero Render disk or RAM used.</p>
-            <button type="button" id="gd-signin-btn" class="gsi-material-button" aria-label="Sign in with Google">
-              <div class="gsi-material-button-state"></div>
-              <div class="gsi-material-button-content-wrapper">
-                <div class="gsi-material-button-icon">
-                  <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" style="display:block;">
-                    <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"></path>
-                    <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"></path>
-                    <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"></path>
-                    <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"></path>
-                    <path fill="none" d="M0 0h48v48H0z"></path>
-                  </svg>
+            <div class="tb-connected-actions" style="flex-wrap:wrap;gap:8px;align-items:center;">
+              <button type="button" id="gd-signin-btn" class="gsi-material-button" aria-label="Sign in with Google">
+                <div class="gsi-material-button-state"></div>
+                <div class="gsi-material-button-content-wrapper">
+                  <div class="gsi-material-button-icon">
+                    <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" style="display:block;">
+                      <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"></path>
+                      <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"></path>
+                      <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"></path>
+                      <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"></path>
+                      <path fill="none" d="M0 0h48v48H0z"></path>
+                    </svg>
+                  </div>
+                  <span id="gd-signin-btn-label" class="gsi-material-button-contents">Sign in with Google</span>
                 </div>
-                <span class="gsi-material-button-contents">Sign in with Google</span>
+              </button>
+              <button type="button" id="gd-switch-btn" class="btn btn-secondary" style="min-height:40px;padding:6px 12px;" hidden>Switch Account</button>
+            </div>
+            <div id="gd-domain-help" class="gd-domain-help" hidden>
+              <div class="gd-domain-help-title">Domain not authorized for Google Sign-In</div>
+              <p class="tb-helper-note" style="margin-bottom:8px;">
+                Add <span id="gd-domain-host" class="mono" style="color:var(--text);"></span> to Firebase Console &rarr; Authentication &rarr; Settings &rarr; Authorized domains, or sign in from the AI Studio app URL.
+              </p>
+              <div class="tb-connected-actions">
+                <button type="button" id="gd-copy-domain-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;">Copy Domain</button>
+                <a id="gd-console-link" class="btn btn-secondary" href="https://console.firebase.google.com/" target="_blank" rel="noopener noreferrer" style="min-height:36px;padding:6px 12px;">Firebase Authorized Domains</a>
               </div>
-            </button>
-          </div>
-        </div>
-
-        <!-- TeraBox Connection Pane -->
-        <div id="conn-pane-terabox" class="conn-pane">
-          <div id="tb-quota-wrap" class="tb-quota-box" hidden>
-            <div class="tb-quota-top">
-              <span id="tb-account-label" class="tb-account-name">TeraBox</span>
-              <span id="tb-quota-text" class="mono tabular">0 B / 0 B</span>
-            </div>
-            <div class="progress-track" style="margin-bottom:10px;">
-              <div id="tb-quota-fill" class="progress-fill"></div>
-            </div>
-            <div class="tb-connected-actions">
-              <button type="button" id="tb-browse-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;flex:1 1 auto;">Browse Files</button>
-              <button type="button" id="tb-disconnect-btn" class="btn btn-danger" style="min-height:36px;padding:6px 12px;">Disconnect</button>
             </div>
           </div>
-
-          <div class="segmented tb-auth-tabs" role="tablist" aria-label="TeraBox sign-in method">
-            <button type="button" id="tb-mode-cookie-btn" class="seg-btn is-active" data-tb-auth-mode="cookie" role="tab" aria-selected="true">Session Cookie (ndus)</button>
-            <button type="button" id="tb-mode-oauth-btn" class="seg-btn" data-tb-auth-mode="oauth" role="tab" aria-selected="false">Open Platform OAuth</button>
-          </div>
-
-          <form id="tb-connect-form" novalidate>
-            <div class="form-grid-2">
-              <div class="field">
-                <label class="field-label" for="tb-domain">TeraBox Domain</label>
-                <select id="tb-domain" class="select">
-                  <option value="www.terabox.com">www.terabox.com</option>
-                  <option value="1024terabox.com">1024terabox.com</option>
-                  <option value="teraboxapp.com">teraboxapp.com</option>
-                  <option value="dm.terabox.com">dm.terabox.com</option>
-                </select>
-              </div>
-              <div class="field">
-                <label class="field-label" for="tb-folder">Vault Folder</label>
-                <input id="tb-folder" class="input mono" type="text" value="/DarkRedVault" placeholder="/DarkRedVault" />
-              </div>
-            </div>
-
-            <div id="tb-cookie-pane">
-              <div class="field">
-                <label class="field-label" for="tb-cookie">TeraBox Cookie (ndus)</label>
-                <input id="tb-cookie" class="input mono" type="password" autocomplete="off" placeholder="Paste ndus value or full Cookie header" />
-              </div>
-              <p class="tb-helper-note">Sign in on terabox.com, open DevTools (F12) -> Application -> Cookies, and copy the <span class="mono">ndus</span> value.</p>
-              <button type="submit" id="tb-connect-btn" class="btn btn-primary" style="width:100%;">Connect TeraBox</button>
-            </div>
-
-            <div id="tb-oauth-pane" hidden>
-              <div class="field">
-                <label class="field-label" for="tb-access-token">Access Token (Optional Direct Connect)</label>
-                <input id="tb-access-token" class="input mono" type="password" autocomplete="off" placeholder="Paste Open Platform access_token" />
-              </div>
-              <div class="tb-oauth-actions">
-                <button type="button" id="tb-connect-token-btn" class="btn btn-secondary">Connect Token</button>
-                <button type="button" id="tb-oauth-popup-btn" class="btn btn-primary">Authorize via OAuth</button>
-              </div>
-              <p class="tb-helper-note">OAuth Callback URL: <span id="tb-oauth-callback-url" class="mono"></span></p>
-            </div>
-          </form>
-        </div>
-
-        <!-- DarkRed Native S3 Connection Pane -->
-        <div id="conn-pane-darkred" class="conn-pane" hidden>
-          <form id="connect-form">
-            <div class="field">
-              <label class="field-label" for="hosted-url">DARKRED_HOSTED_URL</label>
-              <input id="hosted-url" class="input mono" type="text" placeholder="https://example-darkred-host.onrender.com" />
-            </div>
-            <div class="field">
-              <label class="field-label" for="db-url">DARKRED_DB_URL</label>
-              <input id="db-url" class="input mono" type="password" autocomplete="off" placeholder="Enter DARKRED_DB_URL connection string" />
-            </div>
-            <button type="submit" id="connect-btn" class="btn btn-secondary" style="width:100%;">Connect Database</button>
-          </form>
         </div>
       </section>
     </div>
@@ -435,25 +357,6 @@
     </div>
   </div>
 
-  <!-- Browse & Publish TeraBox Folder Modal -->
-  <div id="tb-browse-modal" class="modal-backdrop" hidden>
-    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="tb-browse-title">
-      <div class="modal-head">
-        <div>
-          <h2 id="tb-browse-title" class="panel-title">TeraBox Cloud Folder</h2>
-          <p id="tb-browse-path" class="mod-cell-file">/DarkRedVault</p>
-        </div>
-        <div class="staged-top-actions">
-          <button type="button" id="tb-browse-up-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;">Up</button>
-          <button type="button" id="tb-browse-refresh-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;">Refresh</button>
-          <button type="button" id="tb-browse-close-btn" class="btn btn-ghost" style="min-height:36px;padding:6px 12px;">Close</button>
-        </div>
-      </div>
-
-      <div id="tb-browse-banner" class="banner" role="alert"></div>
-      <div id="tb-browse-list" class="tb-browse-list"></div>
-    </div>
-  </div>
 
   <!-- Browse & Publish Google Drive Vault Modal -->
   <div id="gd-browse-modal" class="modal-backdrop" hidden>

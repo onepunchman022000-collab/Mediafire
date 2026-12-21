@@ -28,30 +28,32 @@
     files: [],
     removedFileIds: [],
     pendingFiles: [],
-    storage: 'DARKRED_DB_URL',
+    storage: 'GOOGLE_DRIVE',
     isSaving: false,
   };
   let uploadCanceled = false;
-  let isCloudConnected = false;
-  let currentCloudBucket = '';
-  let isTeraBoxConnected = false;
-  let teraBoxInfo = null;
   let isGoogleDriveConnected = false;
   let googleDriveInfo = null;
   // Strictly in-memory OAuth access token (never localStorage/sessionStorage)
   let googleDriveAccessToken = '';
   let activeGoogleDriveSessionId = '';
+  let gdSignedInEmail = '';
+  let gdSilentClientId = '';
+  let gdScopes = ['https://www.googleapis.com/auth/drive.file'];
+  let gdSilentClient = null;
+  let gdSilentResolve = null;
+  let gdSilentReject = null;
+  let gdSilentPromise = null;
+  let gdSilentTriedForEmail = '';
   let gdFirebaseSdk = null;
   let gdFirebaseAuth = null;
+  let gdFirebaseProjectId = '';
+  let gdGsiClient = null;
+  let gdGsiPromiseResolve = null;
+  let gdGsiPromiseReject = null;
+  let gdPreloadPromise = null;
   let gdConfirmResolver = null;
-  let activeStorageProvider = 'DARKRED_DB_URL';
-  let activeConnTab = 'gdrive';
-  let connTabTouched = false;
-  let teraBoxAuthMode = 'cookie';
-  let activeTeraBoxSessionId = '';
-  let teraBoxBrowseDir = '/DarkRedVault';
   const GOOGLE_DRIVE_CHUNK_SIZE = 8 * 1024 * 1024;
-  const TERABOX_CHUNK_SIZE = 4 * 1024 * 1024;
   const MAX_STAGED_FILES = 100;
   const MAX_COVER_BYTES = 8 * 1024 * 1024;
   const ALLOWED_CATEGORIES = new Set(['mod', 'xapk', 'apk', 'zip', 'lua']);
@@ -302,16 +304,11 @@
     }
     closeAdminLiveStream();
     isAdminUnlocked = false;
-    isCloudConnected = false;
-    currentCloudBucket = '';
-    isTeraBoxConnected = false;
-    teraBoxInfo = null;
     isGoogleDriveConnected = false;
     googleDriveInfo = null;
     googleDriveAccessToken = '';
     activeGoogleDriveSessionId = '';
-    activeStorageProvider = 'DARKRED_DB_URL';
-    activeTeraBoxSessionId = '';
+    gdSilentTriedForEmail = '';
     isUploading = false;
     adminToken = '';
     adminMods = [];
@@ -319,8 +316,8 @@
       window.DarkRedCropper.close();
     }
     closeEditModal();
-    closeTeraBoxBrowseModal();
     closeGoogleDriveBrowseModal();
+    hideGdDomainHelp();
     resolveGdConfirm(false);
     clearStagedFiles();
     pendingDeleteId = '';
@@ -405,11 +402,7 @@
       tdStorage.className = 'mono';
       tdStorage.style.fontSize = '12px';
       tdStorage.style.color = 'var(--text-muted)';
-      tdStorage.textContent = m.storage === 'GOOGLE_DRIVE'
-        ? 'Google Drive'
-        : m.storage === 'TERABOX_CLOUD'
-          ? 'TeraBox'
-          : 'Native S3';
+      tdStorage.textContent = m.storage === 'GOOGLE_DRIVE' ? 'Google Drive' : 'Legacy Cloud';
       tr.appendChild(tdStorage);
 
       const tdAct = document.createElement('td');
@@ -498,43 +491,15 @@
     }
   }
 
-  function syncStorageTargetUi() {
-    document.querySelectorAll('[data-storage-target]').forEach((btn) => {
-      const target = btn.getAttribute('data-storage-target');
-      const active = target === activeStorageProvider;
-      btn.classList.toggle('is-active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
-    const descEl = document.getElementById('upload-target-desc');
-    if (descEl) {
-      if (activeStorageProvider === 'GOOGLE_DRIVE') {
-        descEl.textContent = 'Select files to edit Name, Version, Category, Owner, YouTube Link, Description, and Cover Photo before streaming directly in 8 MB chunks to Google Drive.';
-      } else if (activeStorageProvider === 'TERABOX_CLOUD') {
-        descEl.textContent = 'Select files to edit Name, Version, Category, Owner, YouTube Link, Description, and Cover Photo before streaming directly in 4 MB chunks to TeraBox Cloud.';
-      } else {
-        descEl.textContent = 'Select files to edit Name, Version, Category, Owner, YouTube Link, Description, and Cover Photo before streaming directly to DarkRed Native S3.';
-      }
-    }
-  }
-
-  function syncConnTabUi() {
-    document.querySelectorAll('[data-conn-tab]').forEach((btn) => {
-      const tab = btn.getAttribute('data-conn-tab');
-      const active = tab === activeConnTab;
-      btn.classList.toggle('is-active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
-    const gdPane = document.getElementById('conn-pane-gdrive');
-    const tbPane = document.getElementById('conn-pane-terabox');
-    const drPane = document.getElementById('conn-pane-darkred');
-    if (gdPane) gdPane.hidden = activeConnTab !== 'gdrive';
-    if (tbPane) tbPane.hidden = activeConnTab !== 'terabox';
-    if (drPane) drPane.hidden = activeConnTab !== 'darkred';
+  function getSavedGoogleEmail() {
+    return (googleDriveInfo && googleDriveInfo.email) || gdSignedInEmail || '';
   }
 
   function renderGoogleDriveStatus(gdData) {
-    googleDriveInfo = gdData && typeof gdData === 'object' ? gdData : null;
-    isGoogleDriveConnected = Boolean(googleDriveInfo && googleDriveInfo.connected);
+    if (gdData !== undefined) {
+      googleDriveInfo = gdData && typeof gdData === 'object' ? gdData : null;
+      isGoogleDriveConnected = Boolean(googleDriveInfo && googleDriveInfo.connected);
+    }
 
     const statusEl = document.getElementById('gd-status-text');
     const quotaWrap = document.getElementById('gd-quota-wrap');
@@ -545,6 +510,8 @@
     const signedOutBox = document.getElementById('gd-signedout-box');
     const signinNoteEl = document.getElementById('gd-signin-note');
     const signinBtn = document.getElementById('gd-signin-btn');
+    const signinBtnLabel = document.getElementById('gd-signin-btn-label');
+    const switchBtn = document.getElementById('gd-switch-btn');
 
     const folderName = (googleDriveInfo && googleDriveInfo.folderName) || 'DarkRedVault';
     if (folderInput && googleDriveInfo && googleDriveInfo.folderName && !folderInput.matches(':focus')) {
@@ -552,22 +519,35 @@
     }
 
     const available = !googleDriveInfo || googleDriveInfo.available !== false;
+    const savedEmail = getSavedGoogleEmail();
+
+    if (signinBtnLabel) {
+      signinBtnLabel.textContent = savedEmail ? 'Continue as ' + savedEmail : 'Sign in with Google';
+    }
+    if (signinBtn) {
+      signinBtn.setAttribute('aria-label', savedEmail ? 'Continue as ' + savedEmail : 'Sign in with Google');
+      signinBtn.disabled = !available;
+    }
+    if (switchBtn) {
+      switchBtn.hidden = !savedEmail || Boolean(googleDriveAccessToken);
+      switchBtn.disabled = !available;
+    }
 
     if (isGoogleDriveConnected) {
-      const label = googleDriveInfo.email || googleDriveInfo.displayName || 'Google Drive';
+      const label = savedEmail || (googleDriveInfo && googleDriveInfo.displayName) || 'Google Drive';
       if (statusEl) {
         if (googleDriveAccessToken) {
           statusEl.textContent = 'Google Drive Connected: ' + label + ' · ' + folderName;
           statusEl.className = 'db-state is-ok';
         } else {
-          statusEl.textContent = 'Google Drive Linked (' + label + ') · Click Sign in with Google below to upload/browse.';
+          statusEl.textContent = 'Google Drive Saved (' + label + ') · Tap Continue below to unlock uploads & browsing.';
           statusEl.className = 'db-state is-warn';
         }
       }
       if (quotaWrap) {
         quotaWrap.hidden = false;
-        if (accLabelEl) accLabelEl.textContent = googleDriveInfo.displayName || label;
-        const q = googleDriveInfo.quota;
+        if (accLabelEl) accLabelEl.textContent = (googleDriveInfo && googleDriveInfo.displayName) || label;
+        const q = googleDriveInfo && googleDriveInfo.quota;
         if (q && Number(q.total) > 0) {
           const used = Number(q.used) || 0;
           const total = Number(q.total) || 1;
@@ -583,94 +563,30 @@
         signedOutBox.hidden = Boolean(googleDriveAccessToken);
       }
       if (signinNoteEl && !googleDriveAccessToken) {
-        signinNoteEl.textContent = 'Your Google Drive vault (' + label + ') is live for public downloads. Tap Sign in with Google below to unlock uploads, file browsing, or deletions in this browser tab.';
+        signinNoteEl.textContent = 'Your Google Drive login (' + label + ') is saved and public downloads are active. Tap Continue below to refresh upload and file-browsing access in 1 tap.';
       }
     } else {
       if (statusEl) {
-        statusEl.textContent = available
-          ? 'Google Drive: Not connected. Tap Sign in with Google below (recommended for Android).'
-          : 'Google Drive: Sign-in configuration unavailable.';
-        statusEl.className = 'db-state is-warn';
+        if (googleDriveAccessToken) {
+          statusEl.textContent = 'Google Drive Authorized · Linking vault folder...';
+          statusEl.className = 'db-state is-ok';
+        } else if (savedEmail) {
+          statusEl.textContent = 'Google Account Saved (' + savedEmail + ') · Tap Continue below to connect Google Drive.';
+          statusEl.className = 'db-state is-warn';
+        } else {
+          statusEl.textContent = available
+            ? 'Google Drive: Not connected. Tap Sign in with Google below.'
+            : 'Google Drive: Sign-in configuration unavailable.';
+          statusEl.className = 'db-state is-warn';
+        }
       }
       if (quotaWrap) quotaWrap.hidden = true;
       if (signedOutBox) signedOutBox.hidden = false;
       if (signinNoteEl) {
-        signinNoteEl.textContent = 'Sign in with Google to stream APKs, XAPKs, ZIPs, LUAs, and cover photos directly into your Google Drive vault folder — zero Render disk or RAM used.';
+        signinNoteEl.textContent = savedEmail
+          ? 'Your Google login (' + savedEmail + ') is remembered on this browser. Tap Continue below to link your Google Drive vault folder.'
+          : 'Sign in with Google to stream APKs, XAPKs, ZIPs, LUAs, and cover photos directly into your Google Drive vault folder — zero Render disk or RAM used.';
       }
-    }
-    if (signinBtn) {
-      signinBtn.disabled = !available;
-    }
-  }
-
-  function syncTeraBoxAuthModeUi() {
-    document.querySelectorAll('[data-tb-auth-mode]').forEach((btn) => {
-      const mode = btn.getAttribute('data-tb-auth-mode');
-      const active = mode === teraBoxAuthMode;
-      btn.classList.toggle('is-active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
-    const cookiePane = document.getElementById('tb-cookie-pane');
-    const oauthPane = document.getElementById('tb-oauth-pane');
-    if (cookiePane) cookiePane.hidden = teraBoxAuthMode !== 'cookie';
-    if (oauthPane) oauthPane.hidden = teraBoxAuthMode !== 'oauth';
-  }
-
-  function renderTeraBoxStatus(tbData) {
-    teraBoxInfo = tbData && typeof tbData === 'object' ? tbData : null;
-    isTeraBoxConnected = Boolean(teraBoxInfo && teraBoxInfo.connected);
-
-    const tbStatusEl = document.getElementById('tb-status-text');
-    const quotaWrap = document.getElementById('tb-quota-wrap');
-    const accLabelEl = document.getElementById('tb-account-label');
-    const quotaTextEl = document.getElementById('tb-quota-text');
-    const quotaFillEl = document.getElementById('tb-quota-fill');
-    const domainEl = document.getElementById('tb-domain');
-    const folderEl = document.getElementById('tb-folder');
-    const callbackEl = document.getElementById('tb-oauth-callback-url');
-
-    if (callbackEl) {
-      callbackEl.textContent = window.location.origin + '/auth/terabox/callback';
-    }
-    if (teraBoxInfo) {
-      if (domainEl && teraBoxInfo.domain && !domainEl.matches(':focus')) {
-        domainEl.value = teraBoxInfo.domain;
-      }
-      if (folderEl && teraBoxInfo.folder && !folderEl.matches(':focus')) {
-        folderEl.value = teraBoxInfo.folder;
-        teraBoxBrowseDir = teraBoxInfo.folder;
-      }
-    }
-
-    if (isTeraBoxConnected) {
-      const modeTag = teraBoxInfo.mode === 'oauth' ? 'OAuth' : 'Cookie';
-      const label = teraBoxInfo.accountLabel || teraBoxInfo.domain || 'TeraBox';
-      const folder = teraBoxInfo.folder || '/DarkRedVault';
-      if (tbStatusEl) {
-        tbStatusEl.textContent = 'TeraBox Connected (' + modeTag + '): ' + label + ' · ' + folder;
-        tbStatusEl.className = 'db-state is-ok';
-      }
-      if (quotaWrap) {
-        quotaWrap.hidden = false;
-        const q = teraBoxInfo.quota;
-        if (accLabelEl) accLabelEl.textContent = label + ' (' + modeTag + ')';
-        if (q && Number(q.total) > 0) {
-          const used = Number(q.used) || 0;
-          const total = Number(q.total) || 1;
-          const pct = Math.max(0, Math.min(100, (used / total) * 100));
-          if (quotaTextEl) quotaTextEl.textContent = formatBytes(used) + ' / ' + formatBytes(total);
-          if (quotaFillEl) quotaFillEl.style.transform = 'scaleX(' + (pct / 100).toFixed(4) + ')';
-        } else {
-          if (quotaTextEl) quotaTextEl.textContent = 'Connected';
-          if (quotaFillEl) quotaFillEl.style.transform = 'scaleX(0)';
-        }
-      }
-    } else {
-      if (tbStatusEl) {
-        tbStatusEl.textContent = 'TeraBox Cloud: Not connected. Paste your ndus cookie or authorize via OAuth below.';
-        tbStatusEl.className = 'db-state is-warn';
-      }
-      if (quotaWrap) quotaWrap.hidden = true;
     }
   }
 
@@ -683,7 +599,7 @@
       ]);
 
       if (statsRes.status === 401 || modsRes.status === 401) {
-        forceLockout('Your admin session expired. Please sign in again.');
+        forceLockout('Your admin session expired.');
         return;
       }
 
@@ -697,45 +613,18 @@
         document.getElementById('kpi-loves').textContent = String(Number(s.totalLoves) || 0);
         document.getElementById('kpi-downloads').textContent = String(Number(s.totalDownloads) || 0);
 
-        if (statsData.hostedUrl) {
-          document.getElementById('hosted-url').value = statsData.hostedUrl;
-        }
-        const dbText = document.getElementById('db-status-text');
-        isCloudConnected = Boolean(statsData.remote && statsData.remote.connected);
-        currentCloudBucket = (statsData.remote && statsData.remote.bucket) || '';
-        if (isCloudConnected) {
-          dbText.textContent = 'DarkRed Native S3 Connected: ' + (statsData.remote.projectName || 'DarkRed') + ' (bucket ' + (currentCloudBucket || 'default') + ')';
-          dbText.className = 'db-state is-ok';
-        } else if (statsData.hasDbUrl) {
-          dbText.textContent = 'DarkRed Native S3 unreachable (' + ((statsData.remote && statsData.remote.error) || 'disconnected') + ').';
-          dbText.className = 'db-state is-warn';
-        } else {
-          dbText.textContent = 'DarkRed Native S3: Not connected (enter DARKRED_DB_URL in DarkRed S3 tab).';
-          dbText.className = 'db-state is-warn';
-        }
-
         renderGoogleDriveStatus(statsData.googleDrive || null);
-        renderTeraBoxStatus(statsData.terabox || null);
-        activeStorageProvider = statsData.activeStorageProvider === 'GOOGLE_DRIVE'
-          ? 'GOOGLE_DRIVE'
-          : statsData.activeStorageProvider === 'TERABOX_CLOUD'
-            ? 'TERABOX_CLOUD'
-            : (isGoogleDriveConnected && !isCloudConnected && !isTeraBoxConnected
-                ? 'GOOGLE_DRIVE'
-                : isTeraBoxConnected && !isCloudConnected
-                  ? 'TERABOX_CLOUD'
-                  : 'DARKRED_DB_URL');
-
-        if (!connTabTouched) {
-          activeConnTab = activeStorageProvider === 'GOOGLE_DRIVE'
-            ? 'gdrive'
-            : activeStorageProvider === 'TERABOX_CLOUD'
-              ? 'terabox'
-              : (!isCloudConnected ? 'gdrive' : 'darkred');
+        if (statsData.googleDrive && statsData.googleDrive.available) {
+          void preloadGoogleSignInSdk()
+            .then(() => {
+              const savedEmail = getSavedGoogleEmail();
+              if (savedEmail && !googleDriveAccessToken) {
+                return trySilentGoogleDriveTokenRefresh(savedEmail);
+              }
+              return false;
+            })
+            .catch(() => {});
         }
-        syncStorageTargetUi();
-        syncConnTabUi();
-        syncTeraBoxAuthModeUi();
       }
 
       if (modsRes.ok && modsData.ok) {
@@ -1494,336 +1383,10 @@
         headers: authHeaders(),
       }).catch(() => false);
     }
-    if (activeTeraBoxSessionId) {
-      const sid = activeTeraBoxSessionId;
-      activeTeraBoxSessionId = '';
-      fetch('/api/terabox/upload/cancel/' + encodeURIComponent(sid), {
-        method: 'DELETE',
-        credentials: 'same-origin',
-        headers: authHeaders(),
-      }).catch(() => false);
-    }
     isUploading = false;
     resetProgressUi();
     renderStagedQueue();
     setBanner('admin-banner', 'Upload canceled. Your staged files and edits are still ready.', 'warn');
-  }
-
-  function makeUniqueS3Prefix(folder) {
-    const rand = Math.random().toString(36).slice(2, 8);
-    return folder + '/' + Date.now().toString(36) + '-' + rand;
-  }
-
-  // RFC 1321 MD5 for 4 MB TeraBox chunk slices (keeps browser RAM bounded to ~4 MB)
-  const MD5_K = [
-    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
-  ];
-  const MD5_S = [
-    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-  ];
-
-  function md5ArrayBuffer(arrayBuffer) {
-    const src = new Uint8Array(arrayBuffer);
-    const origLen = src.length;
-    const bitLen = origLen * 8;
-    const padLen = ((origLen + 8) >> 6) + 1;
-    const words = new Uint32Array(padLen * 16);
-    for (let i = 0; i < origLen; i += 1) {
-      words[i >> 2] |= src[i] << ((i % 4) * 8);
-    }
-    words[origLen >> 2] |= 0x80 << ((origLen % 4) * 8);
-    words[words.length - 2] = bitLen >>> 0;
-    words[words.length - 1] = Math.floor(bitLen / 0x100000000) >>> 0;
-
-    let a0 = 0x67452301;
-    let b0 = 0xefcdab89;
-    let c0 = 0x98badcfe;
-    let d0 = 0x10325476;
-
-    for (let offset = 0; offset < words.length; offset += 16) {
-      let a = a0;
-      let b = b0;
-      let c = c0;
-      let d = d0;
-      for (let i = 0; i < 64; i += 1) {
-        let f;
-        let g;
-        if (i < 16) {
-          f = (b & c) | (~b & d);
-          g = i;
-        } else if (i < 32) {
-          f = (d & b) | (~d & c);
-          g = (5 * i + 1) % 16;
-        } else if (i < 48) {
-          f = b ^ c ^ d;
-          g = (3 * i + 5) % 16;
-        } else {
-          f = c ^ (b | ~d);
-          g = (7 * i) % 16;
-        }
-        const temp = d;
-        d = c;
-        c = b;
-        const x = (a + f + MD5_K[i] + (words[offset + g] | 0)) | 0;
-        const s = MD5_S[i];
-        b = (b + ((x << s) | (x >>> (32 - s)))) | 0;
-        a = temp;
-      }
-      a0 = (a0 + a) | 0;
-      b0 = (b0 + b) | 0;
-      c0 = (c0 + c) | 0;
-      d0 = (d0 + d) | 0;
-    }
-
-    const out = [a0, b0, c0, d0];
-    let hex = '';
-    for (let i = 0; i < 4; i += 1) {
-      const w = out[i] >>> 0;
-      for (let bIdx = 0; bIdx < 4; bIdx += 1) {
-        hex += ((w >>> (bIdx * 8)) & 0xff).toString(16).padStart(2, '0');
-      }
-    }
-    return hex;
-  }
-
-  async function computeTeraBoxBlockList(file) {
-    const size = Number(file.size) || 0;
-    if (size <= 0) return [];
-    const blocks = [];
-    for (let start = 0; start < size; start += TERABOX_CHUNK_SIZE) {
-      if (uploadCanceled) return [];
-      const end = Math.min(size, start + TERABOX_CHUNK_SIZE);
-      const buf = await file.slice(start, end).arrayBuffer();
-      blocks.push(md5ArrayBuffer(buf));
-    }
-    return blocks;
-  }
-
-  function uploadPartToTeraBox({ sessionId, partseq, blob, fileName, onChunkProgress }) {
-    return new Promise((resolve, reject) => {
-      if (uploadCanceled) {
-        resolve({ canceled: true });
-        return;
-      }
-      const xhr = new XMLHttpRequest();
-      activeXhr = xhr;
-      xhr.open(
-        'POST',
-        '/api/terabox/upload/part/' + encodeURIComponent(sessionId) + '?partseq=' + encodeURIComponent(String(partseq))
-      );
-      xhr.withCredentials = true;
-      xhr.setRequestHeader('X-Requested-With', 'DarkRedAdmin');
-      if (adminToken) {
-        xhr.setRequestHeader('Authorization', 'Bearer ' + adminToken);
-      }
-
-      const partSize = Number(blob.size) || 0;
-      xhr.upload.addEventListener('progress', (event) => {
-        if (activeXhr !== xhr) return;
-        const loaded = event.lengthComputable && event.total > 0
-          ? Math.min(partSize, Math.round((event.loaded / event.total) * partSize))
-          : Math.min(partSize, event.loaded || 0);
-        if (typeof onChunkProgress === 'function') onChunkProgress(loaded);
-      });
-
-      xhr.addEventListener('load', () => {
-        if (activeXhr === xhr) activeXhr = null;
-        if (xhr.status === 401) {
-          forceLockout('Your admin session expired.');
-          resolve({ unauthorized: true });
-          return;
-        }
-        let data = {};
-        try {
-          data = JSON.parse(xhr.responseText || '{}');
-        } catch {
-          data = {};
-        }
-        if (xhr.status < 200 || xhr.status >= 300 || !data.ok) {
-          reject(new Error(data.error || 'TeraBox chunk ' + (partseq + 1) + ' upload failed (HTTP ' + xhr.status + ').'));
-          return;
-        }
-        if (typeof onChunkProgress === 'function') onChunkProgress(partSize);
-        resolve({ ok: true, data });
-      });
-
-      xhr.addEventListener('error', () => {
-        if (activeXhr === xhr) activeXhr = null;
-        reject(new Error('NETWORK_ERROR'));
-      });
-
-      xhr.addEventListener('abort', () => {
-        if (activeXhr === xhr) activeXhr = null;
-        resolve({ canceled: true });
-      });
-
-      const form = new FormData();
-      form.append('file', blob, fileName || 'chunk.bin');
-      xhr.send(form);
-    });
-  }
-
-  async function uploadFileToTeraBox({ file, purpose, onProgress, onFinalizing }) {
-    if (uploadCanceled) return { canceled: true };
-    const blockList = await computeTeraBoxBlockList(file);
-    if (uploadCanceled) return { canceled: true };
-
-    const initRes = await fetch('/api/terabox/upload/init', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        purpose: purpose === 'cover' ? 'cover' : 'release',
-        fileName: file.name,
-        sizeBytes: Number(file.size) || 0,
-        blockList,
-      }),
-    });
-
-    if (initRes.status === 401) {
-      forceLockout('Your admin session expired.');
-      return { unauthorized: true };
-    }
-    const initData = await initRes.json().catch(() => ({}));
-    if (!initRes.ok || !initData.ok) {
-      throw new Error(initData.error || 'Could not initialize TeraBox upload.');
-    }
-
-    const totalSize = Number(file.size) || 0;
-    if (initData.rapidUpload) {
-      if (typeof onProgress === 'function') onProgress(totalSize);
-      return { ok: true, data: initData };
-    }
-
-    const sessionId = String(initData.uploadSessionId || '');
-    if (!sessionId) {
-      throw new Error('TeraBox upload session ID missing.');
-    }
-    activeTeraBoxSessionId = sessionId;
-
-    const totalParts = blockList.length;
-    let bytesDone = 0;
-    for (let i = 0; i < totalParts; i += 1) {
-      if (uploadCanceled) return { canceled: true };
-      const start = i * TERABOX_CHUNK_SIZE;
-      const end = Math.min(totalSize, start + TERABOX_CHUNK_SIZE);
-      const chunkBlob = file.slice(start, end);
-      const partRes = await uploadPartToTeraBox({
-        sessionId,
-        partseq: i,
-        blob: chunkBlob,
-        fileName: file.name,
-        onChunkProgress: (loadedInPart) => {
-          if (typeof onProgress === 'function') {
-            onProgress(Math.min(totalSize, bytesDone + loadedInPart));
-          }
-        },
-      });
-      if (!partRes || partRes.unauthorized || partRes.canceled) {
-        return partRes || { canceled: true };
-      }
-      bytesDone += end - start;
-    }
-
-    if (uploadCanceled) return { canceled: true };
-    if (typeof onFinalizing === 'function') onFinalizing();
-
-    const completeRes = await fetch('/api/terabox/upload/complete/' + encodeURIComponent(sessionId), {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-    });
-    activeTeraBoxSessionId = '';
-    if (completeRes.status === 401) {
-      forceLockout('Your admin session expired.');
-      return { unauthorized: true };
-    }
-    const completeData = await completeRes.json().catch(() => ({}));
-    if (!completeRes.ok || !completeData.ok) {
-      throw new Error(completeData.error || 'Failed to finalize file on TeraBox.');
-    }
-    if (typeof onProgress === 'function') onProgress(totalSize);
-    return { ok: true, data: completeData };
-  }
-
-  function streamFileToCloudS3({ file, endpoint, prefixFolder, onProgress, onFinalizing }) {
-    return new Promise((resolve, reject) => {
-      if (uploadCanceled) {
-        resolve({ canceled: true });
-        return;
-      }
-      const xhr = new XMLHttpRequest();
-      activeXhr = xhr;
-      xhr.open('POST', endpoint);
-      xhr.withCredentials = true;
-      xhr.setRequestHeader('X-Requested-With', 'DarkRedAdmin');
-      if (adminToken) {
-        xhr.setRequestHeader('Authorization', 'Bearer ' + adminToken);
-      }
-
-      const fileSize = Number(file.size) || 0;
-      let finalizingNotified = false;
-
-      xhr.upload.addEventListener('progress', (event) => {
-        if (activeXhr !== xhr) return;
-        const loaded = event.lengthComputable && event.total > 0
-          ? Math.min(fileSize, Math.round((event.loaded / event.total) * fileSize))
-          : Math.min(fileSize, event.loaded || 0);
-        if (typeof onProgress === 'function') onProgress(loaded);
-        if (event.lengthComputable && event.loaded >= event.total && !finalizingNotified) {
-          finalizingNotified = true;
-          if (typeof onFinalizing === 'function') onFinalizing();
-        }
-      });
-
-      xhr.addEventListener('load', () => {
-        if (activeXhr === xhr) activeXhr = null;
-        if (xhr.status === 401) {
-          forceLockout('Your admin session expired.');
-          resolve({ unauthorized: true });
-          return;
-        }
-        let data = {};
-        try {
-          data = JSON.parse(xhr.responseText || '{}');
-        } catch {
-          data = {};
-        }
-        if (xhr.status < 200 || xhr.status >= 300 || !data.ok) {
-          reject(new Error(data.error || 'DarkRed Native S3 upload failed (HTTP ' + xhr.status + ').'));
-          return;
-        }
-        if (typeof onProgress === 'function') onProgress(fileSize);
-        resolve({ ok: true, data });
-      });
-
-      xhr.addEventListener('error', () => {
-        if (activeXhr === xhr) activeXhr = null;
-        reject(new Error('NETWORK_ERROR'));
-      });
-
-      xhr.addEventListener('abort', () => {
-        if (activeXhr === xhr) activeXhr = null;
-        resolve({ canceled: true });
-      });
-
-      const form = new FormData();
-      // Append unique prefix BEFORE file so identical filenames never collide in Native S3
-      form.append('prefix', makeUniqueS3Prefix(prefixFolder));
-      form.append('siteName', 'DarkRed MediaFire');
-      form.append('files', file, file.name);
-      xhr.send(form);
-    });
   }
 
   function uploadChunkToGoogleDrive({ sessionId, blob, start, end, totalSize, mimeType, onChunkProgress }) {
@@ -1978,62 +1541,10 @@
     return { ok: true, data: finalData };
   }
 
-  async function uploadAssetToCloud({ file, purpose, storageTarget, onProgress, onFinalizing }) {
-    if (purpose === 'cover') {
-      if (storageTarget === 'GOOGLE_DRIVE') {
-        return uploadFileToGoogleDrive({
-          file,
-          purpose: 'cover',
-          onProgress,
-          onFinalizing,
-        });
-      }
-      // Prefer public DarkRed Native S3 cover URL when connected; fallback to TeraBox or Google Drive
-      if (isCloudConnected) {
-        return streamFileToCloudS3({
-          file,
-          endpoint: '/api/cloud/upload-cover',
-          prefixFolder: 'mediafire-covers',
-          onProgress,
-          onFinalizing,
-        });
-      }
-      if (storageTarget === 'TERABOX_CLOUD' || isTeraBoxConnected) {
-        return uploadFileToTeraBox({
-          file,
-          purpose: 'cover',
-          onProgress,
-          onFinalizing,
-        });
-      }
-      return uploadFileToGoogleDrive({
-        file,
-        purpose: 'cover',
-        onProgress,
-        onFinalizing,
-      });
-    }
-
-    if (storageTarget === 'GOOGLE_DRIVE') {
-      return uploadFileToGoogleDrive({
-        file,
-        purpose: 'release',
-        onProgress,
-        onFinalizing,
-      });
-    }
-    if (storageTarget === 'TERABOX_CLOUD') {
-      return uploadFileToTeraBox({
-        file,
-        purpose: 'release',
-        onProgress,
-        onFinalizing,
-      });
-    }
-    return streamFileToCloudS3({
+  async function uploadAssetToCloud({ file, purpose, onProgress, onFinalizing }) {
+    return uploadFileToGoogleDrive({
       file,
-      endpoint: '/api/cloud/upload-file',
-      prefixFolder: 'mediafire-render',
+      purpose: purpose === 'cover' ? 'cover' : 'release',
       onProgress,
       onFinalizing,
     });
@@ -2046,39 +1557,19 @@
       return;
     }
 
-    const uploadTarget = activeStorageProvider === 'GOOGLE_DRIVE'
-      ? 'GOOGLE_DRIVE'
-      : activeStorageProvider === 'TERABOX_CLOUD'
-        ? 'TERABOX_CLOUD'
-        : 'DARKRED_DB_URL';
-
-    if (uploadTarget === 'GOOGLE_DRIVE') {
-      if (!isGoogleDriveConnected || !googleDriveAccessToken) {
-        connTabTouched = true;
-        activeConnTab = 'gdrive';
-        syncConnTabUi();
-        setBanner(
-          'admin-banner',
-          !isGoogleDriveConnected
-            ? 'Google Drive is not connected. Click Sign in with Google on the right first.'
-            : 'Click Sign in with Google on the right to refresh your upload session.',
-          'warn'
-        );
-        return;
+    if (!isGoogleDriveConnected || !googleDriveAccessToken) {
+      const savedEmail = getSavedGoogleEmail();
+      setBanner(
+        'admin-banner',
+        savedEmail
+          ? 'Google Drive login (' + savedEmail + ') is saved — tap Continue as ' + savedEmail + ' on the right to start uploading.'
+          : 'Google Drive is not connected. Tap Sign in with Google on the right first.',
+        'warn'
+      );
+      const gdPane = document.getElementById('conn-pane-gdrive');
+      if (gdPane && typeof gdPane.scrollIntoView === 'function') {
+        gdPane.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       }
-    } else if (uploadTarget === 'TERABOX_CLOUD' && !isTeraBoxConnected) {
-      setBanner(
-        'admin-banner',
-        'TeraBox Cloud Storage is not connected. Connect TeraBox or switch Upload To -> Google Drive / DarkRed S3.',
-        'err'
-      );
-      return;
-    } else if (uploadTarget === 'DARKRED_DB_URL' && !isCloudConnected) {
-      setBanner(
-        'admin-banner',
-        'DarkRed Native S3 (DARKRED_DB_URL) is not connected. Connect your cloud bucket or switch Upload To -> Google Drive.',
-        'err'
-      );
       return;
     }
 
@@ -2107,17 +1598,12 @@
     }
 
     uploadCanceled = false;
-    activeTeraBoxSessionId = '';
     activeGoogleDriveSessionId = '';
     isUploading = true;
     setBanner('admin-banner', '', '');
     renderStagedQueue();
 
-    const cloudName = uploadTarget === 'GOOGLE_DRIVE'
-      ? 'Google Drive'
-      : uploadTarget === 'TERABOX_CLOUD'
-        ? 'TeraBox Cloud'
-        : 'DarkRed Native S3';
+    const cloudName = 'Google Drive';
     const startedAt = performance.now();
     let lastSampleTime = startedAt;
     let lastSampleBytes = 0;
@@ -2152,13 +1638,13 @@
         loaded: loadedBytes,
         total,
         etaText: forceFinishing
-          ? 'Confirming in ' + cloudName + '...'
+          ? 'Confirming in Google Drive...'
           : formatEta(effectiveSpeed > 0 ? remainingBytes / effectiveSpeed : Infinity),
       });
     };
 
     updateProgressUi({
-      phase: 'Connecting stream to ' + cloudName + '...',
+      phase: 'Connecting stream to Google Drive...',
       percent: 0,
       speedBps: 0,
       loaded: 0,
@@ -2174,19 +1660,15 @@
 
         let uploadedPhotoUrl = '';
         if (item.photoFile) {
-          const coverTargetName = uploadTarget === 'GOOGLE_DRIVE'
-            ? 'Google Drive'
-            : (isCloudConnected ? 'Native S3' : (isTeraBoxConnected ? 'TeraBox' : 'Google Drive'));
-          const coverPhase = 'Streaming cover photo to ' + coverTargetName + '...';
+          const coverPhase = 'Streaming cover photo to Google Drive...';
           const coverRes = await uploadAssetToCloud({
             file: item.photoFile,
             purpose: 'cover',
-            storageTarget: uploadTarget,
             onProgress: (bytesInFile) => {
               reportProgress(uploadedBeforeCurrentFile + bytesInFile, coverPhase, false);
             },
             onFinalizing: () => {
-              reportProgress(uploadedBeforeCurrentFile + (Number(item.photoFile.size) || 0), 'Confirming cover in ' + coverTargetName + '...', true);
+              reportProgress(uploadedBeforeCurrentFile + (Number(item.photoFile.size) || 0), 'Confirming cover in Google Drive...', true);
             },
           });
           if (!coverRes || coverRes.unauthorized || coverRes.canceled) return;
@@ -2205,29 +1687,24 @@
           const file = entry.file;
           const globalIndex = uploadedFilesDone + 1;
           const fileLabel = totalFilesCount > 1
-            ? 'Streaming file ' + globalIndex + '/' + totalFilesCount + ' to ' + cloudName + ': ' + file.name
-            : 'Streaming ' + item.title + ' to ' + cloudName + '...';
-
-          if (uploadTarget === 'TERABOX_CLOUD') {
-            reportProgress(uploadedBeforeCurrentFile, 'Hashing 4 MB slices: ' + file.name, false);
-          }
+            ? 'Streaming file ' + globalIndex + '/' + totalFilesCount + ' to Google Drive: ' + file.name
+            : 'Streaming ' + item.title + ' to Google Drive...';
 
           const streamRes = await uploadAssetToCloud({
             file,
             purpose: 'release',
-            storageTarget: uploadTarget,
             onProgress: (bytesInFile) => {
               reportProgress(uploadedBeforeCurrentFile + bytesInFile, fileLabel, false);
             },
             onFinalizing: () => {
-              reportProgress(uploadedBeforeCurrentFile + (Number(file.size) || 0), 'Confirming in ' + cloudName + '...', true);
+              reportProgress(uploadedBeforeCurrentFile + (Number(file.size) || 0), 'Confirming in Google Drive...', true);
             },
           });
 
           if (!streamRes || streamRes.unauthorized || streamRes.canceled) return;
           const cloudFile = streamRes.data && streamRes.data.file ? streamRes.data.file : null;
           if (!cloudFile || !cloudFile.id) {
-            throw new Error(cloudName + ' did not return a file ID for "' + file.name + '".');
+            throw new Error('Google Drive did not return a file ID for "' + file.name + '".');
           }
 
           if (fIdx === 0) {
@@ -2236,11 +1713,9 @@
             primaryLabel = String(entry.label || '').trim();
           } else {
             attachments.push({
-              storage: uploadTarget,
+              storage: 'GOOGLE_DRIVE',
               remoteId: cloudFile.id,
               driveFileId: cloudFile.driveFileId || '',
-              fsId: cloudFile.fsId || '',
-              remotePath: cloudFile.remotePath || '',
               md5: cloudFile.md5 || '',
               originalName: file.name,
               label: String(entry.label || '').trim(),
@@ -2262,11 +1737,9 @@
           credentials: 'same-origin',
           headers: authHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({
-            storage: uploadTarget,
+            storage: 'GOOGLE_DRIVE',
             primaryRemoteId: primaryCloudFile.id,
             driveFileId: primaryCloudFile.driveFileId || '',
-            fsId: primaryCloudFile.fsId || '',
-            remotePath: primaryCloudFile.remotePath || '',
             md5: primaryCloudFile.md5 || '',
             sizeBytes: Number(primaryCloudFile.sizeBytes) || 0,
             uploadedAt: primaryCloudFile.uploadedAt || new Date().toISOString(),
@@ -2300,7 +1773,6 @@
       const elapsedSec = Math.max((performance.now() - startedAt) / 1000, 0.01);
       const avgSpeedBps = totalFileBytes / elapsedSec;
       isUploading = false;
-      activeTeraBoxSessionId = '';
       activeGoogleDriveSessionId = '';
       clearStagedFiles();
       resetProgressUi();
@@ -2319,7 +1791,6 @@
     } catch (err) {
       if (uploadCanceled) return;
       isUploading = false;
-      activeTeraBoxSessionId = '';
       activeGoogleDriveSessionId = '';
       resetProgressUi();
       renderStagedQueue();
@@ -2395,402 +1866,6 @@
     }
     forceLockout('');
     showToast('Signed out.', 'ok');
-  }
-
-  async function handleConnectDb(e) {
-    e.preventDefault();
-    const hostedUrl = document.getElementById('hosted-url').value.trim();
-    const dbUrl = document.getElementById('db-url').value.trim();
-    const btn = document.getElementById('connect-btn');
-
-    if (!hostedUrl || !dbUrl) {
-      setBanner('admin-banner', 'Enter both DARKRED_HOSTED_URL and DARKRED_DB_URL.', 'err');
-      return;
-    }
-
-    btn.disabled = true;
-    try {
-      const res = await fetch('/api/connect', {
-        method: 'POST',
-        headers: authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ hostedUrl, dbUrl }),
-      });
-      if (res.status === 401) {
-        forceLockout('Your admin session expired.');
-        return;
-      }
-      const data = await res.json();
-      if (!res.ok || !data.ok) {
-        setBanner('admin-banner', data.error || 'Database connect failed.', 'err');
-        return;
-      }
-      document.getElementById('db-url').value = '';
-      setBanner('admin-banner', 'Connected to ' + (data.projectName || 'DarkRed') + ' (bucket ' + (data.bucket || 'default') + ').', 'ok');
-      await loadDashboardData();
-    } catch {
-      setBanner('admin-banner', 'Network error while connecting database.', 'err');
-    } finally {
-      btn.disabled = false;
-    }
-  }
-
-  async function handleSelectStorageProvider(nextProvider) {
-    if (isUploading) {
-      showToast('Wait for the active upload to finish or cancel it first.', 'err');
-      return;
-    }
-    if (nextProvider === 'GOOGLE_DRIVE' && !isGoogleDriveConnected) {
-      connTabTouched = true;
-      activeConnTab = 'gdrive';
-      syncConnTabUi();
-      setBanner('admin-banner', 'Sign in with Google on the right before selecting Google Drive as your upload target.', 'warn');
-      return;
-    }
-    if (nextProvider === 'TERABOX_CLOUD' && !isTeraBoxConnected) {
-      connTabTouched = true;
-      activeConnTab = 'terabox';
-      syncConnTabUi();
-      setBanner('admin-banner', 'Connect TeraBox Cloud Storage on the right before selecting it as upload target.', 'warn');
-      return;
-    }
-    if (nextProvider === 'DARKRED_DB_URL' && !isCloudConnected) {
-      connTabTouched = true;
-      activeConnTab = 'darkred';
-      syncConnTabUi();
-      setBanner('admin-banner', 'Connect DarkRed Native S3 on the right before selecting it as upload target.', 'warn');
-      return;
-    }
-    try {
-      const res = await fetch('/api/storage/provider', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ provider: nextProvider }),
-      });
-      if (res.status === 401) {
-        forceLockout('Your admin session expired.');
-        return;
-      }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.ok) {
-        showToast(data.error || 'Could not switch storage target.', 'err');
-        return;
-      }
-      activeStorageProvider = data.activeStorageProvider || nextProvider;
-      syncStorageTargetUi();
-      const targetName = activeStorageProvider === 'GOOGLE_DRIVE'
-        ? 'Google Drive'
-        : activeStorageProvider === 'TERABOX_CLOUD'
-          ? 'TeraBox Cloud'
-          : 'DarkRed Native S3';
-      showToast('Active upload target: ' + targetName, 'ok');
-    } catch {
-      showToast('Network error switching upload target.', 'err');
-    }
-  }
-
-  async function handleConnectTeraBoxCookie(e) {
-    e.preventDefault();
-    if (teraBoxAuthMode === 'oauth') {
-      await handleConnectTeraBoxToken();
-      return;
-    }
-    const domain = document.getElementById('tb-domain').value;
-    const folder = document.getElementById('tb-folder').value.trim() || '/DarkRedVault';
-    const cookie = document.getElementById('tb-cookie').value.trim();
-    const btn = document.getElementById('tb-connect-btn');
-
-    if (!cookie) {
-      setBanner('admin-banner', 'Paste your TeraBox ndus cookie or Cookie header.', 'err');
-      return;
-    }
-
-    btn.disabled = true;
-    setBanner('admin-banner', '', '');
-    try {
-      const res = await fetch('/api/terabox/connect', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ mode: 'cookie', domain, folder, cookie }),
-      });
-      if (res.status === 401) {
-        forceLockout('Your admin session expired.');
-        return;
-      }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.ok) {
-        setBanner('admin-banner', data.error || 'TeraBox connection failed.', 'err');
-        return;
-      }
-      document.getElementById('tb-cookie').value = '';
-      setBanner('admin-banner', 'Connected to TeraBox Cloud Storage! Files will now stream directly in 4 MB chunks.', 'ok');
-      showToast('TeraBox connected!', 'ok');
-      await loadDashboardData();
-    } catch {
-      setBanner('admin-banner', 'Network error while connecting TeraBox.', 'err');
-    } finally {
-      btn.disabled = false;
-    }
-  }
-
-  async function handleConnectTeraBoxToken() {
-    const domain = document.getElementById('tb-domain').value;
-    const folder = document.getElementById('tb-folder').value.trim() || '/DarkRedVault';
-    const accessToken = document.getElementById('tb-access-token').value.trim();
-    const btn = document.getElementById('tb-connect-token-btn');
-
-    if (!accessToken) {
-      setBanner('admin-banner', 'Paste an Open Platform access_token or click Authorize via OAuth.', 'err');
-      return;
-    }
-
-    btn.disabled = true;
-    setBanner('admin-banner', '', '');
-    try {
-      const res = await fetch('/api/terabox/connect', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ mode: 'oauth', domain, folder, accessToken }),
-      });
-      if (res.status === 401) {
-        forceLockout('Your admin session expired.');
-        return;
-      }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.ok) {
-        setBanner('admin-banner', data.error || 'TeraBox token connection failed.', 'err');
-        return;
-      }
-      document.getElementById('tb-access-token').value = '';
-      setBanner('admin-banner', 'Connected to TeraBox via Open Platform OAuth!', 'ok');
-      showToast('TeraBox connected!', 'ok');
-      await loadDashboardData();
-    } catch {
-      setBanner('admin-banner', 'Network error while verifying TeraBox token.', 'err');
-    } finally {
-      btn.disabled = false;
-    }
-  }
-
-  async function handleStartTeraBoxOAuth() {
-    const domain = document.getElementById('tb-domain').value;
-    const folder = document.getElementById('tb-folder').value.trim() || '/DarkRedVault';
-    const btn = document.getElementById('tb-oauth-popup-btn');
-    btn.disabled = true;
-    setBanner('admin-banner', '', '');
-    try {
-      const qp = new URLSearchParams({ domain, folder });
-      const res = await fetch('/api/terabox/oauth/url?' + qp.toString(), {
-        credentials: 'same-origin',
-        headers: authHeaders(),
-      });
-      if (res.status === 401) {
-        forceLockout('Your admin session expired.');
-        return;
-      }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.ok || !data.url) {
-        setBanner('admin-banner', data.error || 'Unable to generate TeraBox OAuth URL.', 'err');
-        return;
-      }
-      const popup = window.open(data.url, 'terabox_oauth', 'width=560,height=700,noopener=no');
-      if (!popup) {
-        setBanner('admin-banner', 'Popup blocked. Allow popups for this site and click Authorize via OAuth again.', 'warn');
-      }
-    } catch {
-      setBanner('admin-banner', 'Network error starting TeraBox OAuth.', 'err');
-    } finally {
-      btn.disabled = false;
-    }
-  }
-
-  async function handleDisconnectTeraBox() {
-    const btn = document.getElementById('tb-disconnect-btn');
-    if (btn) btn.disabled = true;
-    try {
-      const res = await fetch('/api/terabox/disconnect', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: authHeaders({ 'Content-Type': 'application/json' }),
-      });
-      if (res.status === 401) {
-        forceLockout('Your admin session expired.');
-        return;
-      }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.ok) {
-        showToast(data.error || 'Disconnect failed.', 'err');
-        return;
-      }
-      showToast('TeraBox disconnected.', 'ok');
-      await loadDashboardData();
-    } catch {
-      showToast('Network error disconnecting TeraBox.', 'err');
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  }
-
-  function closeTeraBoxBrowseModal() {
-    const modal = document.getElementById('tb-browse-modal');
-    if (modal) modal.hidden = true;
-    setBanner('tb-browse-banner', '', '');
-  }
-
-  async function openTeraBoxBrowseModal(startDir) {
-    if (!isTeraBoxConnected) {
-      setBanner('admin-banner', 'Connect TeraBox Cloud Storage first.', 'warn');
-      return;
-    }
-    const modal = document.getElementById('tb-browse-modal');
-    if (modal) modal.hidden = false;
-    const initialDir = startDir || (teraBoxInfo && teraBoxInfo.folder) || '/DarkRedVault';
-    await loadTeraBoxBrowseFolder(initialDir);
-  }
-
-  async function loadTeraBoxBrowseFolder(dir) {
-    const cleanDir = String(dir || '/').trim() || '/';
-    teraBoxBrowseDir = cleanDir;
-    const pathEl = document.getElementById('tb-browse-path');
-    const upBtn = document.getElementById('tb-browse-up-btn');
-    const listEl = document.getElementById('tb-browse-list');
-    if (pathEl) pathEl.textContent = cleanDir;
-    if (upBtn) upBtn.disabled = cleanDir === '/';
-    setBanner('tb-browse-banner', '', '');
-    if (listEl) {
-      const loading = document.createElement('div');
-      loading.style.padding = '20px';
-      loading.style.color = 'var(--text-muted)';
-      loading.style.textAlign = 'center';
-      loading.textContent = 'Loading TeraBox folder...';
-      listEl.replaceChildren(loading);
-    }
-
-    try {
-      const res = await fetch('/api/terabox/files?dir=' + encodeURIComponent(cleanDir), {
-        credentials: 'same-origin',
-        headers: authHeaders(),
-      });
-      if (res.status === 401) {
-        forceLockout('Your admin session expired.');
-        return;
-      }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.ok) {
-        setBanner('tb-browse-banner', data.error || 'Could not load TeraBox folder.', 'err');
-        if (listEl) listEl.replaceChildren();
-        return;
-      }
-
-      const items = Array.isArray(data.items) ? data.items : [];
-      if (!listEl) return;
-      listEl.replaceChildren();
-
-      if (items.length === 0) {
-        const empty = document.createElement('div');
-        empty.style.padding = '24px';
-        empty.style.color = 'var(--text-muted)';
-        empty.style.textAlign = 'center';
-        empty.textContent = 'This TeraBox folder is empty.';
-        listEl.appendChild(empty);
-        return;
-      }
-
-      for (const it of items) {
-        const row = document.createElement('div');
-        row.className = 'tb-browse-row';
-
-        const meta = document.createElement('div');
-        meta.className = 'tb-browse-meta';
-        const nameEl = document.createElement('div');
-        nameEl.className = 'tb-browse-name mono';
-        nameEl.textContent = (it.isDir ? '[Folder] ' : '') + it.name;
-        const subEl = document.createElement('div');
-        subEl.className = 'tb-browse-sub mono tabular';
-        subEl.textContent = it.isDir
-          ? it.path
-          : formatBytes(it.sizeBytes) + (it.published ? ' · Published in Store' : '');
-        meta.appendChild(nameEl);
-        meta.appendChild(subEl);
-
-        const actions = document.createElement('div');
-        if (it.isDir) {
-          const openBtn = document.createElement('button');
-          openBtn.type = 'button';
-          openBtn.className = 'btn btn-secondary';
-          openBtn.style.minHeight = '34px';
-          openBtn.style.padding = '4px 12px';
-          openBtn.textContent = 'Open';
-          openBtn.addEventListener('click', () => loadTeraBoxBrowseFolder(it.path));
-          actions.appendChild(openBtn);
-        } else {
-          const pubBtn = document.createElement('button');
-          pubBtn.type = 'button';
-          pubBtn.className = it.published ? 'btn btn-ghost' : 'btn btn-primary';
-          pubBtn.style.minHeight = '34px';
-          pubBtn.style.padding = '4px 12px';
-          pubBtn.textContent = it.published ? 'Published' : 'Publish to Store';
-          pubBtn.disabled = Boolean(it.published);
-          pubBtn.addEventListener('click', () => importTeraBoxFile(it, pubBtn));
-          actions.appendChild(pubBtn);
-        }
-
-        row.appendChild(meta);
-        row.appendChild(actions);
-        listEl.appendChild(row);
-      }
-    } catch {
-      setBanner('tb-browse-banner', 'Network error reading TeraBox folder.', 'err');
-      if (listEl) listEl.replaceChildren();
-    }
-  }
-
-  async function importTeraBoxFile(item, btnEl) {
-    if (btnEl) {
-      btnEl.disabled = true;
-      btnEl.textContent = 'Publishing...';
-    }
-    try {
-      const res = await fetch('/api/terabox/import', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          fsId: item.fsId,
-          path: item.path,
-          originalName: item.name,
-          sizeBytes: item.sizeBytes,
-          md5: item.md5 || '',
-        }),
-      });
-      if (res.status === 401) {
-        forceLockout('Your admin session expired.');
-        return;
-      }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.ok) {
-        setBanner('tb-browse-banner', data.error || 'Could not publish TeraBox file.', 'err');
-        if (btnEl) {
-          btnEl.disabled = false;
-          btnEl.textContent = 'Publish to Store';
-        }
-        return;
-      }
-      if (btnEl) {
-        btnEl.textContent = 'Published';
-        btnEl.className = 'btn btn-ghost';
-      }
-      showToast('Published "' + item.name + '" to Store!', 'ok');
-      await loadDashboardData();
-    } catch {
-      setBanner('tb-browse-banner', 'Network error publishing TeraBox file.', 'err');
-      if (btnEl) {
-        btnEl.disabled = false;
-        btnEl.textContent = 'Publish to Store';
-      }
-    }
   }
 
   async function bootstrapAuth() {
@@ -2876,65 +1951,311 @@
     await deleteMod(mod.id, Boolean(res.deleteDriveFiles && hasToken));
   }
 
-  async function ensureGoogleFirebaseAuth() {
-    if (gdFirebaseAuth && gdFirebaseSdk) {
-      return gdFirebaseSdk;
-    }
-    const cfgRes = await fetch('/api/google-drive/firebase-config', {
-      credentials: 'same-origin',
-      headers: authHeaders(),
-    });
-    if (cfgRes.status === 401) {
-      forceLockout('Your admin session expired.');
-      throw new Error('SESSION_EXPIRED');
-    }
-    const cfgData = await cfgRes.json().catch(() => ({}));
-    if (!cfgRes.ok || !cfgData.ok || !cfgData.config) {
-      throw new Error(cfgData.error || 'Google sign-in configuration is unavailable.');
-    }
-
-    const [appMod, authMod] = await Promise.all([
-      import('https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js'),
-      import('https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js'),
-    ]);
-    const existingApps = typeof appMod.getApps === 'function' ? appMod.getApps() : [];
-    const existing = existingApps.find((a) => a && a.name === 'DarkRedGoogleDrive');
-    const app = existing || appMod.initializeApp(cfgData.config, 'DarkRedGoogleDrive');
-    const auth = authMod.getAuth(app);
-
-    authMod.onAuthStateChanged(auth, (user) => {
-      if (!user) {
-        googleDriveAccessToken = '';
-        if (isAdminUnlocked) renderGoogleDriveStatus(googleDriveInfo);
-      }
-    });
-
-    gdFirebaseAuth = auth;
-    gdFirebaseSdk = {
-      auth,
-      authMod,
-      scopes: Array.isArray(cfgData.scopes) && cfgData.scopes.length > 0
-        ? cfgData.scopes
-        : ['https://www.googleapis.com/auth/drive.file'],
-    };
-    return gdFirebaseSdk;
+  function hideGdDomainHelp() {
+    const box = document.getElementById('gd-domain-help');
+    if (box) box.hidden = true;
   }
 
-  async function handleGoogleDriveSignIn() {
-    const btn = document.getElementById('gd-signin-btn');
-    if (btn) btn.disabled = true;
-    setBanner('admin-banner', '', '');
-    try {
-      const { auth, authMod, scopes } = await ensureGoogleFirebaseAuth();
-      const provider = new authMod.GoogleAuthProvider();
-      for (const s of scopes) {
-        provider.addScope(s);
+  function showGdDomainHelp(projectId) {
+    const box = document.getElementById('gd-domain-help');
+    const hostEl = document.getElementById('gd-domain-host');
+    const linkEl = document.getElementById('gd-console-link');
+    const currentHost = window.location.hostname || window.location.host;
+    if (hostEl) hostEl.textContent = currentHost;
+    if (linkEl) {
+      linkEl.href = projectId
+        ? 'https://console.firebase.google.com/project/' + encodeURIComponent(projectId) + '/authentication/settings'
+        : 'https://console.firebase.google.com/';
+    }
+    if (box) {
+      box.hidden = false;
+      if (typeof box.scrollIntoView === 'function') {
+        box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       }
-      provider.setCustomParameters({ prompt: 'consent select_account' });
+    }
+  }
 
-      const result = await authMod.signInWithPopup(auth, provider);
-      const cred = authMod.GoogleAuthProvider.credentialFromResult(result);
-      const accessToken = cred && cred.accessToken ? String(cred.accessToken).trim() : '';
+  function loadExternalScript(src) {
+    return new Promise((resolve, reject) => {
+      const existing = document.querySelector('script[src="' + src + '"]');
+      if (existing) {
+        if (existing.getAttribute('data-loaded') === '1') {
+          resolve();
+          return;
+        }
+        existing.addEventListener('load', () => resolve(), { once: true });
+        existing.addEventListener('error', () => reject(new Error('Failed to load Google Sign-In script.')), { once: true });
+        return;
+      }
+      const s = document.createElement('script');
+      s.src = src;
+      s.async = true;
+      s.defer = true;
+      s.addEventListener('load', () => {
+        s.setAttribute('data-loaded', '1');
+        resolve();
+      }, { once: true });
+      s.addEventListener('error', () => reject(new Error('Failed to load Google Sign-In script.')), { once: true });
+      document.head.appendChild(s);
+    });
+  }
+
+  async function ensureSilentGsiClient(clientId, scopes) {
+    if (!clientId) return null;
+    if (gdSilentClient) return gdSilentClient;
+    await loadExternalScript('https://accounts.google.com/gsi/client');
+    if (gdSilentClient) return gdSilentClient;
+    if (window.google && window.google.accounts && window.google.accounts.oauth2) {
+      gdSilentClient = window.google.accounts.oauth2.initTokenClient({
+        client_id: String(clientId),
+        scope: scopes.join(' '),
+        callback: (resp) => {
+          const fn = gdSilentResolve;
+          const fnErr = gdSilentReject;
+          gdSilentResolve = null;
+          gdSilentReject = null;
+          if (resp && resp.access_token) {
+            if (fn) fn(String(resp.access_token));
+          } else if (fnErr) {
+            fnErr(new Error((resp && (resp.error_description || resp.error)) || 'Silent token refresh unavailable.'));
+          }
+        },
+        error_callback: () => {
+          const fnErr = gdSilentReject;
+          gdSilentResolve = null;
+          gdSilentReject = null;
+          if (fnErr) fnErr(new Error('Silent token refresh unavailable.'));
+        },
+      });
+      return gdSilentClient;
+    }
+    return null;
+  }
+
+  async function trySilentGoogleDriveTokenRefresh(emailHint) {
+    const cleanEmail = String(emailHint || '').trim();
+    if (!cleanEmail || googleDriveAccessToken || !gdSilentClientId) return false;
+    if (gdSilentTriedForEmail === cleanEmail) return false;
+    if (gdSilentPromise) return gdSilentPromise;
+
+    gdSilentPromise = (async () => {
+      gdSilentTriedForEmail = cleanEmail;
+      try {
+        const client = gdGsiClient || (await ensureSilentGsiClient(gdSilentClientId, gdScopes));
+        if (!client) return false;
+
+        const token = await new Promise((resolve, reject) => {
+          if (client === gdGsiClient) {
+            gdGsiPromiseResolve = resolve;
+            gdGsiPromiseReject = reject;
+          } else {
+            gdSilentResolve = resolve;
+            gdSilentReject = reject;
+          }
+          try {
+            client.requestAccessToken({ prompt: '', hint: cleanEmail });
+          } catch (err) {
+            gdGsiPromiseResolve = null;
+            gdGsiPromiseReject = null;
+            gdSilentResolve = null;
+            gdSilentReject = null;
+            reject(err);
+          }
+        });
+
+        if (!token) return false;
+        googleDriveAccessToken = String(token).trim();
+        renderGoogleDriveStatus(googleDriveInfo);
+
+        if (!isGoogleDriveConnected) {
+          const folderInput = document.getElementById('gd-folder-name');
+          const folderName = (folderInput && folderInput.value.trim()) || 'DarkRedVault';
+          const connectRes = await fetch('/api/google-drive/connect', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ folderName }),
+          }).catch(() => null);
+          if (connectRes && connectRes.ok) {
+            await loadDashboardData();
+          }
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+
+    try {
+      return await gdSilentPromise;
+    } finally {
+      gdSilentPromise = null;
+    }
+  }
+
+  async function preloadGoogleSignInSdk() {
+    if (gdGsiClient || (gdFirebaseAuth && gdFirebaseSdk)) {
+      return { mode: gdGsiClient ? 'gsi' : 'firebase' };
+    }
+    if (gdPreloadPromise) return gdPreloadPromise;
+
+    gdPreloadPromise = (async () => {
+      const cfgRes = await fetch('/api/google-drive/firebase-config', {
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      });
+      if (cfgRes.status === 401) {
+        forceLockout('Your admin session expired.');
+        throw new Error('SESSION_EXPIRED');
+      }
+      const cfgData = await cfgRes.json().catch(() => ({}));
+      if (!cfgRes.ok || !cfgData.ok) {
+        throw new Error(cfgData.error || 'Google sign-in configuration is unavailable.');
+      }
+
+      const scopes = Array.isArray(cfgData.scopes) && cfgData.scopes.length > 0
+        ? cfgData.scopes
+        : ['https://www.googleapis.com/auth/drive.file'];
+      gdScopes = scopes;
+      gdSilentClientId = String(cfgData.silentClientId || cfgData.googleClientId || '').trim();
+
+      if (cfgData.googleClientId) {
+        await loadExternalScript('https://accounts.google.com/gsi/client');
+        if (window.google && window.google.accounts && window.google.accounts.oauth2) {
+          gdGsiClient = window.google.accounts.oauth2.initTokenClient({
+            client_id: String(cfgData.googleClientId),
+            scope: scopes.join(' '),
+            callback: (resp) => {
+              if (resp && resp.access_token) {
+                const fn = gdGsiPromiseResolve;
+                gdGsiPromiseResolve = null;
+                gdGsiPromiseReject = null;
+                if (fn) fn(String(resp.access_token));
+              } else {
+                const fnErr = gdGsiPromiseReject;
+                gdGsiPromiseResolve = null;
+                gdGsiPromiseReject = null;
+                if (fnErr) fnErr(new Error((resp && (resp.error_description || resp.error)) || 'Google sign-in was cancelled.'));
+              }
+            },
+            error_callback: (err) => {
+              const fnErr = gdGsiPromiseReject;
+              gdGsiPromiseResolve = null;
+              gdGsiPromiseReject = null;
+              if (fnErr) {
+                fnErr(new Error((err && err.type === 'popup_closed')
+                  ? 'Google Sign-In popup was closed before finishing.'
+                  : (err && err.message) || 'Google Sign-In popup was blocked or failed.'));
+              }
+            },
+          });
+          gdSilentClient = gdGsiClient;
+          return { mode: 'gsi' };
+        }
+      }
+
+      if (!cfgData.config) {
+        throw new Error('Google sign-in configuration is unavailable.');
+      }
+
+      gdFirebaseProjectId = String(cfgData.config.projectId || '');
+      const [appMod, authMod] = await Promise.all([
+        import('https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js'),
+        import('https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js'),
+      ]);
+      const existingApps = typeof appMod.getApps === 'function' ? appMod.getApps() : [];
+      const existing = existingApps.find((a) => a && a.name === 'DarkRedGoogleDrive');
+      const app = existing || appMod.initializeApp(cfgData.config, 'DarkRedGoogleDrive');
+      const auth = authMod.getAuth(app);
+
+      await authMod.setPersistence(auth, authMod.browserLocalPersistence).catch(() => {});
+
+      authMod.onAuthStateChanged(auth, (user) => {
+        if (user) {
+          gdSignedInEmail = String(user.email || '').trim();
+          if (isAdminUnlocked) {
+            renderGoogleDriveStatus(googleDriveInfo);
+            if (!googleDriveAccessToken && gdSignedInEmail) {
+              void trySilentGoogleDriveTokenRefresh(gdSignedInEmail);
+            }
+          }
+        } else {
+          gdSignedInEmail = '';
+          gdSilentTriedForEmail = '';
+          googleDriveAccessToken = '';
+          if (isAdminUnlocked) renderGoogleDriveStatus(googleDriveInfo);
+        }
+      });
+
+      if (auth.currentUser && auth.currentUser.email) {
+        gdSignedInEmail = String(auth.currentUser.email).trim();
+      }
+      if (gdSilentClientId) {
+        void ensureSilentGsiClient(gdSilentClientId, scopes).catch(() => {});
+      }
+
+      gdFirebaseAuth = auth;
+      gdFirebaseSdk = { auth, authMod, scopes };
+      return { mode: 'firebase' };
+    })();
+
+    try {
+      return await gdPreloadPromise;
+    } catch (err) {
+      gdPreloadPromise = null;
+      throw err;
+    }
+  }
+
+  function startGsiPopupSync(hintEmail, forceAccountPicker) {
+    return new Promise((resolve, reject) => {
+      gdGsiPromiseResolve = resolve;
+      gdGsiPromiseReject = reject;
+      if (!forceAccountPicker && hintEmail) {
+        gdGsiClient.requestAccessToken({ hint: hintEmail });
+      } else {
+        gdGsiClient.requestAccessToken({ prompt: 'consent select_account' });
+      }
+    });
+  }
+
+  async function handleGoogleDriveSignIn(opts) {
+    const forceAccountPicker = Boolean(opts && opts.forceAccountPicker);
+    const btn = document.getElementById('gd-signin-btn');
+    const switchBtn = document.getElementById('gd-switch-btn');
+    if (btn) btn.disabled = true;
+    if (switchBtn) switchBtn.disabled = true;
+    setBanner('admin-banner', '', '');
+    hideGdDomainHelp();
+    try {
+      // Keep signInWithPopup / requestAccessToken synchronous from user tap when already preloaded (critical for Android Chrome)
+      if (!gdGsiClient && !gdFirebaseSdk) {
+        await preloadGoogleSignInSdk();
+      }
+
+      const savedEmail = getSavedGoogleEmail();
+      let accessToken = '';
+      if (gdGsiClient) {
+        accessToken = await startGsiPopupSync(savedEmail, forceAccountPicker);
+      } else if (gdFirebaseSdk) {
+        const { auth, authMod, scopes } = gdFirebaseSdk;
+        const provider = new authMod.GoogleAuthProvider();
+        for (const s of scopes) {
+          provider.addScope(s);
+        }
+        if (!forceAccountPicker && savedEmail) {
+          provider.setCustomParameters({ login_hint: savedEmail });
+        } else {
+          provider.setCustomParameters({ prompt: 'consent select_account' });
+        }
+        const result = await authMod.signInWithPopup(auth, provider);
+        if (result && result.user && result.user.email) {
+          gdSignedInEmail = String(result.user.email).trim();
+        }
+        const cred = authMod.GoogleAuthProvider.credentialFromResult(result);
+        accessToken = cred && cred.accessToken ? String(cred.accessToken).trim() : '';
+      }
+
       if (!accessToken) {
         throw new Error('Google sign-in did not return a Drive access token. Allow Drive permission and try again.');
       }
@@ -2961,14 +2282,21 @@
         throw new Error(connectData.error || 'Could not link Google Drive vault folder.');
       }
 
+      hideGdDomainHelp();
       setBanner('admin-banner', 'Connected to Google Drive! Files will stream directly into "' + folderName + '" in 8 MB chunks.', 'ok');
       showToast('Google Drive connected!', 'ok');
       await loadDashboardData();
     } catch (err) {
       if (err && err.message === 'SESSION_EXPIRED') return;
       const code = err && err.code ? String(err.code) : '';
-      let msg = err instanceof Error && err.message ? err.message : 'Google Sign-In failed.';
-      if (code === 'auth/popup-blocked') {
+      const rawMsg = err instanceof Error && err.message ? err.message : 'Google Sign-In failed.';
+      let msg = rawMsg;
+      if (code === 'auth/unauthorized-domain' || rawMsg.includes('auth/unauthorized-domain')) {
+        const host = window.location.hostname || window.location.host;
+        const pid = gdFirebaseProjectId || (googleDriveInfo && googleDriveInfo.projectId) || '';
+        showGdDomainHelp(pid);
+        msg = 'Google Sign-In is blocked on "' + host + '" until this domain is added to Firebase Console -> Authentication -> Authorized domains (see card on the right).';
+      } else if (code === 'auth/popup-blocked') {
         msg = 'Popup blocked by browser. Allow popups for this site and tap Sign in with Google again.';
       } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         msg = 'Google Sign-In popup was closed before finishing.';
@@ -2976,6 +2304,7 @@
       setBanner('admin-banner', msg, 'warn');
     } finally {
       if (btn) btn.disabled = false;
+      if (switchBtn) switchBtn.disabled = false;
     }
   }
 
@@ -2986,6 +2315,8 @@
       if (gdFirebaseAuth && gdFirebaseSdk && typeof gdFirebaseSdk.authMod.signOut === 'function') {
         await gdFirebaseSdk.authMod.signOut(gdFirebaseAuth).catch(() => false);
       }
+      gdSignedInEmail = '';
+      gdSilentTriedForEmail = '';
       googleDriveAccessToken = '';
       const res = await fetch('/api/google-drive/disconnect', {
         method: 'POST',
@@ -3022,10 +2353,7 @@
       return;
     }
     if (!googleDriveAccessToken) {
-      connTabTouched = true;
-      activeConnTab = 'gdrive';
-      syncConnTabUi();
-      setBanner('admin-banner', 'Tap Sign in with Google on the right to refresh access before browsing files.', 'warn');
+      setBanner('admin-banner', 'Tap Continue on the right to refresh Google Drive access before browsing files.', 'warn');
       return;
     }
     const modal = document.getElementById('gd-browse-modal');
@@ -3224,22 +2552,17 @@
   document.getElementById('signout-btn').addEventListener('click', handleLogout);
   document.getElementById('top-auth-btn').addEventListener('click', handleLogout);
   document.getElementById('refresh-admin-btn').addEventListener('click', loadDashboardData);
-  document.getElementById('connect-form').addEventListener('submit', handleConnectDb);
-
-  document.querySelectorAll('[data-storage-target]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      handleSelectStorageProvider(btn.getAttribute('data-storage-target'));
-    });
+  document.getElementById('gd-signin-btn').addEventListener('click', () => handleGoogleDriveSignIn({ forceAccountPicker: false }));
+  document.getElementById('gd-switch-btn').addEventListener('click', () => handleGoogleDriveSignIn({ forceAccountPicker: true }));
+  document.getElementById('gd-copy-domain-btn').addEventListener('click', async () => {
+    const host = window.location.hostname || window.location.host;
+    try {
+      await navigator.clipboard.writeText(host);
+      showToast('Copied "' + host + '".', 'ok');
+    } catch {
+      showToast('Domain: ' + host, 'err');
+    }
   });
-  document.querySelectorAll('[data-conn-tab]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      connTabTouched = true;
-      const tab = btn.getAttribute('data-conn-tab');
-      activeConnTab = tab === 'darkred' ? 'darkred' : tab === 'terabox' ? 'terabox' : 'gdrive';
-      syncConnTabUi();
-    });
-  });
-  document.getElementById('gd-signin-btn').addEventListener('click', handleGoogleDriveSignIn);
   document.getElementById('gd-disconnect-btn').addEventListener('click', handleDisconnectGoogleDrive);
   document.getElementById('gd-browse-btn').addEventListener('click', openGoogleDriveBrowseModal);
   document.getElementById('gd-browse-close-btn').addEventListener('click', closeGoogleDriveBrowseModal);
@@ -3260,40 +2583,6 @@
   document.getElementById('gd-confirm-modal').addEventListener('click', (e) => {
     if (e.target === e.currentTarget) {
       resolveGdConfirm({ confirmed: false, deleteDriveFiles: false });
-    }
-  });
-  document.querySelectorAll('[data-tb-auth-mode]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      teraBoxAuthMode = btn.getAttribute('data-tb-auth-mode') === 'oauth' ? 'oauth' : 'cookie';
-      syncTeraBoxAuthModeUi();
-    });
-  });
-  document.getElementById('tb-connect-form').addEventListener('submit', handleConnectTeraBoxCookie);
-  document.getElementById('tb-connect-token-btn').addEventListener('click', handleConnectTeraBoxToken);
-  document.getElementById('tb-oauth-popup-btn').addEventListener('click', handleStartTeraBoxOAuth);
-  document.getElementById('tb-disconnect-btn').addEventListener('click', handleDisconnectTeraBox);
-  document.getElementById('tb-browse-btn').addEventListener('click', () => openTeraBoxBrowseModal());
-  document.getElementById('tb-browse-close-btn').addEventListener('click', closeTeraBoxBrowseModal);
-  document.getElementById('tb-browse-refresh-btn').addEventListener('click', () => loadTeraBoxBrowseFolder(teraBoxBrowseDir));
-  document.getElementById('tb-browse-up-btn').addEventListener('click', () => {
-    const parts = teraBoxBrowseDir.replace(/\/+$/, '').split('/').filter(Boolean);
-    parts.pop();
-    loadTeraBoxBrowseFolder(parts.length > 0 ? '/' + parts.join('/') : '/');
-  });
-  document.getElementById('tb-browse-modal').addEventListener('click', (e) => {
-    if (e.target === e.currentTarget) closeTeraBoxBrowseModal();
-  });
-
-  window.addEventListener('message', (event) => {
-    if (event.origin !== window.location.origin) return;
-    const msg = event.data;
-    if (!msg || typeof msg !== 'object' || msg.provider !== 'terabox') return;
-    if (msg.type === 'OAUTH_AUTH_SUCCESS') {
-      setBanner('admin-banner', 'TeraBox Open Platform OAuth connected!', 'ok');
-      showToast('TeraBox OAuth connected!', 'ok');
-      void loadDashboardData();
-    } else if (msg.type === 'OAUTH_AUTH_ERROR') {
-      setBanner('admin-banner', msg.error || 'TeraBox OAuth authorization failed.', 'err');
     }
   });
 
@@ -3485,11 +2774,7 @@
       files: modFiles,
       removedFileIds: [],
       pendingFiles: [],
-      storage: mod.storage === 'GOOGLE_DRIVE'
-        ? 'GOOGLE_DRIVE'
-        : mod.storage === 'TERABOX_CLOUD'
-          ? 'TERABOX_CLOUD'
-          : 'DARKRED_DB_URL',
+      storage: mod.storage === 'GOOGLE_DRIVE' ? 'GOOGLE_DRIVE' : 'LEGACY',
       isSaving: false,
     };
     document.getElementById('edit-modal-file').textContent =
@@ -3529,7 +2814,7 @@
       files: [],
       removedFileIds: [],
       pendingFiles: [],
-      storage: 'DARKRED_DB_URL',
+      storage: 'GOOGLE_DRIVE',
       isSaving: false,
     };
     const modal = document.getElementById('edit-modal');
@@ -3546,30 +2831,9 @@
     e.preventDefault();
     if (!editState.modId || editState.isSaving) return;
 
-    const isGoogleDriveEdit = editState.storage === 'GOOGLE_DRIVE';
-    const isTeraBoxEdit = editState.storage === 'TERABOX_CLOUD';
-    if (!isGoogleDriveEdit && !isTeraBoxEdit && !isCloudConnected) {
-      setBanner('edit-banner', 'DarkRed Cloud Native S3 (DARKRED_DB_URL) is not connected. Connect before saving.', 'err');
-      return;
-    }
-    if ((isTeraBoxEdit || isGoogleDriveEdit) && !isGoogleDriveConnected && !isTeraBoxConnected && !isCloudConnected) {
-      setBanner('edit-banner', 'Connect Google Drive, TeraBox Cloud, or DarkRed Native S3 before saving.', 'err');
-      return;
-    }
-
-    const addTarget = activeStorageProvider === 'GOOGLE_DRIVE' && isGoogleDriveConnected && googleDriveAccessToken
-      ? 'GOOGLE_DRIVE'
-      : activeStorageProvider === 'TERABOX_CLOUD' && isTeraBoxConnected
-        ? 'TERABOX_CLOUD'
-        : isCloudConnected
-          ? 'DARKRED_DB_URL'
-          : (isGoogleDriveConnected && googleDriveAccessToken)
-            ? 'GOOGLE_DRIVE'
-            : isTeraBoxConnected
-              ? 'TERABOX_CLOUD'
-              : '';
-    if (editState.pendingFiles.length > 0 && !addTarget) {
-      setBanner('edit-banner', 'Sign in with Google Drive, or connect TeraBox / DarkRed S3 before uploading additional files.', 'err');
+    const needsGoogleDriveUpload = editState.pendingFiles.length > 0 || Boolean(editState.photoFile);
+    if (needsGoogleDriveUpload && (!isGoogleDriveConnected || !googleDriveAccessToken)) {
+      setBanner('edit-banner', 'Sign in with Google Drive before uploading new files or cover photos.', 'err');
       return;
     }
 
@@ -3609,26 +2873,20 @@
     try {
       uploadCanceled = false;
 
-      // 1. Stream any newly added files directly to active Cloud Storage & attach metadata
+      // 1. Stream any newly added files directly to Google Drive & attach metadata
       if (editState.pendingFiles.length > 0) {
         const totalPendingBytes = editState.pendingFiles.reduce((s, pf) => s + (Number(pf.file.size) || 0), 0);
         let uploadedPendingBytes = 0;
         const pendingCopy = [...editState.pendingFiles];
-        const addCloudName = addTarget === 'GOOGLE_DRIVE'
-          ? 'Google Drive'
-          : addTarget === 'TERABOX_CLOUD'
-            ? 'TeraBox Cloud'
-            : 'Native S3';
 
         for (let i = 0; i < pendingCopy.length; i += 1) {
           const pf = pendingCopy[i];
-          const phase = 'Streaming file ' + (i + 1) + '/' + pendingCopy.length + ' to ' + addCloudName + ': ' + pf.file.name;
+          const phase = 'Streaming file ' + (i + 1) + '/' + pendingCopy.length + ' to Google Drive: ' + pf.file.name;
           setEditProgressUi(true, phase, totalPendingBytes > 0 ? (uploadedPendingBytes / totalPendingBytes) * 100 : 0);
 
           const streamRes = await uploadAssetToCloud({
             file: pf.file,
             purpose: 'release',
-            storageTarget: addTarget,
             onProgress: (bytesInFile) => {
               const pct = totalPendingBytes > 0 ? ((uploadedPendingBytes + bytesInFile) / totalPendingBytes) * 100 : 100;
               setEditProgressUi(true, phase, pct);
@@ -3642,7 +2900,7 @@
           }
           const cloudFile = streamRes.data && streamRes.data.file ? streamRes.data.file : null;
           if (!cloudFile || !cloudFile.id) {
-            throw new Error(addCloudName + ' did not return a file ID for "' + pf.file.name + '".');
+            throw new Error('Google Drive did not return a file ID for "' + pf.file.name + '".');
           }
 
           const attachHttp = await fetch('/api/admin/mods/' + encodeURIComponent(editState.modId) + '/attachments', {
@@ -3650,11 +2908,9 @@
             credentials: 'same-origin',
             headers: authHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({
-              storage: addTarget,
+              storage: 'GOOGLE_DRIVE',
               remoteId: cloudFile.id,
               driveFileId: cloudFile.driveFileId || '',
-              fsId: cloudFile.fsId || '',
-              remotePath: cloudFile.remotePath || '',
               md5: cloudFile.md5 || '',
               originalName: pf.file.name,
               label: String(pf.label || '').trim(),
@@ -3686,31 +2942,20 @@
         }
       }
 
-      // 2. Stream new/edited cover photo directly to Cloud Storage (if selected)
+      // 2. Stream new/edited cover photo directly to Google Drive (if selected)
       let newPhotoUrl = '';
       if (editState.photoFile) {
         const photoSize = Number(editState.photoFile.size) || 0;
-        const coverTarget = (isGoogleDriveEdit && isGoogleDriveConnected && googleDriveAccessToken)
-          ? 'GOOGLE_DRIVE'
-          : isCloudConnected
-            ? 'DARKRED_DB_URL'
-            : (isTeraBoxConnected ? 'TERABOX_CLOUD' : 'GOOGLE_DRIVE');
-        const coverTargetName = coverTarget === 'GOOGLE_DRIVE'
-          ? 'Google Drive'
-          : coverTarget === 'TERABOX_CLOUD'
-            ? 'TeraBox'
-            : 'Native S3';
-        setEditProgressUi(true, 'Streaming cover photo to ' + coverTargetName + '...', 10);
+        setEditProgressUi(true, 'Streaming cover photo to Google Drive...', 10);
         const coverRes = await uploadAssetToCloud({
           file: editState.photoFile,
           purpose: 'cover',
-          storageTarget: coverTarget,
           onProgress: (bytesInFile) => {
             const pct = photoSize > 0 ? (bytesInFile / photoSize) * 100 : 100;
-            setEditProgressUi(true, 'Streaming cover photo to ' + coverTargetName + '...', pct);
+            setEditProgressUi(true, 'Streaming cover photo to Google Drive...', pct);
           },
           onFinalizing: () => {
-            setEditProgressUi(true, 'Confirming cover in ' + coverTargetName + '...', 99);
+            setEditProgressUi(true, 'Confirming cover in Google Drive...', 99);
           },
         });
         if (!coverRes || coverRes.unauthorized || coverRes.canceled) {
@@ -3718,7 +2963,7 @@
         }
         newPhotoUrl = coverRes.data && coverRes.data.photoUrl ? String(coverRes.data.photoUrl) : '';
         if (!newPhotoUrl) {
-          throw new Error(coverTargetName + ' did not return a cover photo URL.');
+          throw new Error('Google Drive did not return a cover photo URL.');
         }
       }
 
@@ -3942,10 +3187,6 @@
       }
       if (!document.getElementById('gd-browse-modal').hidden) {
         closeGoogleDriveBrowseModal();
-        return;
-      }
-      if (!document.getElementById('tb-browse-modal').hidden) {
-        closeTeraBoxBrowseModal();
         return;
       }
       if (!document.getElementById('edit-modal').hidden) {
