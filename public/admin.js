@@ -38,13 +38,6 @@
   let googleDriveAccessToken = '';
   let activeGoogleDriveSessionId = '';
   let gdSignedInEmail = '';
-  let gdSilentClientId = '';
-  let gdScopes = ['https://www.googleapis.com/auth/drive.file'];
-  let gdSilentClient = null;
-  let gdSilentResolve = null;
-  let gdSilentReject = null;
-  let gdSilentPromise = null;
-  let gdSilentTriedForEmail = '';
   let gdFirebaseSdk = null;
   let gdFirebaseAuth = null;
   let gdFirebaseProjectId = '';
@@ -308,7 +301,6 @@
     googleDriveInfo = null;
     googleDriveAccessToken = '';
     activeGoogleDriveSessionId = '';
-    gdSilentTriedForEmail = '';
     isUploading = false;
     adminToken = '';
     adminMods = [];
@@ -536,13 +528,10 @@
     if (isGoogleDriveConnected) {
       const label = savedEmail || (googleDriveInfo && googleDriveInfo.displayName) || 'Google Drive';
       if (statusEl) {
-        if (googleDriveAccessToken) {
-          statusEl.textContent = 'Google Drive Connected: ' + label + ' · ' + folderName;
-          statusEl.className = 'db-state is-ok';
-        } else {
-          statusEl.textContent = 'Google Drive Saved (' + label + ') · Tap Continue below to unlock uploads & browsing.';
-          statusEl.className = 'db-state is-warn';
-        }
+        statusEl.textContent = googleDriveAccessToken
+          ? 'Google Drive Connected: ' + label + ' · ' + folderName
+          : 'Google Drive Connected (Saved: ' + label + ') · ' + folderName;
+        statusEl.className = 'db-state is-ok';
       }
       if (quotaWrap) {
         quotaWrap.hidden = false;
@@ -563,7 +552,7 @@
         signedOutBox.hidden = Boolean(googleDriveAccessToken);
       }
       if (signinNoteEl && !googleDriveAccessToken) {
-        signinNoteEl.textContent = 'Your Google Drive login (' + label + ') is saved and public downloads are active. Tap Continue below to refresh upload and file-browsing access in 1 tap.';
+        signinNoteEl.textContent = 'Your Google Drive login (' + label + ') is saved and public downloads stay active. Tap Continue below (or click Upload / Browse) for 1-tap Drive access in this tab.';
       }
     } else {
       if (statusEl) {
@@ -615,15 +604,7 @@
 
         renderGoogleDriveStatus(statsData.googleDrive || null);
         if (statsData.googleDrive && statsData.googleDrive.available) {
-          void preloadGoogleSignInSdk()
-            .then(() => {
-              const savedEmail = getSavedGoogleEmail();
-              if (savedEmail && !googleDriveAccessToken) {
-                return trySilentGoogleDriveTokenRefresh(savedEmail);
-              }
-              return false;
-            })
-            .catch(() => {});
+          void preloadGoogleSignInSdk().catch(() => {});
         }
       }
 
@@ -1557,6 +1538,29 @@
       return;
     }
 
+    for (const item of stagedFiles) {
+      if (!Array.isArray(item.files) || item.files.length === 0) continue;
+      if (!String(item.title || '').trim()) {
+        item.title = defaultTitleFromFilename(item.files[0].file.name);
+      }
+      if (!String(item.version || '').trim()) {
+        item.version = '1.0';
+      }
+      if (!isValidYouTubeInput(item.videoUrl)) {
+        setBanner('admin-banner', 'Invalid YouTube link for "' + item.title + '". Use youtube.com or youtu.be.', 'err');
+        return;
+      }
+    }
+
+    if (isGoogleDriveConnected && !googleDriveAccessToken && (gdGsiClient || gdFirebaseSdk)) {
+      const ok = await handleGoogleDriveSignIn({
+        forceAccountPicker: false,
+        skipReload: true,
+        quietSuccess: true,
+      });
+      if (!ok || !googleDriveAccessToken) return;
+    }
+
     if (!isGoogleDriveConnected || !googleDriveAccessToken) {
       const savedEmail = getSavedGoogleEmail();
       setBanner(
@@ -1571,20 +1575,6 @@
         gdPane.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       }
       return;
-    }
-
-    for (const item of stagedFiles) {
-      if (!Array.isArray(item.files) || item.files.length === 0) continue;
-      if (!String(item.title || '').trim()) {
-        item.title = defaultTitleFromFilename(item.files[0].file.name);
-      }
-      if (!String(item.version || '').trim()) {
-        item.version = '1.0';
-      }
-      if (!isValidYouTubeInput(item.videoUrl)) {
-        setBanner('admin-banner', 'Invalid YouTube link for "' + item.title + '". Use youtube.com or youtu.be.', 'err');
-        return;
-      }
     }
 
     let totalFileBytes = 0;
@@ -2000,99 +1990,6 @@
     });
   }
 
-  async function ensureSilentGsiClient(clientId, scopes) {
-    if (!clientId) return null;
-    if (gdSilentClient) return gdSilentClient;
-    await loadExternalScript('https://accounts.google.com/gsi/client');
-    if (gdSilentClient) return gdSilentClient;
-    if (window.google && window.google.accounts && window.google.accounts.oauth2) {
-      gdSilentClient = window.google.accounts.oauth2.initTokenClient({
-        client_id: String(clientId),
-        scope: scopes.join(' '),
-        callback: (resp) => {
-          const fn = gdSilentResolve;
-          const fnErr = gdSilentReject;
-          gdSilentResolve = null;
-          gdSilentReject = null;
-          if (resp && resp.access_token) {
-            if (fn) fn(String(resp.access_token));
-          } else if (fnErr) {
-            fnErr(new Error((resp && (resp.error_description || resp.error)) || 'Silent token refresh unavailable.'));
-          }
-        },
-        error_callback: () => {
-          const fnErr = gdSilentReject;
-          gdSilentResolve = null;
-          gdSilentReject = null;
-          if (fnErr) fnErr(new Error('Silent token refresh unavailable.'));
-        },
-      });
-      return gdSilentClient;
-    }
-    return null;
-  }
-
-  async function trySilentGoogleDriveTokenRefresh(emailHint) {
-    const cleanEmail = String(emailHint || '').trim();
-    if (!cleanEmail || googleDriveAccessToken || !gdSilentClientId) return false;
-    if (gdSilentTriedForEmail === cleanEmail) return false;
-    if (gdSilentPromise) return gdSilentPromise;
-
-    gdSilentPromise = (async () => {
-      gdSilentTriedForEmail = cleanEmail;
-      try {
-        const client = gdGsiClient || (await ensureSilentGsiClient(gdSilentClientId, gdScopes));
-        if (!client) return false;
-
-        const token = await new Promise((resolve, reject) => {
-          if (client === gdGsiClient) {
-            gdGsiPromiseResolve = resolve;
-            gdGsiPromiseReject = reject;
-          } else {
-            gdSilentResolve = resolve;
-            gdSilentReject = reject;
-          }
-          try {
-            client.requestAccessToken({ prompt: '', hint: cleanEmail });
-          } catch (err) {
-            gdGsiPromiseResolve = null;
-            gdGsiPromiseReject = null;
-            gdSilentResolve = null;
-            gdSilentReject = null;
-            reject(err);
-          }
-        });
-
-        if (!token) return false;
-        googleDriveAccessToken = String(token).trim();
-        renderGoogleDriveStatus(googleDriveInfo);
-
-        if (!isGoogleDriveConnected) {
-          const folderInput = document.getElementById('gd-folder-name');
-          const folderName = (folderInput && folderInput.value.trim()) || 'DarkRedVault';
-          const connectRes = await fetch('/api/google-drive/connect', {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: authHeaders({ 'Content-Type': 'application/json' }),
-            body: JSON.stringify({ folderName }),
-          }).catch(() => null);
-          if (connectRes && connectRes.ok) {
-            await loadDashboardData();
-          }
-        }
-        return true;
-      } catch {
-        return false;
-      }
-    })();
-
-    try {
-      return await gdSilentPromise;
-    } finally {
-      gdSilentPromise = null;
-    }
-  }
-
   async function preloadGoogleSignInSdk() {
     if (gdGsiClient || (gdFirebaseAuth && gdFirebaseSdk)) {
       return { mode: gdGsiClient ? 'gsi' : 'firebase' };
@@ -2116,10 +2013,10 @@
       const scopes = Array.isArray(cfgData.scopes) && cfgData.scopes.length > 0
         ? cfgData.scopes
         : ['https://www.googleapis.com/auth/drive.file'];
-      gdScopes = scopes;
-      gdSilentClientId = String(cfgData.silentClientId || cfgData.googleClientId || '').trim();
+      const isRunAppHost = /\.run\.app$/i.test(window.location.hostname || '');
 
-      if (cfgData.googleClientId) {
+      // Use GIS token client only when GOOGLE_CLIENT_ID is explicitly set on a non-run.app host (or when Firebase config is absent)
+      if (cfgData.googleClientId && (!cfgData.config || !isRunAppHost)) {
         await loadExternalScript('https://accounts.google.com/gsi/client');
         if (window.google && window.google.accounts && window.google.accounts.oauth2) {
           gdGsiClient = window.google.accounts.oauth2.initTokenClient({
@@ -2149,7 +2046,6 @@
               }
             },
           });
-          gdSilentClient = gdGsiClient;
           return { mode: 'gsi' };
         }
       }
@@ -2173,15 +2069,9 @@
       authMod.onAuthStateChanged(auth, (user) => {
         if (user) {
           gdSignedInEmail = String(user.email || '').trim();
-          if (isAdminUnlocked) {
-            renderGoogleDriveStatus(googleDriveInfo);
-            if (!googleDriveAccessToken && gdSignedInEmail) {
-              void trySilentGoogleDriveTokenRefresh(gdSignedInEmail);
-            }
-          }
+          if (isAdminUnlocked) renderGoogleDriveStatus(googleDriveInfo);
         } else {
           gdSignedInEmail = '';
-          gdSilentTriedForEmail = '';
           googleDriveAccessToken = '';
           if (isAdminUnlocked) renderGoogleDriveStatus(googleDriveInfo);
         }
@@ -2189,9 +2079,6 @@
 
       if (auth.currentUser && auth.currentUser.email) {
         gdSignedInEmail = String(auth.currentUser.email).trim();
-      }
-      if (gdSilentClientId) {
-        void ensureSilentGsiClient(gdSilentClientId, scopes).catch(() => {});
       }
 
       gdFirebaseAuth = auth;
@@ -2221,11 +2108,13 @@
 
   async function handleGoogleDriveSignIn(opts) {
     const forceAccountPicker = Boolean(opts && opts.forceAccountPicker);
+    const skipReload = Boolean(opts && opts.skipReload);
+    const quietSuccess = Boolean(opts && opts.quietSuccess);
     const btn = document.getElementById('gd-signin-btn');
     const switchBtn = document.getElementById('gd-switch-btn');
     if (btn) btn.disabled = true;
     if (switchBtn) switchBtn.disabled = true;
-    setBanner('admin-banner', '', '');
+    if (!quietSuccess) setBanner('admin-banner', '', '');
     hideGdDomainHelp();
     try {
       // Keep signInWithPopup / requestAccessToken synchronous from user tap when already preloaded (critical for Android Chrome)
@@ -2274,7 +2163,7 @@
       });
       if (connectRes.status === 401) {
         forceLockout('Your admin session expired.');
-        return;
+        return false;
       }
       const connectData = await connectRes.json().catch(() => ({}));
       if (!connectRes.ok || !connectData.ok) {
@@ -2283,11 +2172,17 @@
       }
 
       hideGdDomainHelp();
-      setBanner('admin-banner', 'Connected to Google Drive! Files will stream directly into "' + folderName + '" in 8 MB chunks.', 'ok');
-      showToast('Google Drive connected!', 'ok');
-      await loadDashboardData();
+      renderGoogleDriveStatus(connectData.googleDrive || googleDriveInfo);
+      if (!quietSuccess) {
+        setBanner('admin-banner', 'Connected to Google Drive! Files will stream directly into "' + folderName + '" in 8 MB chunks.', 'ok');
+        showToast('Google Drive connected!', 'ok');
+      }
+      if (!skipReload) {
+        await loadDashboardData();
+      }
+      return true;
     } catch (err) {
-      if (err && err.message === 'SESSION_EXPIRED') return;
+      if (err && err.message === 'SESSION_EXPIRED') return false;
       const code = err && err.code ? String(err.code) : '';
       const rawMsg = err instanceof Error && err.message ? err.message : 'Google Sign-In failed.';
       let msg = rawMsg;
@@ -2296,12 +2191,15 @@
         const pid = gdFirebaseProjectId || (googleDriveInfo && googleDriveInfo.projectId) || '';
         showGdDomainHelp(pid);
         msg = 'Google Sign-In is blocked on "' + host + '" until this domain is added to Firebase Console -> Authentication -> Authorized domains (see card on the right).';
+      } else if (rawMsg.includes('origin_mismatch')) {
+        msg = 'Google OAuth origin_mismatch for "' + window.location.origin + '". Add this origin to Google Cloud Console Authorized JavaScript origins or remove GOOGLE_CLIENT_ID to use Firebase Auth.';
       } else if (code === 'auth/popup-blocked') {
         msg = 'Popup blocked by browser. Allow popups for this site and tap Sign in with Google again.';
       } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         msg = 'Google Sign-In popup was closed before finishing.';
       }
       setBanner('admin-banner', msg, 'warn');
+      return false;
     } finally {
       if (btn) btn.disabled = false;
       if (switchBtn) switchBtn.disabled = false;
@@ -2316,7 +2214,6 @@
         await gdFirebaseSdk.authMod.signOut(gdFirebaseAuth).catch(() => false);
       }
       gdSignedInEmail = '';
-      gdSilentTriedForEmail = '';
       googleDriveAccessToken = '';
       const res = await fetch('/api/google-drive/disconnect', {
         method: 'POST',
@@ -2353,8 +2250,17 @@
       return;
     }
     if (!googleDriveAccessToken) {
-      setBanner('admin-banner', 'Tap Continue on the right to refresh Google Drive access before browsing files.', 'warn');
-      return;
+      if (gdGsiClient || gdFirebaseSdk) {
+        const ok = await handleGoogleDriveSignIn({
+          forceAccountPicker: false,
+          skipReload: true,
+          quietSuccess: true,
+        });
+        if (!ok || !googleDriveAccessToken) return;
+      } else {
+        setBanner('admin-banner', 'Tap Continue on the right to refresh Google Drive access before browsing files.', 'warn');
+        return;
+      }
     }
     const modal = document.getElementById('gd-browse-modal');
     if (modal) modal.hidden = false;

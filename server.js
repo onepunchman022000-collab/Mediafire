@@ -2353,8 +2353,7 @@ app.post('/api/admin/logout', async (req, res) => {
 
 function buildSafeGoogleDriveSummary() {
   const cfg = googleDriveConfigState;
-  const silentClientId = GOOGLE_OAUTH_CLIENT_ID || (FIREBASE_WEB_CONFIG && FIREBASE_WEB_CONFIG.oAuthClientId) || '';
-  const available = Boolean((FIREBASE_WEB_CONFIG && FIREBASE_WEB_CONFIG.apiKey) || silentClientId);
+  const available = Boolean((FIREBASE_WEB_CONFIG && FIREBASE_WEB_CONFIG.apiKey) || GOOGLE_OAUTH_CLIENT_ID);
   const projectId = (FIREBASE_WEB_CONFIG && FIREBASE_WEB_CONFIG.projectId) || '';
   if (!cfg || !cfg.folderId) {
     return {
@@ -2909,9 +2908,7 @@ function isAllowedGoogleDriveCoverId(driveFileId) {
 }
 
 app.get('/api/google-drive/firebase-config', requireAdmin, (_req, res) => {
-  const silentClientId =
-    GOOGLE_OAUTH_CLIENT_ID || (FIREBASE_WEB_CONFIG && FIREBASE_WEB_CONFIG.oAuthClientId) || '';
-  if (!FIREBASE_WEB_CONFIG && !silentClientId) {
+  if (!FIREBASE_WEB_CONFIG && !GOOGLE_OAUTH_CLIENT_ID) {
     return res.status(503).json({
       ok: false,
       error: 'Google sign-in configuration is not available.',
@@ -2931,7 +2928,6 @@ app.get('/api/google-drive/firebase-config', requireAdmin, (_req, res) => {
     ok: true,
     config: clientFirebaseConfig,
     googleClientId: GOOGLE_OAUTH_CLIENT_ID,
-    silentClientId,
     scopes: GOOGLE_DRIVE_SCOPES,
   });
 });
