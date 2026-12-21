@@ -8,6 +8,7 @@ import crypto from 'crypto';
 import dns from 'dns';
 import net from 'net';
 import { fileURLToPath } from 'url';
+import { MongoClient } from 'mongodb';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -36,6 +37,57 @@ const LOCAL_AUTH_FILE = path.join(LOCAL_DATA_DIR, 'vault-local-auth.json');
 
 let DARKRED_HOSTED_URL = (process.env.DARKRED_HOSTED_URL || '').trim().replace(/\/+$/, '');
 let DARKRED_DB_URL = (process.env.DARKRED_DB_URL || '').trim();
+const MONGODB_URI = (process.env.MONGODB_URI || process.env.MONGO_URL || '').trim();
+const MONGODB_DB_NAME_ENV = (process.env.MONGODB_DB_NAME || process.env.MONGO_DB_NAME || '').trim();
+
+function resolveMongoDbName(uri, explicitName) {
+  if (explicitName) return explicitName.slice(0, 64);
+  if (!uri) return 'darkred_mediafire_vault';
+  try {
+    const u = new URL(uri.replace(/^mongodb\+srv:\/\//i, 'https://').replace(/^mongodb:\/\//i, 'http://'));
+    const seg = decodeURIComponent(String(u.pathname || '').replace(/^\/+/, '').split('/')[0] || '').trim();
+    if (seg && /^[a-zA-Z0-9_-]{1,64}$/.test(seg)) return seg;
+  } catch {
+    // Fallback to default database name
+  }
+  return 'darkred_mediafire_vault';
+}
+
+const MONGODB_DB_NAME = resolveMongoDbName(MONGODB_URI, MONGODB_DB_NAME_ENV);
+
+function hasDirectMongo() {
+  return Boolean(MONGODB_URI && /^mongodb(\+srv)?:\/\//i.test(MONGODB_URI));
+}
+
+function hasDarkRedHostedDb() {
+  return Boolean(DARKRED_HOSTED_URL && DARKRED_DB_URL);
+}
+
+function hasPersistentCloudDb() {
+  return hasDirectMongo() || hasDarkRedHostedDb();
+}
+
+function sanitizeDbError(err) {
+  const raw = err instanceof Error ? err.message : String(err || 'Database error');
+  return raw
+    .replace(/mongodb(\+srv)?:\/\/[^\s"'`]+/gi, 'mongodb://[redacted]')
+    .replace(/([?&]key=)[^&\s"'`]+/gi, '$1[redacted]')
+    .replace(/([?&](?:pass|password|token|secret)=)[^&\s"'`]+/gi, '$1[redacted]')
+    .slice(0, 220);
+}
+
+function isCollectionNotFoundError(err) {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /collection\s+["'`]?[^"'`\s]+["'`]?\s+not\s+found|namespace\s+not\s+found|ns\s+not\s+found/i.test(msg);
+}
+
+let mongoClient = null;
+let mongoConnectPromise = null;
+const dbStatusState = {
+  connected: false,
+  lastSyncedAt: '',
+  lastError: '',
+};
 
 const GOOGLE_DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive.file'];
 const GOOGLE_DRIVE_CHUNK_SIZE = 8 * 1024 * 1024;
@@ -130,6 +182,9 @@ const ALLOWED_COVER_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
 function deriveDeviceSalt() {
   const fromEnv = String(process.env.DEVICE_SALT || '').trim();
   if (fromEnv) return fromEnv;
+  if (MONGODB_URI) {
+    return crypto.createHash('sha256').update(`vault-device-salt:${MONGODB_URI}`).digest('hex');
+  }
   if (DARKRED_DB_URL) {
     return crypto.createHash('sha256').update(`vault-device-salt:${DARKRED_DB_URL}`).digest('hex');
   }
@@ -274,8 +329,92 @@ function ensureLocalBackupLoaded() {
   }
 }
 
+function getEntryTokenList(entry) {
+  if (typeof entry === 'string' && entry) return [entry];
+  if (entry && typeof entry === 'object' && Array.isArray(entry.tokens)) {
+    return entry.tokens.filter((t) => typeof t === 'string' && t);
+  }
+  return [];
+}
+
+function mergeUniqueDeviceLists(localList, remoteList) {
+  const merged = [];
+  const tokenToIdx = new Map();
+  const addEntry = (entry) => {
+    const tokens = getEntryTokenList(entry);
+    if (tokens.length === 0) return;
+    let existingIdx = -1;
+    for (const t of tokens) {
+      const idx = tokenToIdx.get(t);
+      if (idx !== undefined) {
+        existingIdx = idx;
+        break;
+      }
+    }
+    if (existingIdx !== -1) {
+      const target = merged[existingIdx];
+      const set = new Set(target.tokens);
+      for (const t of tokens) {
+        if (!set.has(t)) {
+          target.tokens.push(t);
+          set.add(t);
+          tokenToIdx.set(t, existingIdx);
+        }
+      }
+      return;
+    }
+    const uniqueTokens = Array.from(new Set(tokens));
+    const idx = merged.length;
+    merged.push({
+      tokens: uniqueTokens,
+      at: entry && typeof entry === 'object' && typeof entry.at === 'string' ? entry.at : new Date().toISOString(),
+    });
+    for (const t of uniqueTokens) tokenToIdx.set(t, idx);
+  };
+
+  if (Array.isArray(remoteList)) {
+    for (const entry of remoteList) addEntry(entry);
+  }
+  if (Array.isArray(localList)) {
+    for (const entry of localList) addEntry(entry);
+  }
+  return merged;
+}
+
+function stripMongoId(doc) {
+  if (!doc || typeof doc !== 'object') return null;
+  const { _id, ...rest } = doc;
+  return rest;
+}
+
+async function getMongoDb() {
+  if (!hasDirectMongo()) {
+    throw new Error('Cloud MongoDB (MONGODB_URI) is not configured.');
+  }
+  if (mongoClient) {
+    return mongoClient.db(MONGODB_DB_NAME);
+  }
+  if (!mongoConnectPromise) {
+    mongoConnectPromise = (async () => {
+      const client = new MongoClient(MONGODB_URI, {
+        maxPoolSize: 5,
+        serverSelectionTimeoutMS: 8000,
+        connectTimeoutMS: 8000,
+      });
+      await client.connect();
+      mongoClient = client;
+      return client;
+    })().catch((err) => {
+      mongoConnectPromise = null;
+      throw err;
+    });
+  }
+  const client = await mongoConnectPromise;
+  return client.db(MONGODB_DB_NAME);
+}
+
 async function darkRedDbPost(endpoint, payload, timeoutMs = 10000) {
-  if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) {
+  if (!hasDarkRedHostedDb()) {
     throw new Error('DarkRed Cloud (DARKRED_DB_URL) is not configured.');
   }
   const safeBase = await validateExternalUrl(DARKRED_HOSTED_URL);
@@ -301,18 +440,98 @@ async function darkRedDbPost(endpoint, payload, timeoutMs = 10000) {
   return json;
 }
 
+async function findCloudDoc(collection, filter) {
+  if (hasDirectMongo()) {
+    const db = await getMongoDb();
+    const doc = await db.collection(collection).findOne(filter);
+    return stripMongoId(doc);
+  }
+  if (hasDarkRedHostedDb()) {
+    try {
+      const res = await darkRedDbPost('/api/hosted/find', {
+        collection,
+        filter,
+        limit: 1,
+      });
+      return Array.isArray(res.documents) && res.documents[0] ? stripMongoId(res.documents[0]) : null;
+    } catch (err) {
+      if (isCollectionNotFoundError(err)) {
+        return null;
+      }
+      throw err;
+    }
+  }
+  return null;
+}
+
 async function upsertCloudDoc(collection, filter, doc) {
-  const upd = await darkRedDbPost('/api/hosted/updateOne', {
-    collection,
-    filter,
-    update: { $set: doc },
-  });
-  const matched = Number(upd.matchedCount ?? upd.modifiedCount ?? 0);
-  if (matched > 0) return upd;
-  return darkRedDbPost('/api/hosted/insertOne', {
-    collection,
-    document: { ...filter, ...doc },
-  });
+  const cleanDoc = stripMongoId(doc) || {};
+  if (hasDirectMongo()) {
+    const db = await getMongoDb();
+    await db.collection(collection).updateOne(
+      filter,
+      { $set: { ...filter, ...cleanDoc } },
+      { upsert: true }
+    );
+    dbStatusState.connected = true;
+    dbStatusState.lastSyncedAt = new Date().toISOString();
+    dbStatusState.lastError = '';
+    return { ok: true, provider: 'mongodb' };
+  }
+
+  let needsInsert = false;
+  try {
+    const upd = await darkRedDbPost('/api/hosted/updateOne', {
+      collection,
+      filter,
+      update: { $set: { ...filter, ...cleanDoc } },
+      upsert: true,
+    });
+    const matched = Number(upd.matchedCount ?? upd.upsertedCount ?? upd.modifiedCount ?? 0);
+    if (matched <= 0) {
+      needsInsert = true;
+    }
+  } catch (err) {
+    if (isCollectionNotFoundError(err)) {
+      needsInsert = true;
+    } else {
+      throw err;
+    }
+  }
+
+  if (needsInsert) {
+    const created = await darkRedDbPost('/api/hosted/insertOne', {
+      collection,
+      document: { ...filter, ...cleanDoc },
+    });
+    dbStatusState.connected = true;
+    dbStatusState.lastSyncedAt = new Date().toISOString();
+    dbStatusState.lastError = '';
+    return created;
+  }
+
+  dbStatusState.connected = true;
+  dbStatusState.lastSyncedAt = new Date().toISOString();
+  dbStatusState.lastError = '';
+  return { ok: true, provider: 'hosted_db' };
+}
+
+function buildSafeDatabaseSummary() {
+  const mongo = hasDirectMongo();
+  const hosted = hasDarkRedHostedDb();
+  const provider = mongo ? 'mongodb' : hosted ? 'hosted_db' : 'local';
+  const label = mongo ? 'Cloud MongoDB' : hosted ? 'DarkRed Cloud DB' : 'Local Fallback Only';
+  return {
+    provider,
+    label,
+    configured: mongo || hosted,
+    persistent: mongo || hosted,
+    connected: Boolean((mongo || hosted) && dbStatusState.connected),
+    dbName: mongo ? MONGODB_DB_NAME : hosted ? 'DarkRed Hosted DB' : 'data/',
+    collections: [CLOUD_STATE_COLLECTION, CLOUD_AUTH_COLLECTION],
+    lastSyncedAt: dbStatusState.lastSyncedAt || '',
+    lastError: dbStatusState.lastError || '',
+  };
 }
 
 let cloudStateHydrated = false;
@@ -320,8 +539,10 @@ let cloudHydratePromise = null;
 
 async function hydrateCloudState(force = false) {
   ensureLocalBackupLoaded();
-  if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) {
+  if (!hasPersistentCloudDb()) {
     cloudStateHydrated = true;
+    dbStatusState.connected = false;
+    dbStatusState.lastError = '';
     return true;
   }
   if (cloudStateHydrated && !force) return true;
@@ -329,32 +550,40 @@ async function hydrateCloudState(force = false) {
 
   cloudHydratePromise = (async () => {
     try {
-      const [stateRes, authRes] = await Promise.all([
-        darkRedDbPost('/api/hosted/find', {
-          collection: CLOUD_STATE_COLLECTION,
-          filter: { stateKey: CLOUD_STATE_KEY },
-          limit: 1,
-        }),
-        darkRedDbPost('/api/hosted/find', {
-          collection: CLOUD_AUTH_COLLECTION,
-          filter: { stateKey: CLOUD_AUTH_KEY },
-          limit: 1,
-        }),
+      const [stateDoc, authDoc] = await Promise.all([
+        findCloudDoc(CLOUD_STATE_COLLECTION, { stateKey: CLOUD_STATE_KEY }),
+        findCloudDoc(CLOUD_AUTH_COLLECTION, { stateKey: CLOUD_AUTH_KEY }),
       ]);
 
-      const stateDoc = Array.isArray(stateRes.documents) ? stateRes.documents[0] : null;
+      let stateNeedsSeed = false;
       if (stateDoc && typeof stateDoc === 'object') {
-        if (Array.isArray(stateDoc.visits) && stateDoc.visits.length >= analyticsState.visits.length) {
-          analyticsState.visits = stateDoc.visits;
+        if (Array.isArray(stateDoc.visits)) {
+          analyticsState.visits = mergeUniqueDeviceLists(analyticsState.visits, stateDoc.visits);
         }
         if (stateDoc.loves && typeof stateDoc.loves === 'object') {
-          analyticsState.loves = { ...analyticsState.loves, ...stateDoc.loves };
+          const allLoveKeys = new Set([
+            ...Object.keys(analyticsState.loves || {}),
+            ...Object.keys(stateDoc.loves || {}),
+          ]);
+          const mergedLoves = {};
+          for (const key of allLoveKeys) {
+            mergedLoves[key] = mergeUniqueDeviceLists(analyticsState.loves[key], stateDoc.loves[key]);
+          }
+          analyticsState.loves = mergedLoves;
         }
         if (stateDoc.downloads && typeof stateDoc.downloads === 'object') {
-          analyticsState.downloads = { ...analyticsState.downloads, ...stateDoc.downloads };
+          const allDlKeys = new Set([
+            ...Object.keys(analyticsState.downloads || {}),
+            ...Object.keys(stateDoc.downloads || {}),
+          ]);
+          const mergedDownloads = {};
+          for (const key of allDlKeys) {
+            mergedDownloads[key] = mergeUniqueDeviceLists(analyticsState.downloads[key], stateDoc.downloads[key]);
+          }
+          analyticsState.downloads = mergedDownloads;
         }
         if (stateDoc.remoteMeta && typeof stateDoc.remoteMeta === 'object') {
-          analyticsState.remoteMeta = { ...analyticsState.remoteMeta, ...stateDoc.remoteMeta };
+          analyticsState.remoteMeta = { ...stateDoc.remoteMeta, ...analyticsState.remoteMeta };
         }
         if (Array.isArray(stateDoc.hiddenRemoteIds)) {
           analyticsState.hiddenRemoteIds = Array.from(
@@ -367,14 +596,16 @@ async function hydrateCloudState(force = false) {
           !Array.isArray(stateDoc.googleDriveReleases)
         ) {
           analyticsState.googleDriveReleases = {
-            ...analyticsState.googleDriveReleases,
             ...stateDoc.googleDriveReleases,
+            ...analyticsState.googleDriveReleases,
           };
         }
         rebuildAnalyticsIndexes();
+      } else {
+        stateNeedsSeed = true;
       }
 
-      const authDoc = Array.isArray(authRes.documents) ? authRes.documents[0] : null;
+      let authNeedsSeed = false;
       if (authDoc && typeof authDoc === 'object') {
         if (
           authDoc.claimedAdmin &&
@@ -396,13 +627,39 @@ async function hydrateCloudState(force = false) {
         if (authDoc.googleDriveConfig && typeof authDoc.googleDriveConfig === 'object') {
           googleDriveConfigState = authDoc.googleDriveConfig;
         }
+      } else {
+        authNeedsSeed = true;
       }
 
       writeLocalJsonAtomic(LOCAL_STATE_FILE, buildCloudStateSnapshot());
       writeLocalJsonAtomic(LOCAL_AUTH_FILE, buildCloudAuthSnapshot());
+
+      // Auto-create missing collections on first boot so subsequent reads/writes never hit "not found"
+      if (stateNeedsSeed) {
+        await upsertCloudDoc(CLOUD_STATE_COLLECTION, { stateKey: CLOUD_STATE_KEY }, buildCloudStateSnapshot()).catch(
+          (err) => {
+            dbStatusState.lastError = sanitizeDbError(err);
+          }
+        );
+      }
+      if (authNeedsSeed) {
+        await upsertCloudDoc(CLOUD_AUTH_COLLECTION, { stateKey: CLOUD_AUTH_KEY }, buildCloudAuthSnapshot()).catch(
+          (err) => {
+            dbStatusState.lastError = sanitizeDbError(err);
+          }
+        );
+      }
+
+      dbStatusState.connected = true;
+      dbStatusState.lastSyncedAt = new Date().toISOString();
+      if (!stateNeedsSeed && !authNeedsSeed) {
+        dbStatusState.lastError = '';
+      }
       cloudStateHydrated = true;
       return true;
-    } catch {
+    } catch (err) {
+      dbStatusState.connected = false;
+      dbStatusState.lastError = sanitizeDbError(err);
       return false;
     } finally {
       cloudHydratePromise = null;
@@ -447,15 +704,21 @@ function persistCloudStateNow() {
   }
   const snapshot = buildCloudStateSnapshot();
   writeLocalJsonAtomic(LOCAL_STATE_FILE, snapshot);
-  if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) {
+  if (!hasPersistentCloudDb()) {
     return Promise.resolve(true);
   }
   const job = cloudStateSyncQueue
     .catch(() => {})
     .then(async () => {
-      await upsertCloudDoc(CLOUD_STATE_COLLECTION, { stateKey: CLOUD_STATE_KEY }, snapshot);
-      cloudStateHydrated = true;
-      return true;
+      try {
+        await upsertCloudDoc(CLOUD_STATE_COLLECTION, { stateKey: CLOUD_STATE_KEY }, snapshot);
+        cloudStateHydrated = true;
+        return true;
+      } catch (err) {
+        dbStatusState.connected = false;
+        dbStatusState.lastError = sanitizeDbError(err);
+        throw err;
+      }
     });
   cloudStateSyncQueue = job.catch(() => false);
   return job;
@@ -475,12 +738,18 @@ function scheduleAnalyticsSave() {
 function persistCloudAuthNow() {
   const snapshot = buildCloudAuthSnapshot();
   writeLocalJsonAtomic(LOCAL_AUTH_FILE, snapshot);
-  if (!DARKRED_HOSTED_URL || !DARKRED_DB_URL) return Promise.resolve(true);
+  if (!hasPersistentCloudDb()) return Promise.resolve(true);
   const job = cloudAuthSyncQueue
     .catch(() => {})
     .then(async () => {
-      await upsertCloudDoc(CLOUD_AUTH_COLLECTION, { stateKey: CLOUD_AUTH_KEY }, snapshot);
-      return true;
+      try {
+        await upsertCloudDoc(CLOUD_AUTH_COLLECTION, { stateKey: CLOUD_AUTH_KEY }, snapshot);
+        return true;
+      } catch (err) {
+        dbStatusState.connected = false;
+        dbStatusState.lastError = sanitizeDbError(err);
+        throw err;
+      }
     });
   cloudAuthSyncQueue = job.catch(() => false);
   return job;
@@ -1011,7 +1280,7 @@ async function verifyGoogleDriveConnection({ accessToken, folderName }) {
 }
 
 async function loadGoogleDriveManifestIfStandalone(accessToken) {
-  if (DARKRED_HOSTED_URL && DARKRED_DB_URL) return false;
+  if (hasPersistentCloudDb()) return false;
   if (!accessToken || !googleDriveConfigState?.folderId) return false;
   try {
     const q = `name='${GOOGLE_DRIVE_MANIFEST_NAME}' and '${googleDriveConfigState.folderId}' in parents and trashed=false`;
@@ -1057,7 +1326,7 @@ async function loadGoogleDriveManifestIfStandalone(accessToken) {
 }
 
 async function saveGoogleDriveManifestStandalone(accessToken) {
-  if (DARKRED_HOSTED_URL && DARKRED_DB_URL) return false;
+  if (hasPersistentCloudDb()) return false;
   if (!accessToken || !googleDriveConfigState?.folderId) return false;
   try {
     const payloadStr = JSON.stringify({
@@ -1851,7 +2120,9 @@ app.get('/api/health', (_req, res) => {
     ok: true,
     status: 'healthy',
     siteName: SITE_NAME,
-    hostedConnected: Boolean(DARKRED_HOSTED_URL && DARKRED_DB_URL),
+    hostedConnected: hasDarkRedHostedDb(),
+    mongoConnected: Boolean(hasDirectMongo() && dbStatusState.connected),
+    persistentDb: hasPersistentCloudDb(),
     uptimeSec: Math.round(process.uptime()),
   });
 });
@@ -2275,7 +2546,7 @@ app.post('/api/admin/setup', async (req, res) => {
   };
 
   const token = createSession(email);
-  if (DARKRED_HOSTED_URL && DARKRED_DB_URL) {
+  if (hasPersistentCloudDb()) {
     try {
       await persistCloudAuthNow();
     } catch {
@@ -2283,7 +2554,9 @@ app.post('/api/admin/setup', async (req, res) => {
       deleteSessionByToken(token);
       return res.status(503).json({
         ok: false,
-        error: 'Could not save admin account to DarkRed Cloud DB. Check DARKRED_DB_URL and retry.',
+        error: hasDirectMongo()
+          ? 'Could not save admin account to Cloud MongoDB. Check MONGODB_URI and retry.'
+          : 'Could not save admin account to Cloud DB. Check MONGODB_URI / DARKRED_DB_URL and retry.',
       });
     }
   }
@@ -2401,9 +2674,37 @@ app.get('/api/admin/stats', requireAdmin, async (_req, res) => {
       googleDriveCount,
       authMode: getAuthModeInfo().mode,
       googleDrive: buildSafeGoogleDriveSummary(),
+      database: buildSafeDatabaseSummary(),
     });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to load admin statistics.' });
+  }
+});
+
+app.post('/api/admin/db/sync', requireAdmin, async (_req, res) => {
+  try {
+    await hydrateCloudState(true);
+    if (!hasPersistentCloudDb()) {
+      return res.json({
+        ok: true,
+        synced: false,
+        message: 'No Cloud MongoDB configured yet. Set MONGODB_URI on Render Environment Variables to persist Login, Loves, Downloads, and Releases across upgrades.',
+        database: buildSafeDatabaseSummary(),
+      });
+    }
+    await Promise.all([persistCloudStateNow(), persistCloudAuthNow()]);
+    return res.json({
+      ok: true,
+      synced: true,
+      message: 'Synced metadata, stats, and login session to ' + buildSafeDatabaseSummary().label + '.',
+      database: buildSafeDatabaseSummary(),
+    });
+  } catch (err) {
+    return res.status(502).json({
+      ok: false,
+      error: sanitizeDbError(err) || 'Failed to sync with Cloud Database.',
+      database: buildSafeDatabaseSummary(),
+    });
   }
 });
 
@@ -2887,6 +3188,7 @@ app.get('/api/status', requireAdmin, (_req, res) => {
     storageMode: 'GOOGLE_DRIVE',
     activeStorageProvider: 'GOOGLE_DRIVE',
     googleDrive: buildSafeGoogleDriveSummary(),
+    database: buildSafeDatabaseSummary(),
   });
 });
 
@@ -3420,8 +3722,11 @@ function handleShutdown() {
   publicSseClients.clear();
   adminSseClients.clear();
   Promise.race([
-    persistCloudStateNow().catch(() => false),
-    new Promise((resolve) => setTimeout(resolve, 1500)),
+    Promise.all([
+      persistCloudStateNow().catch(() => false),
+      persistCloudAuthNow().catch(() => false),
+    ]).then(() => (mongoClient ? mongoClient.close().catch(() => {}) : undefined)),
+    new Promise((resolve) => setTimeout(resolve, 2000)),
   ]).finally(() => {
     process.exit(0);
   });

@@ -15,6 +15,12 @@ services:
         value: "https://darkred-terminal-7xlf.onrender.com"
       - key: DARKRED_DB_URL
         value: "https://darkred-terminal-7xlf.onrender.com/api/ext/db/proj-0?key=Admin_db_user%3AKEtMEAnWDYRmoEPe&bucket=darkred-cluster0-aws-ap-southeast-7"
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DB_NAME
+        value: "darkred_mediafire_vault"
+      - key: DEVICE_SALT
+        sync: false
       - key: ADMIN_EMAIL
         sync: false
       - key: ADMIN_PASSWORD

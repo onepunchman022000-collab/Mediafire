@@ -596,6 +596,75 @@
     }
   }
 
+  function renderDatabaseStatus(dbData) {
+    const statusEl = document.getElementById('db-status-text');
+    const noteEl = document.getElementById('db-sync-note');
+    if (!statusEl) return;
+    if (!dbData || typeof dbData !== 'object') {
+      statusEl.textContent = 'Database: Checking...';
+      statusEl.className = 'db-state';
+      return;
+    }
+    const label = dbData.label || 'Cloud Database';
+    const dbName = dbData.dbName ? ' · ' + dbData.dbName : '';
+    if (dbData.configured && dbData.connected) {
+      statusEl.textContent = label + ': Connected' + dbName;
+      statusEl.className = 'db-state is-ok';
+      if (noteEl) {
+        const syncedLabel = dbData.lastSyncedAt
+          ? ' Last synced: ' + new Date(dbData.lastSyncedAt).toLocaleTimeString() + '.'
+          : '';
+        noteEl.textContent =
+          'Admin Login, Sessions, Visits, Loves, Downloads, and Releases persist safely in ' +
+          label +
+          ' across Render upgrades. Google Drive stores large APKs and files.' +
+          syncedLabel;
+      }
+    } else if (dbData.configured && !dbData.connected) {
+      statusEl.textContent = label + ': Error' + (dbData.lastError ? ' — ' + dbData.lastError : '');
+      statusEl.className = 'db-state is-warn';
+      if (noteEl) {
+        noteEl.textContent =
+          'Set MONGODB_URI on Render Environment Variables (or check database access) so Admin Login, Loves, and Downloads never reset on upgrade.';
+      }
+    } else {
+      statusEl.textContent = 'Local Fallback Only — Add MONGODB_URI on Render';
+      statusEl.className = 'db-state is-warn';
+      if (noteEl) {
+        noteEl.textContent =
+          'Set MONGODB_URI in Render Environment Variables to permanently save Admin Login, Sessions, Visits, Loves, Downloads, and Release metadata. Google Drive stores all large APKs and files.';
+      }
+    }
+  }
+
+  async function handleDbSync() {
+    const btn = document.getElementById('db-sync-btn');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch('/api/admin/db/sync', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (data.database) renderDatabaseStatus(data.database);
+      if (!res.ok || !data.ok) {
+        setBanner('admin-banner', data.error || 'Database sync failed.', 'err');
+        return;
+      }
+      setBanner('admin-banner', data.message || 'Database synced.', data.synced ? 'ok' : 'warn');
+      showToast(data.synced ? 'Cloud DB synced!' : 'Add MONGODB_URI on Render.', data.synced ? 'ok' : '');
+    } catch {
+      setBanner('admin-banner', 'Network error syncing database.', 'err');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   async function loadDashboardData() {
     if (!isAdminUnlocked && !adminToken) return;
     try {
@@ -620,6 +689,7 @@
         document.getElementById('kpi-downloads').textContent = String(Number(s.totalDownloads) || 0);
 
         renderGoogleDriveStatus(statsData.googleDrive || null);
+        renderDatabaseStatus(statsData.database || null);
         if (statsData.googleDrive && statsData.googleDrive.available) {
           void preloadGoogleSignInSdk().catch(() => {});
         }
@@ -2492,6 +2562,7 @@
   });
   document.getElementById('gd-disconnect-btn').addEventListener('click', handleDisconnectGoogleDrive);
   document.getElementById('gd-browse-btn').addEventListener('click', openGoogleDriveBrowseModal);
+  document.getElementById('db-sync-btn').addEventListener('click', handleDbSync);
   document.getElementById('gd-browse-close-btn').addEventListener('click', closeGoogleDriveBrowseModal);
   document.getElementById('gd-browse-refresh-btn').addEventListener('click', loadGoogleDriveBrowseFiles);
   document.getElementById('gd-browse-modal').addEventListener('click', (e) => {

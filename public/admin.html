@@ -221,6 +221,17 @@
               <a id="gd-console-link" class="btn btn-secondary" href="https://console.firebase.google.com/" target="_blank" rel="noopener noreferrer" style="min-height:36px;padding:6px 12px;">Firebase Authorized Domains</a>
             </div>
           </div>
+
+          <div id="db-persistence-box" class="tb-quota-box" style="margin-top:14px;">
+            <div class="tb-quota-top" style="align-items:center;gap:8px;margin-bottom:6px;">
+              <span class="tb-account-name">Cloud MongoDB Persistence</span>
+              <button type="button" id="db-sync-btn" class="btn btn-secondary" style="min-height:32px;padding:4px 10px;">Sync DB</button>
+            </div>
+            <div id="db-status-text" class="db-state" style="margin-bottom:6px;">Database: Checking...</div>
+            <p id="db-sync-note" class="tb-helper-note" style="margin-bottom:0;">
+              MongoDB stores only Admin Login, Sessions, Visits, Loves, Downloads, and Release metadata (<span class="mono">vault_store_state</span> / <span class="mono">vault_store_auth</span>). Large APKs, ZIPs, LUAs, and covers stream directly to Google Drive — zero Render or MongoDB file storage.
+            </p>
+          </div>
         </div>
       </section>
     </div>

@@ -1,29 +1,22 @@
 # DarkRed MediaFire Vault
 
-Standalone MediaFire File Hosting Website supporting **TeraBox Cloud Storage** and **DarkRed Native S3** (`DARKRED_DB_URL`), streaming all uploads and downloads directly without using Render disk storage or RAM.
+Standalone MediaFire File Hosting Website using:
+- **Cloud MongoDB (`MONGODB_URI`)** — stores only small JSON metadata (`vault_store_state` and `vault_store_auth`): Admin Login credentials/sessions, Google Drive vault link info, Visits, Loves, Downloads, and published Release metadata. Nothing resets on Render upgrades or redeploys.
+- **Google Drive Vault** — stores all large files (APKs, XAPKs, ZIPs, LUAs) and cover images via direct chunked streaming with zero Render disk or RAM buffering and zero MongoDB file storage.
 
-## Connect TeraBox Cloud Storage
-1. **Quick Connect (Session Cookie `ndus`)**:
-   - Open Admin Panel -> **Cloud Storage Connection** -> **TeraBox** -> **Session Cookie (ndus)**.
-   - Sign in at `terabox.com`, copy the `ndus` cookie value from DevTools -> Application -> Cookies, and paste it in **Connect TeraBox** (or set `TERABOX_COOKIE` as an environment variable).
-2. **Open Platform OAuth**:
-   - Set `APP_URL`, `TERABOX_CLIENT_ID`, `TERABOX_CLIENT_SECRET`, and `TERABOX_PRIVATE_SECRET`.
-   - Register your exact callback URL(s) in the TeraBox Open Platform Console:
-     - Dev: `https://ais-dev-okpuynyukhrmdlozsuqh57-260636237937.asia-northeast1.run.app/auth/terabox/callback`
-     - Shared: `https://ais-pre-okpuynyukhrmdlozsuqh57-260636237937.asia-northeast1.run.app/auth/terabox/callback`
+## Deploy on Render (Recommended Setup)
+1. Push this repository to GitHub (or deploy Blueprint via `render.yaml`).
+2. In Render **Environment Variables**, set:
+   - `MONGODB_URI`: your MongoDB Atlas connection string (`mongodb+srv://...`)
+   - `MONGODB_DB_NAME`: `darkred_mediafire_vault` (optional)
+   - `ADMIN_EMAIL`: your permanent admin email
+   - `ADMIN_PASSWORD`: your permanent admin password
+   - `DEVICE_SALT`: any random long string (keeps unique Visit/Love/Download counts consistent across deploys)
+3. Add your Render domain (`your-app.onrender.com`) to **Firebase Console → Authentication → Settings → Authorized domains** so Google Drive Sign-In works directly in the Admin Panel.
 
-## Deploy on Render
-1. Push this folder to a GitHub repository (or deploy Blueprint via `render.yaml`).
-2. In Render (**New Web Service**):
-   - **Build Command**: `npm install`
-   - **Start Command**: `npm start`
-   - **Health Check Path**: `/api/health`
-3. Set Environment Variables as needed (`SITE_NAME`, `DARKRED_HOSTED_URL`, `DARKRED_DB_URL`, `TERABOX_COOKIE`, `TERABOX_FOLDER`).
-
-## Run Locally / Termux
+## Run Locally
 ```bash
 npm install
 npm start
 ```
 Open `http://localhost:3000`.
-
