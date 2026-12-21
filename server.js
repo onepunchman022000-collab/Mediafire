@@ -16,9 +16,9 @@ const PORT = Number(process.env.PORT) || 3000;
 const SITE_NAME = (process.env.SITE_NAME || 'DarkRed MediaFire').trim();
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const DEVICE_COOKIE = 'mf_device_id';
-const DEVICE_COOKIE_MAX_AGE = 10 * 365 * 24 * 60 * 60;
+const DEVICE_COOKIE_MAX_AGE = 400 * 24 * 60 * 60;
 const ADMIN_SESSION_COOKIE = 'mf_admin_session';
-const ADMIN_COOKIE_MAX_AGE = 10 * 365 * 24 * 60 * 60;
+const ADMIN_COOKIE_MAX_AGE = 400 * 24 * 60 * 60;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_LOGIN_ATTEMPTS = 10;
 const MAX_PUBLIC_SSE_CLIENTS = 200;
@@ -1291,11 +1291,13 @@ function isHttpsRequest(req) {
 }
 
 function setDeviceCookie(req, res, rawDeviceId) {
+  const expiresAt = new Date(Date.now() + DEVICE_COOKIE_MAX_AGE * 1000).toUTCString();
   const attrs = [
     `${DEVICE_COOKIE}=${encodeURIComponent(rawDeviceId)}`,
     'Path=/',
     'HttpOnly',
     `Max-Age=${DEVICE_COOKIE_MAX_AGE}`,
+    `Expires=${expiresAt}`,
   ];
   if (isHttpsRequest(req)) {
     attrs.push('Secure', 'SameSite=None', 'Partitioned');
@@ -1419,11 +1421,13 @@ function saveAdminSessions(list) {
 }
 
 function setAdminSessionCookie(req, res, rawToken) {
+  const expiresAt = new Date(Date.now() + ADMIN_COOKIE_MAX_AGE * 1000).toUTCString();
   const attrs = [
     `${ADMIN_SESSION_COOKIE}=${encodeURIComponent(rawToken)}`,
     'Path=/',
     'HttpOnly',
     `Max-Age=${ADMIN_COOKIE_MAX_AGE}`,
+    `Expires=${expiresAt}`,
   ];
   if (isHttpsRequest(req)) {
     attrs.push('Secure', 'SameSite=None', 'Partitioned');
@@ -1439,6 +1443,7 @@ function clearAdminSessionCookie(req, res) {
     'Path=/',
     'HttpOnly',
     'Max-Age=0',
+    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
   ];
   if (isHttpsRequest(req)) {
     attrs.push('Secure', 'SameSite=None', 'Partitioned');

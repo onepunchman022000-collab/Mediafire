@@ -1,6 +1,27 @@
 (function () {
-  // Keep admin bearer token strictly in JS memory (never localStorage/sessionStorage)
-  let adminToken = '';
+  const ADMIN_TOKEN_STORAGE_KEY = 'mf_admin_session_token';
+  function readStoredAdminToken() {
+    try {
+      const raw = String(window.localStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) || '').trim();
+      return /^[a-f0-9]{64}$/i.test(raw) ? raw : '';
+    } catch {
+      return '';
+    }
+  }
+  function writeStoredAdminToken(token) {
+    try {
+      const clean = String(token || '').trim();
+      if (clean && /^[a-f0-9]{64}$/i.test(clean)) {
+        window.localStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, clean);
+      } else {
+        window.localStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  let adminToken = readStoredAdminToken();
   let authMode = 'login';
   let adminMods = [];
   let adminSearch = '';
@@ -303,6 +324,7 @@
     activeGoogleDriveSessionId = '';
     isUploading = false;
     adminToken = '';
+    writeStoredAdminToken('');
     adminMods = [];
     if (window.DarkRedCropper && window.DarkRedCropper.close) {
       window.DarkRedCropper.close();
@@ -521,16 +543,14 @@
       signinBtn.disabled = !available;
     }
     if (switchBtn) {
-      switchBtn.hidden = !savedEmail || Boolean(googleDriveAccessToken);
+      switchBtn.hidden = !isGoogleDriveConnected;
       switchBtn.disabled = !available;
     }
 
     if (isGoogleDriveConnected) {
       const label = savedEmail || (googleDriveInfo && googleDriveInfo.displayName) || 'Google Drive';
       if (statusEl) {
-        statusEl.textContent = googleDriveAccessToken
-          ? 'Google Drive Connected: ' + label + ' · ' + folderName
-          : 'Google Drive Connected (Saved: ' + label + ') · ' + folderName;
+        statusEl.textContent = 'Google Drive Connected: ' + label + ' · ' + folderName;
         statusEl.className = 'db-state is-ok';
       }
       if (quotaWrap) {
@@ -549,10 +569,7 @@
         }
       }
       if (signedOutBox) {
-        signedOutBox.hidden = Boolean(googleDriveAccessToken);
-      }
-      if (signinNoteEl && !googleDriveAccessToken) {
-        signinNoteEl.textContent = 'Your Google Drive login (' + label + ') is saved and public downloads stay active. Tap Continue below (or click Upload / Browse) for 1-tap Drive access in this tab.';
+        signedOutBox.hidden = true;
       }
     } else {
       if (statusEl) {
@@ -1832,6 +1849,7 @@
         return;
       }
       adminToken = data.token || '';
+      writeStoredAdminToken(adminToken);
       document.getElementById('auth-password').value = '';
       document.getElementById('auth-password-confirm').value = '';
       showDashboard(data.email || email);
@@ -1859,6 +1877,7 @@
   }
 
   async function bootstrapAuth() {
+    adminToken = adminToken || readStoredAdminToken();
     try {
       const res = await fetch('/api/admin/auth-state', {
         credentials: 'same-origin',
@@ -1869,6 +1888,8 @@
         showDashboard(data.email || '');
         await loadDashboardData();
       } else {
+        adminToken = '';
+        writeStoredAdminToken('');
         showAuthGate(data.mode || 'login');
       }
     } catch {
@@ -2738,6 +2759,17 @@
     if (!editState.modId || editState.isSaving) return;
 
     const needsGoogleDriveUpload = editState.pendingFiles.length > 0 || Boolean(editState.photoFile);
+    if (needsGoogleDriveUpload && isGoogleDriveConnected && !googleDriveAccessToken && (gdGsiClient || gdFirebaseSdk)) {
+      const ok = await handleGoogleDriveSignIn({
+        forceAccountPicker: false,
+        skipReload: true,
+        quietSuccess: true,
+      });
+      if (!ok || !googleDriveAccessToken) {
+        setBanner('edit-banner', 'Authorize Google Drive access to upload new files or cover photos.', 'warn');
+        return;
+      }
+    }
     if (needsGoogleDriveUpload && (!isGoogleDriveConnected || !googleDriveAccessToken)) {
       setBanner('edit-banner', 'Sign in with Google Drive before uploading new files or cover photos.', 'err');
       return;
@@ -3124,6 +3156,12 @@
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && isAdminUnlocked) {
+      void loadDashboardData();
+    }
+  });
+
+  window.addEventListener('pageshow', (e) => {
+    if (e.persisted && isAdminUnlocked) {
       void loadDashboardData();
     }
   });
