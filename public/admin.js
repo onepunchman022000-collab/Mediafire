@@ -415,8 +415,15 @@
       const tdStorage = document.createElement('td');
       tdStorage.className = 'mono';
       tdStorage.style.fontSize = '12px';
-      tdStorage.style.color = 'var(--text-muted)';
-      tdStorage.textContent = m.storage === 'GOOGLE_DRIVE' ? 'Google Drive' : 'Legacy Cloud';
+      if (m.storage === 'GOOGLE_DRIVE') {
+        tdStorage.style.color = 'var(--ok, #4ade80)';
+        tdStorage.textContent = 'Google Drive';
+        tdStorage.title = 'File stored in Google Drive (metadata only in Cloud MongoDB)';
+      } else {
+        tdStorage.style.color = 'var(--text-muted)';
+        tdStorage.textContent = 'Legacy (Read-Only)';
+        tdStorage.title = 'Existing legacy release — new uploads always go to Google Drive';
+      }
       tr.appendChild(tdStorage);
 
       const tdAct = document.createElement('td');
@@ -607,17 +614,18 @@
     }
     const label = dbData.label || 'Cloud Database';
     const dbName = dbData.dbName ? ' · ' + dbData.dbName : '';
+    const metaSize = Number(dbData.metadataBytes) > 0 ? ' · Metadata: ' + formatBytes(dbData.metadataBytes) : '';
     if (dbData.configured && dbData.connected) {
-      statusEl.textContent = label + ': Connected' + dbName;
+      statusEl.textContent = label + ': Connected' + dbName + metaSize;
       statusEl.className = 'db-state is-ok';
       if (noteEl) {
         const syncedLabel = dbData.lastSyncedAt
           ? ' Last synced: ' + new Date(dbData.lastSyncedAt).toLocaleTimeString() + '.'
           : '';
         noteEl.textContent =
-          'Admin Login, Sessions, Visits, Loves, Downloads, and Releases persist safely in ' +
-          label +
-          ' across Render upgrades. Google Drive stores large APKs and files.' +
+          'Metadata only (' +
+          (Number(dbData.metadataBytes) > 0 ? formatBytes(dbData.metadataBytes) : 'JSON only') +
+          '): Admin Login, Sessions, Visits, Loves, Downloads, and Release IDs. All APKs, files, and covers upload exclusively to Google Drive (0 B on MongoDB/Render).' +
           syncedLabel;
       }
     } else if (dbData.configured && !dbData.connected) {
@@ -625,14 +633,14 @@
       statusEl.className = 'db-state is-warn';
       if (noteEl) {
         noteEl.textContent =
-          'Set MONGODB_URI on Render Environment Variables (or check database access) so Admin Login, Loves, and Downloads never reset on upgrade.';
+          'Set MONGODB_URI on Render Environment Variables (or check database access) so Admin Login, Loves, and Downloads never reset on upgrade. Files always upload to Google Drive only.';
       }
     } else {
-      statusEl.textContent = 'Local Fallback Only — Add MONGODB_URI on Render';
+      statusEl.textContent = 'Local Fallback Only — Add MONGODB_URI on Render' + metaSize;
       statusEl.className = 'db-state is-warn';
       if (noteEl) {
         noteEl.textContent =
-          'Set MONGODB_URI in Render Environment Variables to permanently save Admin Login, Sessions, Visits, Loves, Downloads, and Release metadata. Google Drive stores all large APKs and files.';
+          'Set MONGODB_URI in Render Environment Variables to permanently save Admin Login, Sessions, Visits, Loves, Downloads, and Release metadata. Google Drive stores all APKs and large files.';
       }
     }
   }
@@ -801,7 +809,7 @@
     document.getElementById('progress-speed').textContent = formatSpeed(opts.speedBps);
     document.getElementById('progress-bytes').textContent = formatBytes(opts.loaded) + ' / ' + formatBytes(opts.total);
     document.getElementById('progress-eta').textContent = opts.etaText || 'Calculating...';
-    document.getElementById('cancel-upload-btn').disabled = opts.phase === 'Saving release...';
+    document.getElementById('cancel-upload-btn').disabled = opts.phase === 'Saving metadata to Cloud MongoDB...';
   }
 
   function syncUploadModeUi() {
@@ -1764,8 +1772,8 @@
           const file = entry.file;
           const globalIndex = uploadedFilesDone + 1;
           const fileLabel = totalFilesCount > 1
-            ? 'Streaming file ' + globalIndex + '/' + totalFilesCount + ' to Google Drive: ' + file.name
-            : 'Streaming ' + item.title + ' to Google Drive...';
+            ? 'Streaming file ' + globalIndex + '/' + totalFilesCount + ' to Google Drive (0 B on MongoDB/Render): ' + file.name
+            : 'Streaming ' + item.title + ' to Google Drive (0 B on MongoDB/Render)...';
 
           const streamRes = await uploadAssetToCloud({
             file,
@@ -1807,7 +1815,7 @@
         }
 
         if (uploadCanceled) return;
-        reportProgress(uploadedBeforeCurrentFile, 'Saving release...', true);
+        reportProgress(uploadedBeforeCurrentFile, 'Saving metadata to Cloud MongoDB...', true);
 
         const commitRes = await fetch('/api/admin/releases', {
           method: 'POST',
@@ -1860,10 +1868,10 @@
           : uploadedReleases + (uploadedReleases === 1 ? ' release' : ' releases');
       setBanner(
         'admin-banner',
-        'Uploaded ' + summaryLabel + ' directly to ' + cloudName + ' (avg ' + formatSpeed(avgSpeedBps) + ').',
+        'Uploaded ' + summaryLabel + ' to ' + cloudName + ' (0 B on Render/MongoDB). Metadata saved to Cloud MongoDB (avg ' + formatSpeed(avgSpeedBps) + ').',
         'ok'
       );
-      showToast('Uploaded to ' + cloudName + '!', 'ok');
+      showToast('File in Google Drive · Metadata in MongoDB!', 'ok');
       await loadDashboardData();
     } catch (err) {
       if (uploadCanceled) return;
@@ -2976,7 +2984,7 @@
         }
       }
 
-      setEditProgressUi(true, 'Saving changes to Cloud...', 100);
+      setEditProgressUi(true, 'Saving metadata to Cloud MongoDB...', 100);
 
       // 3. Save metadata, cover photo URL/dimensions, file labels, and file removals as pure JSON
       const labels = {};
@@ -3040,7 +3048,7 @@
       }
       editState.isSaving = false;
       closeEditModal();
-      showToast('Release updated in DarkRed Cloud!', 'ok');
+      showToast('Release updated (files in Google Drive, metadata in MongoDB)!', 'ok');
       await loadDashboardData();
     } catch (err) {
       setBanner(

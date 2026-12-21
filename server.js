@@ -81,6 +81,70 @@ function isCollectionNotFoundError(err) {
   return /collection\s+["'`]?[^"'`\s]+["'`]?\s+not\s+found|namespace\s+not\s+found|ns\s+not\s+found/i.test(msg);
 }
 
+const MAX_MONGODB_METADATA_BYTES = 1024 * 1024;
+const FORBIDDEN_BINARY_FIELDS = new Set([
+  'fileData',
+  'fileBuffer',
+  'binary',
+  'base64',
+  'contentBase64',
+  'blob',
+  'apkData',
+  'rawBytes',
+]);
+
+function isValidGoogleDriveFileId(id) {
+  return /^[a-zA-Z0-9_-]{4,128}$/.test(String(id || '').trim());
+}
+
+function isValidGoogleDriveRemoteId(id) {
+  return /^gd-[a-zA-Z0-9_-]{4,128}$/.test(String(id || '').trim());
+}
+
+function containsBinaryOrDataUrl(value, depth = 0) {
+  if (depth > 8 || value === null || value === undefined) return false;
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) return true;
+  if (typeof value === 'string') {
+    const trimmed = value.trimStart();
+    if (/^data:/i.test(trimmed)) return true;
+    return false;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (containsBinaryOrDataUrl(item, depth + 1)) return true;
+    }
+    return false;
+  }
+  if (typeof value === 'object') {
+    for (const [k, v] of Object.entries(value)) {
+      if (FORBIDDEN_BINARY_FIELDS.has(k) && v !== null && v !== undefined && v !== '') {
+        return true;
+      }
+      if (containsBinaryOrDataUrl(v, depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
+function assertMetadataOnlySnapshot(collection, snapshot) {
+  if (containsBinaryOrDataUrl(snapshot)) {
+    throw new Error(`Blocked non-metadata binary or data URL payload for "${collection}". Upload files to Google Drive only.`);
+  }
+  const byteSize = Buffer.byteLength(JSON.stringify(snapshot || {}), 'utf8');
+  if (byteSize > MAX_MONGODB_METADATA_BYTES) {
+    throw new Error(`Metadata document for "${collection}" exceeds 1 MB limit. Store APKs and large files in Google Drive only.`);
+  }
+  return byteSize;
+}
+
+function getMetadataFootprintBytes() {
+  try {
+    return Buffer.byteLength(JSON.stringify(buildCloudStateSnapshot()), 'utf8');
+  } catch {
+    return 0;
+  }
+}
+
 let mongoClient = null;
 let mongoConnectPromise = null;
 const dbStatusState = {
@@ -466,6 +530,7 @@ async function findCloudDoc(collection, filter) {
 
 async function upsertCloudDoc(collection, filter, doc) {
   const cleanDoc = stripMongoId(doc) || {};
+  assertMetadataOnlySnapshot(collection, { ...filter, ...cleanDoc });
   if (hasDirectMongo()) {
     const db = await getMongoDb();
     await db.collection(collection).updateOne(
@@ -529,6 +594,9 @@ function buildSafeDatabaseSummary() {
     connected: Boolean((mongo || hosted) && dbStatusState.connected),
     dbName: mongo ? MONGODB_DB_NAME : hosted ? 'DarkRed Hosted DB' : 'data/',
     collections: [CLOUD_STATE_COLLECTION, CLOUD_AUTH_COLLECTION],
+    metadataOnly: true,
+    metadataBytes: getMetadataFootprintBytes(),
+    fileStorageTarget: 'GOOGLE_DRIVE',
     lastSyncedAt: dbStatusState.lastSyncedAt || '',
     lastError: dbStatusState.lastError || '',
   };
@@ -2732,10 +2800,29 @@ app.post('/api/admin/releases', requireAdmin, async (req, res) => {
       });
     }
 
+    if (containsBinaryOrDataUrl(req.body)) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Binary files and data URLs cannot be saved in MongoDB. Upload files to Google Drive first.',
+      });
+    }
+
+    const requestedStorage = String(req.body?.storage || 'GOOGLE_DRIVE').trim().toUpperCase();
+    if (requestedStorage !== 'GOOGLE_DRIVE') {
+      return res.status(400).json({
+        ok: false,
+        error: 'Only Google Drive file uploads are allowed. MongoDB stores metadata only.',
+      });
+    }
+
     const primaryRemoteId = String(req.body?.primaryRemoteId || '').trim();
+    const rawDriveFileId = String(req.body?.driveFileId || primaryRemoteId.replace(/^gd-/, '')).trim();
     const originalName = path.basename(String(req.body?.originalName || '').trim() || 'file.bin');
-    if (!primaryRemoteId) {
-      return res.status(400).json({ ok: false, error: 'Missing primary Google Drive file ID.' });
+    if (!isValidGoogleDriveRemoteId(primaryRemoteId) || !isValidGoogleDriveFileId(rawDriveFileId)) {
+      return res.status(400).json({
+        ok: false,
+        error: 'A valid Google Drive file ID (gd-...) is required. Non-Drive uploads are blocked.',
+      });
     }
 
     const rawVideo = typeof req.body?.videoUrl === 'string' ? req.body.videoUrl : '';
@@ -2749,7 +2836,14 @@ app.post('/api/admin/releases', requireAdmin, async (req, res) => {
       return res.status(400).json({ ok: false, error: 'Choose a valid category: Mod, XAPK, APK, ZIP, or LUA.' });
     }
 
-    const photoUrl = sanitizeCloudPhotoUrl(req.body?.photoUrl);
+    const rawPhotoInput = typeof req.body?.photoUrl === 'string' ? req.body.photoUrl.trim() : '';
+    if (rawPhotoInput && /^data:/i.test(rawPhotoInput)) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Cover photos must be uploaded to Google Drive, not sent as inline data URLs.',
+      });
+    }
+    const photoUrl = sanitizeCloudPhotoUrl(rawPhotoInput);
     const photoWidth = photoUrl ? sanitizeDimension(req.body?.photoWidth) : 0;
     const photoHeight = photoUrl ? sanitizeDimension(req.body?.photoHeight) : 0;
 
@@ -2760,10 +2854,24 @@ app.post('/api/admin/releases', requireAdmin, async (req, res) => {
 
     for (const rawAtt of rawAtts) {
       if (!rawAtt || typeof rawAtt !== 'object') continue;
+      const attStorage = String(rawAtt.storage || 'GOOGLE_DRIVE').trim().toUpperCase();
+      if (attStorage !== 'GOOGLE_DRIVE') {
+        return res.status(400).json({
+          ok: false,
+          error: 'Only Google Drive attachments are allowed. MongoDB stores metadata only.',
+        });
+      }
       const childId = String(
         rawAtt.remoteId || rawAtt.id || (rawAtt.driveFileId ? 'gd-' + rawAtt.driveFileId : '')
       ).trim();
-      if (!childId || childId === primaryRemoteId) continue;
+      const childDriveId = String(rawAtt.driveFileId || childId.replace(/^gd-/, '')).trim();
+      if (!isValidGoogleDriveRemoteId(childId) || !isValidGoogleDriveFileId(childDriveId)) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Every attachment must reference a valid Google Drive file ID.',
+        });
+      }
+      if (childId === primaryRemoteId) continue;
       const attId = 'att-' + Date.now() + '-' + crypto.randomBytes(4).toString('hex');
       const attObj = {
         id: attId,
@@ -2772,7 +2880,7 @@ app.post('/api/admin/releases', requireAdmin, async (req, res) => {
         sizeBytes: Math.max(0, Number(rawAtt.sizeBytes) || 0),
         storage: 'GOOGLE_DRIVE',
         remoteId: childId,
-        driveFileId: String(rawAtt.driveFileId || childId.replace(/^gd-/, '')).trim(),
+        driveFileId: childDriveId,
         md5: String(rawAtt.md5 || rawAtt.sha256 || '').trim().slice(0, 128),
         sha256: String(rawAtt.sha256 || rawAtt.md5 || '').trim().slice(0, 128),
         uploadedAt: String(rawAtt.uploadedAt || nowIso),
@@ -2853,12 +2961,31 @@ app.post('/api/admin/mods/:id/attachments', requireAdmin, async (req, res) => {
       return res.status(400).json({ ok: false, error: 'Invalid release id.' });
     }
 
+    if (containsBinaryOrDataUrl(req.body)) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Binary files and data URLs cannot be saved in MongoDB. Upload attachments to Google Drive first.',
+      });
+    }
+
+    const attStorage = String(req.body?.storage || 'GOOGLE_DRIVE').trim().toUpperCase();
+    if (attStorage !== 'GOOGLE_DRIVE') {
+      return res.status(400).json({
+        ok: false,
+        error: 'Only Google Drive attachments are allowed. MongoDB stores metadata only.',
+      });
+    }
+
     const childRemoteId = String(
       req.body?.remoteId || (req.body?.driveFileId ? 'gd-' + req.body.driveFileId : '')
     ).trim();
+    const childDriveId = String(req.body?.driveFileId || childRemoteId.replace(/^gd-/, '')).trim();
     const originalName = path.basename(String(req.body?.originalName || '').trim() || 'file.bin');
-    if (!childRemoteId) {
-      return res.status(400).json({ ok: false, error: 'Missing Google Drive file ID.' });
+    if (!isValidGoogleDriveRemoteId(childRemoteId) || !isValidGoogleDriveFileId(childDriveId)) {
+      return res.status(400).json({
+        ok: false,
+        error: 'A valid Google Drive file ID (gd-...) is required for attachments.',
+      });
     }
     if (childRemoteId === parentModId) {
       return res.status(400).json({ ok: false, error: 'Attachment ID cannot match parent release ID.' });
@@ -2956,6 +3083,13 @@ app.put('/api/admin/mods/:id', requireAdmin, async (req, res) => {
       analytics.googleDriveReleases && typeof analytics.googleDriveReleases === 'object'
         ? analytics.googleDriveReleases[modId]
         : null;
+
+    if (containsBinaryOrDataUrl(req.body)) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Binary files and inline data URLs cannot be stored in MongoDB. Upload covers and files to Google Drive.',
+      });
+    }
 
     if (!gdRel && !analytics.remoteMeta[modId] && (!DARKRED_HOSTED_URL || !DARKRED_DB_URL)) {
       return res.status(404).json({
@@ -3527,6 +3661,7 @@ app.post('/api/google-drive/upload/init', requireAdmin, async (req, res) => {
 
     return res.json({
       ok: true,
+      storageTarget: 'GOOGLE_DRIVE',
       uploadSessionId: sessionId,
       chunkSize: GOOGLE_DRIVE_CHUNK_SIZE,
     });
