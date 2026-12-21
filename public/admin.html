@@ -103,6 +103,7 @@
           <div class="storage-target-wrap">
             <span class="storage-target-label">Upload To</span>
             <div class="segmented" role="tablist" aria-label="Active upload cloud storage">
+              <button type="button" id="target-gdrive-btn" class="seg-btn" data-storage-target="GOOGLE_DRIVE" role="tab" aria-selected="false">Google Drive</button>
               <button type="button" id="target-terabox-btn" class="seg-btn" data-storage-target="TERABOX_CLOUD" role="tab" aria-selected="false">TeraBox Cloud</button>
               <button type="button" id="target-s3-btn" class="seg-btn is-active" data-storage-target="DARKRED_DB_URL" role="tab" aria-selected="true">DarkRed S3</button>
             </div>
@@ -162,22 +163,65 @@
         </div>
       </section>
 
-      <!-- Cloud Storage Connections Panel (TeraBox + DarkRed Native S3) -->
+      <!-- Cloud Storage Connections Panel (Google Drive + TeraBox + DarkRed Native S3) -->
       <section class="panel" aria-label="Cloud storage connections">
         <div class="panel-head">
           <div>
             <h2 class="panel-title">Cloud Storage Connection</h2>
-            <p class="panel-sub">Connect TeraBox Cloud (1 TB+) or DarkRed Native S3 (zero Render storage or RAM).</p>
+            <p class="panel-sub">Connect Google Drive (1-tap Sign-In), TeraBox Cloud (1 TB+), or DarkRed Native S3 (zero Render storage or RAM).</p>
           </div>
           <div class="segmented" role="tablist" aria-label="Cloud provider setup">
-            <button type="button" id="conn-tab-terabox" class="seg-btn is-active" data-conn-tab="terabox" role="tab" aria-selected="true">TeraBox</button>
+            <button type="button" id="conn-tab-gdrive" class="seg-btn is-active" data-conn-tab="gdrive" role="tab" aria-selected="true">Google Drive</button>
+            <button type="button" id="conn-tab-terabox" class="seg-btn" data-conn-tab="terabox" role="tab" aria-selected="false">TeraBox</button>
             <button type="button" id="conn-tab-darkred" class="seg-btn" data-conn-tab="darkred" role="tab" aria-selected="false">DarkRed S3</button>
           </div>
         </div>
 
         <div class="cloud-status-stack">
+          <div id="gd-status-text" class="db-state" style="margin-bottom:6px;">Google Drive: Checking...</div>
           <div id="tb-status-text" class="db-state" style="margin-bottom:6px;">TeraBox: Checking...</div>
           <div id="db-status-text" class="db-state" style="margin-bottom:0;">DarkRed S3: Checking...</div>
+        </div>
+
+        <!-- Google Drive Connection Pane -->
+        <div id="conn-pane-gdrive" class="conn-pane">
+          <div id="gd-quota-wrap" class="tb-quota-box" hidden>
+            <div class="tb-quota-top">
+              <span id="gd-account-label" class="tb-account-name">Google Drive</span>
+              <span id="gd-quota-text" class="mono tabular">0 B / 0 B</span>
+            </div>
+            <div class="progress-track" style="margin-bottom:10px;">
+              <div id="gd-quota-fill" class="progress-fill"></div>
+            </div>
+            <div class="tb-connected-actions">
+              <button type="button" id="gd-browse-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;flex:1 1 auto;">Browse Files</button>
+              <button type="button" id="gd-disconnect-btn" class="btn btn-danger" style="min-height:36px;padding:6px 12px;">Disconnect</button>
+            </div>
+          </div>
+
+          <div class="field" style="margin-bottom:4px;">
+            <label class="field-label" for="gd-folder-name">Vault Folder Name</label>
+            <input id="gd-folder-name" class="input mono" type="text" maxlength="80" value="DarkRedVault" placeholder="DarkRedVault" />
+          </div>
+
+          <div id="gd-signedout-box" class="gd-signedout-box">
+            <p id="gd-signin-note" class="tb-helper-note" style="margin-bottom:10px;">Sign in with Google to stream APKs, XAPKs, ZIPs, LUAs, and cover photos directly into your Google Drive vault folder — zero Render disk or RAM used.</p>
+            <button type="button" id="gd-signin-btn" class="gsi-material-button" aria-label="Sign in with Google">
+              <div class="gsi-material-button-state"></div>
+              <div class="gsi-material-button-content-wrapper">
+                <div class="gsi-material-button-icon">
+                  <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" style="display:block;">
+                    <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"></path>
+                    <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"></path>
+                    <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"></path>
+                    <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"></path>
+                    <path fill="none" d="M0 0h48v48H0z"></path>
+                  </svg>
+                </div>
+                <span class="gsi-material-button-contents">Sign in with Google</span>
+              </div>
+            </button>
+          </div>
         </div>
 
         <!-- TeraBox Connection Pane -->
@@ -408,6 +452,43 @@
 
       <div id="tb-browse-banner" class="banner" role="alert"></div>
       <div id="tb-browse-list" class="tb-browse-list"></div>
+    </div>
+  </div>
+
+  <!-- Browse & Publish Google Drive Vault Modal -->
+  <div id="gd-browse-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="gd-browse-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="gd-browse-title" class="panel-title">Google Drive Vault</h2>
+          <p id="gd-browse-folder" class="mod-cell-file">DarkRedVault</p>
+        </div>
+        <div class="staged-top-actions">
+          <button type="button" id="gd-browse-refresh-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;">Refresh</button>
+          <button type="button" id="gd-browse-close-btn" class="btn btn-ghost" style="min-height:36px;padding:6px 12px;">Close</button>
+        </div>
+      </div>
+
+      <div id="gd-browse-banner" class="banner" role="alert"></div>
+      <div id="gd-browse-list" class="tb-browse-list"></div>
+    </div>
+  </div>
+
+  <!-- Google Drive Destructive Action Confirmation Modal -->
+  <div id="gd-confirm-modal" class="modal-backdrop" hidden>
+    <div class="modal-card gd-confirm-card" role="alertdialog" aria-modal="true" aria-labelledby="gd-confirm-title" aria-describedby="gd-confirm-desc">
+      <div class="modal-head" style="margin-bottom:10px;">
+        <h2 id="gd-confirm-title" class="panel-title">Confirm Google Drive Action</h2>
+      </div>
+      <p id="gd-confirm-desc" class="gd-confirm-desc"></p>
+      <label id="gd-confirm-extra-wrap" class="gd-confirm-checkbox" hidden>
+        <input id="gd-confirm-delete-drive" type="checkbox" />
+        <span id="gd-confirm-delete-drive-label">Also permanently delete file(s) from Google Drive</span>
+      </label>
+      <div class="modal-footer" style="margin-top:16px;">
+        <button type="button" id="gd-confirm-cancel-btn" class="btn btn-ghost">Cancel</button>
+        <button type="button" id="gd-confirm-proceed-btn" class="btn btn-danger">Confirm</button>
+      </div>
     </div>
   </div>
 
