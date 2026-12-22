@@ -2691,16 +2691,20 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+function isLoopbackLocalhost(hostname) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return host === 'localhost' || host === '127.0.0.1';
+}
+
 function isPrivateOrLocalHostname(hostname) {
   const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!host) return true;
   if (
-    host === 'localhost' ||
-    host.endsWith('.localhost') ||
     host === '::1' ||
     host === '0.0.0.0' ||
     host === 'metadata.google.internal' ||
-    host === 'metadata.goog'
+    host === 'metadata.goog' ||
+    host.endsWith('.localhost')
   ) {
     return true;
   }
@@ -2708,7 +2712,8 @@ function isPrivateOrLocalHostname(hostname) {
   if (parts.length === 4 && parts.every((p) => /^\d+$/.test(p) && Number(p) >= 0 && Number(p) <= 255)) {
     const a = Number(parts[0]);
     const b = Number(parts[1]);
-    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 127 && host !== '127.0.0.1') return true;
+    if (a === 10 || a === 0) return true;
     if (a === 169 && b === 254) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
@@ -2720,23 +2725,44 @@ function isPrivateOrLocalHostname(hostname) {
   return false;
 }
 
-function getRequestHostnames(req) {
-  const hosts = new Set();
+function effectivePortForUrl(parsed) {
+  if (parsed.port) return String(parsed.port);
+  return parsed.protocol === 'https:' ? '443' : '80';
+}
+
+function getRequestHostPorts(req) {
+  const hostPorts = new Set();
+  const selfPortStr = String(PORT || '3000');
   if (req && req.headers) {
     const candidates = [
       req.headers['x-forwarded-host'],
       req.headers.host,
-      process.env.RENDER_EXTERNAL_HOSTNAME,
     ];
+    const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    const defaultProtoPort = xfProto === 'https' ? '443' : (req.secure ? '443' : '80');
     for (const raw of candidates) {
       if (!raw) continue;
       for (const item of String(raw).split(',')) {
-        const cleaned = item.trim().toLowerCase().replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
-        if (cleaned) hosts.add(cleaned);
+        const cleaned = item.trim().toLowerCase();
+        if (!cleaned) continue;
+        const m = cleaned.match(/^(\[[^\]]+\]|[^:]+)(?::(\d+))?$/);
+        if (!m) continue;
+        const h = m[1].replace(/^\[|\]$/g, '');
+        const p = m[2] || defaultProtoPort;
+        hostPorts.add(`${h}:${p}`);
       }
     }
   }
-  return hosts;
+  if (process.env.RENDER_EXTERNAL_HOSTNAME) {
+    const rh = String(process.env.RENDER_EXTERNAL_HOSTNAME).trim().toLowerCase();
+    if (rh) {
+      hostPorts.add(`${rh}:443`);
+      hostPorts.add(`${rh}:80`);
+    }
+  }
+  hostPorts.add(`localhost:${selfPortStr}`);
+  hostPorts.add(`127.0.0.1:${selfPortStr}`);
+  return hostPorts;
 }
 
 function checkProviderUrlSafety(rawUrl, req, fieldLabel = 'Base URL') {
@@ -2760,17 +2786,24 @@ function checkProviderUrlSafety(rawUrl, req, fieldLabel = 'Base URL') {
   if (!host) {
     return { ok: false, error: `Enter a valid ${fieldLabel}.` };
   }
-  const selfHosts = getRequestHostnames(req);
-  if (selfHosts.has(host)) {
+  const port = effectivePortForUrl(parsed);
+  const selfHostPorts = getRequestHostPorts(req);
+  if (selfHostPorts.has(`${host}:${port}`)) {
     return {
       ok: false,
-      error: `Do not enter this Store website URL (${host}) as the ${fieldLabel}. Enter the public domain or tunnel URL where FreeLLMAPI is hosted (for example https://llm.yourdomain.dpdns.org).`,
+      error: `Do not enter this Store server URL (${host}:${port}) as the ${fieldLabel}. Enter your FreeLLMAPI URL instead (for example http://localhost:3001 or https://llm.yourdomain.dpdns.org).`,
     };
   }
   if (isPrivateOrLocalHostname(host)) {
     return {
       ok: false,
-      error: `Local or private IP addresses (${host}) cannot be used as the ${fieldLabel}. Expose FreeLLMAPI on a public domain (for example via Cloudflare Tunnel) and enter that domain.`,
+      error: `Private network or metadata IP addresses (${host}) cannot be used as the ${fieldLabel}.`,
+    };
+  }
+  if (isLoopbackLocalhost(host) && (port === '80' || port === '443')) {
+    return {
+      ok: false,
+      error: `Specify the FreeLLMAPI port on localhost (for example http://localhost:3001).`,
     };
   }
   return { ok: true, parsed };
@@ -2933,7 +2966,7 @@ function getEffectiveAiProviderConfig() {
       activeModel,
       models,
       chatUrl,
-      configured: Boolean(chatUrl && apiKey),
+      configured: Boolean(chatUrl),
       updatedAt: String(saved.updatedAt || ''),
     };
   }
@@ -2949,7 +2982,7 @@ function getEffectiveAiProviderConfig() {
     activeModel: FREELLMAPI_MODEL || 'auto',
     models: FREELLMAPI_MODEL ? [{ id: FREELLMAPI_MODEL, name: FREELLMAPI_MODEL, ownedBy: '', contextWindow: 0 }] : [],
     chatUrl: envChatUrl,
-    configured: Boolean(envChatUrl && FREELLMAPI_API_KEY),
+    configured: Boolean(envChatUrl),
     updatedAt: '',
   };
 }
@@ -3071,7 +3104,7 @@ function extractUpstreamErrorMessage(rawText, status, contentType) {
   return 'Provider gateway returned an error (HTTP ' + status + ').';
 }
 
-function describeUpstreamFetchError(err, fallbackMsg) {
+function describeUpstreamFetchError(err, fallbackMsg, targetUrl = '') {
   if (!err) return fallbackMsg;
   const code = String(err.code || (err.cause && err.cause.code) || '').toUpperCase();
   if (err.name === 'AbortError' || code === 'ABORT_ERR') {
@@ -3081,6 +3114,19 @@ function describeUpstreamFetchError(err, fallbackMsg) {
     return 'Gateway domain could not be resolved (DNS ' + code + '). Check your Base URL.';
   }
   if (code === 'ECONNREFUSED') {
+    let isLocalTarget = false;
+    let originLabel = '';
+    try {
+      const u = new URL(String(targetUrl || ''));
+      originLabel = u.origin;
+      isLocalTarget = isLoopbackLocalhost(u.hostname);
+    } catch {}
+    if (isLocalTarget && (process.env.RENDER || process.env.RENDER_EXTERNAL_HOSTNAME)) {
+      return `Connection refused at ${originLabel || 'localhost'} on the Render cloud server. Render cannot reach localhost on your phone directly — run the Store locally on the same device as FreeLLMAPI, or expose it with Cloudflare Tunnel (cloudflared tunnel --url ${originLabel || 'http://localhost:3001'}) and paste that HTTPS URL.`;
+    }
+    if (isLocalTarget) {
+      return `Connection refused at ${originLabel || 'localhost'}. Make sure FreeLLMAPI is running on that port.`;
+    }
     return 'Connection refused by the AI gateway. Make sure FreeLLMAPI is running.';
   }
   if (code === 'ECONNRESET' || code === 'UND_ERR_SOCKET') {
@@ -3263,11 +3309,11 @@ app.post('/api/chat', async (req, res) => {
 
     await hydrateCloudState(false);
     const cfg = getEffectiveAiProviderConfig();
-    if (!cfg.configured || !cfg.chatUrl || !cfg.apiKey) {
+    if (!cfg.configured || !cfg.chatUrl) {
       return res.status(503).json({
         ok: false,
         code: 'NOT_CONFIGURED',
-        error: 'AI Assistant is not configured yet. Add a provider in Admin Panel or set FREELLMAPI_BASE_URL and FREELLMAPI_API_KEY.',
+        error: 'AI Assistant is not configured yet. Add a provider in Admin Panel or set FREELLMAPI_BASE_URL.',
       });
     }
 
@@ -3324,7 +3370,11 @@ app.post('/api/chat', async (req, res) => {
     return res.status(502).json({
       ok: false,
       code: 'GATEWAY_ERROR',
-      error: describeUpstreamFetchError(err, 'Unable to reach the AI provider gateway right now.'),
+      error: describeUpstreamFetchError(
+        err,
+        'Unable to reach the AI provider gateway right now.',
+        getEffectiveAiProviderConfig().chatUrl
+      ),
     });
   }
 });
@@ -3357,11 +3407,8 @@ app.put('/api/admin/ai-provider', requireAdmin, async (req, res) => {
     }
 
     const existing = aiProviderConfigState && typeof aiProviderConfigState === 'object' ? aiProviderConfigState : null;
-    const incomingKey = String(body.apiKey || '').trim();
-    const apiKey = incomingKey || (existing && existing.apiKey ? String(existing.apiKey).trim() : '') || FREELLMAPI_API_KEY;
-    if (!apiKey) {
-      return res.status(400).json({ ok: false, error: 'Enter an API key for this provider.' });
-    }
+    const incomingKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+    const apiKey = incomingKey || (existing && existing.apiKey ? String(existing.apiKey).trim() : '') || FREELLMAPI_API_KEY || '';
 
     const authHeader = normalizeProviderAuthHeader(body.authHeader);
     const protocol = normalizeProviderProtocol(body.protocol, baseUrl);
@@ -3474,12 +3521,20 @@ app.post('/api/admin/ai-provider/models', requireAdmin, async (req, res) => {
   } catch (err) {
     return res.status(502).json({
       ok: false,
-      error: describeUpstreamFetchError(err, 'Unable to reach the Models URL from the server.'),
+      error: describeUpstreamFetchError(
+        err,
+        'Unable to reach the Models URL from the server.',
+        resolveProviderModelsUrl(
+          String((req.body && req.body.baseUrl) || getEffectiveAiProviderConfig().baseUrl || ''),
+          String((req.body && req.body.modelsUrl) || getEffectiveAiProviderConfig().modelsUrl || '')
+        )
+      ),
     });
   }
 });
 
 app.post('/api/admin/ai-provider/test', requireAdmin, async (req, res) => {
+  let chatUrl = '';
   try {
     await hydrateCloudState(false);
     const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -3493,13 +3548,10 @@ app.post('/api/admin/ai-provider/test', requireAdmin, async (req, res) => {
     const authHeader = normalizeProviderAuthHeader(body.authHeader || existing.authHeader);
     const apiKey = String(body.apiKey || '').trim() || existing.apiKey || '';
     const model = sanitizeChatText(body.model || existing.activeModel || 'auto', 140) || 'auto';
-    const chatUrl = resolveFreeLlmApiChatUrl(baseUrl, protocol);
+    chatUrl = resolveFreeLlmApiChatUrl(baseUrl, protocol);
 
     if (!chatUrl) {
       return res.status(400).json({ ok: false, error: 'Enter a valid http:// or https:// Base URL first.' });
-    }
-    if (!apiKey) {
-      return res.status(400).json({ ok: false, error: 'Enter an API key first.' });
     }
 
     const result = await callAiProviderChat({
@@ -3531,7 +3583,7 @@ app.post('/api/admin/ai-provider/test', requireAdmin, async (req, res) => {
   } catch (err) {
     return res.status(502).json({
       ok: false,
-      error: describeUpstreamFetchError(err, 'Unable to reach the provider gateway.'),
+      error: describeUpstreamFetchError(err, 'Unable to reach the provider gateway.', chatUrl),
     });
   }
 });

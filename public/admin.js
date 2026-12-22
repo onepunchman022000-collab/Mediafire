@@ -3667,6 +3667,7 @@
       const parts = [];
       if (p.baseUrl) parts.push(p.baseUrl);
       if (p.apiKeyPreview) parts.push('Key ' + p.apiKeyPreview);
+      else parts.push('No API key');
       if (Array.isArray(p.models) && p.models.length > 0) parts.push(p.models.length + ' model(s)');
       if (p.source === 'env') parts.push('from server env');
       detailEl.textContent = parts.join(' · ') || 'Connected';
@@ -3738,20 +3739,23 @@
       return fieldLabel + ' must start with http:// or https://.';
     }
     const host = String(parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
     const currentHost = String(window.location.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
-    if (currentHost && host === currentHost) {
-      return 'Do not enter this Store website URL (' + host + ') as the ' + fieldLabel + '. Enter the public domain or tunnel URL where FreeLLMAPI runs (for example https://llm.yourdomain.dpdns.org).';
+    const currentPort = window.location.port || (window.location.protocol === 'https:' ? '443' : '80');
+    if (currentHost && host === currentHost && port === currentPort) {
+      return 'Do not enter this Store website URL (' + host + ':' + port + ') as the ' + fieldLabel + '. Enter http://localhost:3001 or your FreeLLMAPI gateway domain.';
+    }
+    if ((host === 'localhost' || host === '127.0.0.1') && (port === '80' || port === '443')) {
+      return 'Include the FreeLLMAPI port on localhost (for example http://localhost:3001).';
     }
     if (
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
       host === '0.0.0.0' ||
       host === '::1' ||
       host.startsWith('192.168.') ||
       host.startsWith('10.') ||
       host.startsWith('169.254.')
     ) {
-      return 'Local or private IP addresses (' + host + ') cannot be reached from the cloud server. Expose FreeLLMAPI on a public domain (for example via Cloudflare Tunnel) and enter that domain.';
+      return 'Private LAN or metadata IP addresses (' + host + ') cannot be used as the ' + fieldLabel + '.';
     }
     return '';
   }
