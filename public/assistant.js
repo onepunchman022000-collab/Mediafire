@@ -160,12 +160,12 @@
   titleGroup.className = 'ai-chat-title-group';
   const titleEl = document.createElement('h2');
   titleEl.className = 'ai-chat-title';
-  titleEl.textContent = 'ជំនួយការ Store';
+  titleEl.textContent = 'Store Assistant';
   const subEl = document.createElement('p');
   subEl.className = 'ai-chat-sub';
   subEl.textContent = contextModTitle
-    ? 'សួរអំពី ' + contextModTitle
-    : 'សំណួរ & ចម្លើយ (ខ្មែរ / English)';
+    ? 'Ask about ' + contextModTitle
+    : 'Store Q&A & Download Help';
   titleGroup.appendChild(titleEl);
   titleGroup.appendChild(subEl);
 
@@ -235,7 +235,7 @@
   inputEl.className = 'ai-chat-input';
   inputEl.rows = 1;
   inputEl.maxLength = MAX_INPUT_CHARS;
-  inputEl.placeholder = 'សួរជាភាសាខ្មែរ ឬ English...';
+  inputEl.placeholder = 'Ask a question about the Store...';
 
   const sendBtn = document.createElement('button');
   sendBtn.type = 'submit';
@@ -282,7 +282,7 @@
     )
   );
   const launcherLabel = document.createElement('span');
-  launcherLabel.textContent = 'AI ជំនួយការ';
+  launcherLabel.textContent = 'AI Assistant';
   launcher.appendChild(launcherLabel);
 
   root.appendChild(backdrop);
@@ -293,17 +293,17 @@
   function getSuggestions() {
     if (contextModTitle) {
       return [
-        'ពន្យល់អំពី ' + contextModTitle,
-        'របៀបដំឡើងឯកសារនេះ?',
-        'តើវាមានទំហំប៉ុន្មាន?',
+        'Tell me about ' + contextModTitle,
+        'How do I install this file?',
+        'What is the file size?',
         'Show latest releases',
       ];
     }
     return [
-      'មាន Mod ថ្មីៗអ្វីខ្លះ?',
-      'របៀបដំឡើង APK និង XAPK?',
+      'What are the latest mods?',
+      'How do I install APK and XAPK files?',
       'Which release has the most downloads?',
-      'APK ដំឡើងមិនបាន ត្រូវធ្វើម៉េច?',
+      'APK will not install, what should I do?',
     ];
   }
 
@@ -344,13 +344,13 @@
 
       const heading = document.createElement('p');
       heading.className = 'ai-chat-welcome-title';
-      heading.textContent = 'សួស្តី! តើខ្ញុំអាចជួយអ្វីបាន?';
+      heading.textContent = 'Hi! How can I help you?';
 
       const body = document.createElement('p');
       body.className = 'ai-chat-welcome-copy';
       body.textContent = contextModTitle
-        ? 'Ask anything about "' + contextModTitle + '", file size, download steps, or other Store releases in Khmer or English.'
-        : 'សួរអំពី Mod, APK, XAPK, ZIP, LUA, ទំហំឯកសារ ឬរបៀបដំឡើង។ Ask in Khmer or English.';
+        ? 'Ask anything about "' + contextModTitle + '", file size, download steps, or other Store releases.'
+        : 'Ask about Mods, APKs, XAPKs, ZIPs, LUA scripts, file sizes, or installation help.';
 
       const chips = document.createElement('div');
       chips.className = 'ai-chat-suggestions';
