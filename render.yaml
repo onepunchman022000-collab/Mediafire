@@ -27,3 +27,5 @@ services:
         sync: false
       - key: GOOGLE_DRIVE_API_KEY
         sync: false
+      - key: CLOUDFLARE_DOWNLOAD_WORKER_URL
+        sync: false

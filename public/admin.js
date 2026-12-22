@@ -706,7 +706,8 @@
     const zpEl = document.getElementById('bw-zero-proxy-text');
     const keyEl = document.getElementById('bw-drive-key-text');
     const zeroProxy = !bw || bw.zeroProxyDownloads !== false;
-    const hasKey = Boolean(bw && bw.driveApiKeyConfigured);
+    const hasWorker = Boolean(bw && bw.cloudflareWorkerConfigured);
+    const hasRealName = !bw || bw.realFilenameMode !== false;
     if (zpEl) {
       zpEl.textContent = zeroProxy
         ? 'Zero-Proxy Downloads: Active (0 MB APK on Render)'
@@ -714,10 +715,15 @@
       zpEl.className = 'db-state ' + (zeroProxy ? 'is-ok' : 'is-warn');
     }
     if (keyEl) {
-      keyEl.textContent = hasKey
-        ? 'Warning-Free Drive API Key: Active (skips Google warning)'
-        : 'Warning-Free Drive API Key: Needs Key (optional)';
-      keyEl.className = 'db-state ' + (hasKey ? 'is-ok' : 'is-warn');
+      if (hasWorker) {
+        keyEl.textContent = 'Real Filename + Cloudflare Worker: Active (Warning-Free)';
+        keyEl.className = 'db-state is-ok';
+      } else {
+        keyEl.textContent = hasRealName
+          ? 'Real Filename Mode: Active (Drive direct; Worker optional)'
+          : 'Real Filename Mode: Check server config';
+        keyEl.className = 'db-state ' + (hasRealName ? 'is-ok' : 'is-warn');
+      }
     }
   }
 

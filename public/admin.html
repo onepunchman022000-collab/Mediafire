@@ -239,9 +239,9 @@
               <a href="/api/health" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" style="min-height:32px;padding:4px 10px;text-decoration:none;display:inline-flex;align-items:center;">Check /api/health</a>
             </div>
             <div id="bw-zero-proxy-text" class="db-state is-ok" style="margin-bottom:4px;">Zero-Proxy Downloads: Active (0 MB APK on Render)</div>
-            <div id="bw-drive-key-text" class="db-state is-warn" style="margin-bottom:6px;">Warning-Free Drive API Key: Checking...</div>
+            <div id="bw-drive-key-text" class="db-state is-ok" style="margin-bottom:6px;">Real Filename Mode: Active (checking Worker...)</div>
             <p class="tb-helper-note" style="margin-bottom:0;">
-              For large APKs (&gt;100 MB), add a restricted <span class="mono">GOOGLE_DRIVE_API_KEY</span> on Render to skip Google's virus-scan warning page, or paste a direct HTTPS link (Cloudflare R2 / GitHub Releases) inside <strong>Edit Release</strong>.
+              Raw <span class="mono">www.googleapis.com</span> browser redirects are disabled so APKs keep their original filename and never expose API keys. For 100% warning-free downloads with 0 MB Render bandwidth, set optional <span class="mono">CLOUDFLARE_DOWNLOAD_WORKER_URL</span> on Render or paste a direct HTTPS link inside <strong>Edit Release</strong>.
             </p>
           </div>
         </div>
