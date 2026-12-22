@@ -1214,13 +1214,45 @@ function sanitizeCloudPhotoUrl(rawUrl) {
   }
 }
 
+function sanitizeExternalDownloadUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return { valid: true, url: '' };
+  if (s.length > 1024) return { valid: false, error: 'Direct download URL is too long (max 1024 characters).' };
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch {
+    return { valid: false, error: 'Enter a valid https:// direct download URL.' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { valid: false, error: 'Direct external download URL must start with https://.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { valid: false, error: 'Direct download URL must not contain embedded credentials.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  const bareHost = host.replace(/^\[|\]$/g, '');
+  if (
+    !bareHost ||
+    bareHost === 'localhost' ||
+    bareHost.endsWith('.local') ||
+    bareHost.endsWith('.internal') ||
+    (net.isIP(bareHost) !== 0 && isPrivateIpAddress(bareHost))
+  ) {
+    return { valid: false, error: 'Direct download URL must point to a public internet host.' };
+  }
+  return { valid: true, url: parsed.toString() };
+}
+
 function getCoverInfo(photoUrl, storedWidth, storedHeight) {
   const safeUrl = sanitizeCloudPhotoUrl(photoUrl);
   if (!safeUrl) {
     return { url: '', width: 0, height: 0 };
   }
+  const gdMatch = safeUrl.match(/^\/api\/google-drive\/cover\/([a-zA-Z0-9_-]{4,128})$/);
+  const directUrl = gdMatch ? buildGoogleDriveThumbnailUrl(gdMatch[1]) || safeUrl : safeUrl;
   return {
-    url: safeUrl,
+    url: directUrl,
     width: sanitizeDimension(storedWidth),
     height: sanitizeDimension(storedHeight),
   };
@@ -2481,6 +2513,7 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
         description: cleanDescription(rel.description),
         owner: cleanOwner(rel.owner),
         videoUrl: safeVideo.valid ? safeVideo.url : '',
+        externalDownloadUrl: sanitizeExternalDownloadUrl(rel.externalDownloadUrl).url || '',
         photoUrl: cover.url,
         photoWidth: cover.width,
         photoHeight: cover.height,
@@ -2566,7 +2599,16 @@ app.use(
   })
 );
 
+function buildSafeBandwidthSummary() {
+  return {
+    zeroProxyDownloads: true,
+    renderBandwidthMode: 'direct-redirect',
+    driveApiKeyConfigured: Boolean(String(process.env.GOOGLE_DRIVE_API_KEY || '').trim()),
+  };
+}
+
 app.get('/api/health', (_req, res) => {
+  const bw = buildSafeBandwidthSummary();
   res.json({
     ok: true,
     status: 'healthy',
@@ -2574,8 +2616,9 @@ app.get('/api/health', (_req, res) => {
     hostedConnected: hasDarkRedHostedDb(),
     mongoConnected: Boolean(hasDirectMongo() && dbStatusState.connected),
     persistentDb: hasPersistentCloudDb(),
-    zeroProxyDownloads: true,
-    renderBandwidthMode: 'direct-redirect',
+    zeroProxyDownloads: bw.zeroProxyDownloads,
+    renderBandwidthMode: bw.renderBandwidthMode,
+    driveApiKeyConfigured: bw.driveApiKeyConfigured,
     uptimeSec: Math.round(process.uptime()),
   });
 });
@@ -2747,12 +2790,19 @@ async function handleDownloadRequest(req, res) {
         chosenFile = {
           storage: 'GOOGLE_DRIVE',
           driveFileId: gdRel.driveFileId,
+          externalDownloadUrl: sanitizeExternalDownloadUrl(gdRel.externalDownloadUrl).url || '',
           originalName: gdRel.originalName || modId,
         };
       }
 
       if (!chosenFile) {
         return res.status(404).send('File not found.');
+      }
+
+      if (chosenFile.externalDownloadUrl) {
+        recordReleaseDownload(modId, deviceTokens);
+        res.setHeader('Cache-Control', 'no-store');
+        return res.redirect(302, chosenFile.externalDownloadUrl);
       }
 
       if (chosenFile.storage === 'GOOGLE_DRIVE' || chosenFile.driveFileId) {
@@ -3121,6 +3171,7 @@ app.get('/api/admin/stats', requireAdmin, async (_req, res) => {
       authMode: getAuthModeInfo().mode,
       googleDrive: buildSafeGoogleDriveSummary(),
       database: buildSafeDatabaseSummary(),
+      bandwidth: buildSafeBandwidthSummary(),
     });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to load admin statistics.' });
@@ -3558,6 +3609,13 @@ app.put('/api/admin/mods/:id', requireAdmin, async (req, res) => {
       : cleanFileLabel(existingRecord.primaryLabel);
 
     if (gdRel) {
+      const hasIncomingExt = Object.prototype.hasOwnProperty.call(req.body || {}, 'externalDownloadUrl');
+      const extCheck = hasIncomingExt
+        ? sanitizeExternalDownloadUrl(req.body?.externalDownloadUrl)
+        : sanitizeExternalDownloadUrl(gdRel.externalDownloadUrl);
+      if (!extCheck.valid) {
+        return res.status(400).json({ ok: false, error: extCheck.error });
+      }
       analytics.googleDriveReleases[modId] = {
         ...gdRel,
         title: String(req.body?.title || gdRel.title || '').trim().slice(0, 120),
@@ -3566,6 +3624,7 @@ app.put('/api/admin/mods/:id', requireAdmin, async (req, res) => {
         description: cleanDescription(req.body?.description ?? gdRel.description),
         owner: cleanOwner(req.body?.owner ?? gdRel.owner),
         videoUrl: videoCheck.url,
+        externalDownloadUrl: extCheck.url,
         photoUrl: nextPhotoUrl,
         photoWidth: nextPhotoWidth,
         photoHeight: nextPhotoHeight,

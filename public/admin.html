@@ -232,6 +232,18 @@
               MongoDB stores only Admin Login, Sessions, Visits, Loves, Downloads, and Release metadata (<span class="mono">vault_store_state</span> / <span class="mono">vault_store_auth</span>). Large APKs, ZIPs, LUAs, and covers stream directly to Google Drive — zero Render or MongoDB file storage.
             </p>
           </div>
+
+          <div id="bw-protection-box" class="tb-quota-box" style="margin-top:12px;">
+            <div class="tb-quota-top" style="align-items:center;gap:8px;margin-bottom:6px;">
+              <span class="tb-account-name">Render Bandwidth Protection</span>
+              <a href="/api/health" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" style="min-height:32px;padding:4px 10px;text-decoration:none;display:inline-flex;align-items:center;">Check /api/health</a>
+            </div>
+            <div id="bw-zero-proxy-text" class="db-state is-ok" style="margin-bottom:4px;">Zero-Proxy Downloads: Active (0 MB APK on Render)</div>
+            <div id="bw-drive-key-text" class="db-state is-warn" style="margin-bottom:6px;">Warning-Free Drive API Key: Checking...</div>
+            <p class="tb-helper-note" style="margin-bottom:0;">
+              For large APKs (&gt;100 MB), add a restricted <span class="mono">GOOGLE_DRIVE_API_KEY</span> on Render to skip Google's virus-scan warning page, or paste a direct HTTPS link (Cloudflare R2 / GitHub Releases) inside <strong>Edit Release</strong>.
+            </p>
+          </div>
         </div>
       </section>
     </div>
@@ -322,6 +334,12 @@
         <div class="field">
           <label class="field-label" for="edit-description">Description</label>
           <input id="edit-description" class="input" type="text" maxlength="240" placeholder="Brief notes shown on the Store card (optional)" />
+        </div>
+
+        <div class="field">
+          <label class="field-label" for="edit-external-url">Direct External Download URL (HTTPS, optional)</label>
+          <input id="edit-external-url" class="input mono" type="url" maxlength="1024" placeholder="https://cdn.example.com/MyApp.apk (Cloudflare R2, GitHub Releases, etc.)" />
+          <span class="photo-hint">Skips Google Drive warning pages completely with 0 MB Render bandwidth. Leave blank to use Google Drive.</span>
         </div>
 
         <div class="field" id="edit-files-section">

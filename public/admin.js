@@ -702,6 +702,25 @@
     }
   }
 
+  function renderBandwidthStatus(bw) {
+    const zpEl = document.getElementById('bw-zero-proxy-text');
+    const keyEl = document.getElementById('bw-drive-key-text');
+    const zeroProxy = !bw || bw.zeroProxyDownloads !== false;
+    const hasKey = Boolean(bw && bw.driveApiKeyConfigured);
+    if (zpEl) {
+      zpEl.textContent = zeroProxy
+        ? 'Zero-Proxy Downloads: Active (0 MB APK on Render)'
+        : 'Zero-Proxy Downloads: Check server config';
+      zpEl.className = 'db-state ' + (zeroProxy ? 'is-ok' : 'is-warn');
+    }
+    if (keyEl) {
+      keyEl.textContent = hasKey
+        ? 'Warning-Free Drive API Key: Active (skips Google warning)'
+        : 'Warning-Free Drive API Key: Needs Key (optional)';
+      keyEl.className = 'db-state ' + (hasKey ? 'is-ok' : 'is-warn');
+    }
+  }
+
   async function loadDashboardData() {
     if (!isAdminUnlocked && !adminToken) return;
     try {
@@ -727,6 +746,7 @@
 
         renderGoogleDriveStatus(statsData.googleDrive || null);
         renderDatabaseStatus(statsData.database || null);
+        renderBandwidthStatus(statsData.bandwidth || null);
         if (statsData.googleDrive && statsData.googleDrive.available) {
           void preloadGoogleSignInSdk().catch(() => {});
         }
@@ -3093,6 +3113,8 @@
     document.getElementById('edit-owner').value = mod.owner || '';
     document.getElementById('edit-video-url').value = mod.videoUrl || '';
     document.getElementById('edit-description').value = mod.description || '';
+    const extInput = document.getElementById('edit-external-url');
+    if (extInput) extInput.value = mod.externalDownloadUrl || '';
     document.getElementById('edit-photo-input').value = '';
     const addFilesInput = document.getElementById('edit-add-files-input');
     if (addFilesInput) addFilesInput.value = '';
@@ -3161,6 +3183,12 @@
     const owner = document.getElementById('edit-owner').value.trim();
     const videoUrl = document.getElementById('edit-video-url').value.trim();
     const description = document.getElementById('edit-description').value.trim();
+    const extInputEl = document.getElementById('edit-external-url');
+    const externalDownloadUrl = extInputEl ? extInputEl.value.trim() : '';
+    if (externalDownloadUrl && !/^https:\/\//i.test(externalDownloadUrl)) {
+      setBanner('edit-banner', 'Direct external download URL must start with https://', 'err');
+      return;
+    }
 
     if (!title) {
       setBanner('edit-banner', 'Enter a release name.', 'err');
@@ -3302,6 +3330,7 @@
         owner,
         videoUrl,
         description,
+        externalDownloadUrl,
         removePhoto: Boolean(editState.removePhoto && !newPhotoUrl),
         photoUrl: newPhotoUrl || '',
         photoWidth: newPhotoUrl ? (Number(editState.photoWidth) || 0) : 0,
@@ -3341,6 +3370,7 @@
           owner,
           videoUrl,
           description,
+          externalDownloadUrl,
           photoUrl: typeof data.photoUrl === 'string' ? data.photoUrl : adminMods[localIdx].photoUrl,
           photoWidth: Number.isFinite(Number(data.photoWidth)) ? Number(data.photoWidth) : adminMods[localIdx].photoWidth,
           photoHeight: Number.isFinite(Number(data.photoHeight)) ? Number(data.photoHeight) : adminMods[localIdx].photoHeight,
@@ -3469,8 +3499,13 @@
     if (!src || !window.DarkRedCropper) return;
     const isFile = src instanceof File;
     let cropSource = src;
-    if (!isFile && typeof src === 'string' && src.startsWith('/api/google-drive/cover/') && !src.includes('proxy=1')) {
-      cropSource = src + (src.includes('?') ? '&' : '?') + 'proxy=1';
+    if (!isFile && typeof src === 'string') {
+      const thumbMatch = src.match(/^https:\/\/drive\.google\.com\/thumbnail\?(?:.*&)?id=([a-zA-Z0-9_-]{4,128})/i);
+      if (thumbMatch && thumbMatch[1]) {
+        cropSource = '/api/google-drive/cover/' + encodeURIComponent(thumbMatch[1]) + '?proxy=1';
+      } else if (src.startsWith('/api/google-drive/cover/') && !src.includes('proxy=1')) {
+        cropSource = src + (src.includes('?') ? '&' : '?') + 'proxy=1';
+      }
     }
     setBanner('edit-banner', '', '');
     window.DarkRedCropper.open({
