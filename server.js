@@ -1813,6 +1813,9 @@ async function streamGoogleDriveDownloadToClient(
   downloadFileName,
   { inlineImage = false, accessToken = '' } = {}
 ) {
+  if (!inlineImage) {
+    throw new Error('Direct file proxying through Render is disabled. Downloads redirect directly to Google Drive.');
+  }
   const cleanId = String(driveFileId || '').trim();
   if (!/^[a-zA-Z0-9_-]{1,128}$/.test(cleanId)) {
     throw new Error('Invalid Google Drive file ID.');
@@ -1878,6 +1881,13 @@ async function streamGoogleDriveDownloadToClient(
               }
 
               const ctype = String(upRes.headers['content-type'] || '');
+              const contentLen = Number(upRes.headers['content-length'] || 0);
+              if (contentLen > 10 * 1024 * 1024) {
+                upRes.resume();
+                finished = true;
+                reject(new Error('Cover image exceeds 10 MB proxy limit.'));
+                return;
+              }
               if (code >= 400 || (!inlineImage && /^text\/html\b/i.test(ctype))) {
                 upRes.resume();
                 finished = true;
@@ -2564,6 +2574,8 @@ app.get('/api/health', (_req, res) => {
     hostedConnected: hasDarkRedHostedDb(),
     mongoConnected: Boolean(hasDirectMongo() && dbStatusState.connected),
     persistentDb: hasPersistentCloudDb(),
+    zeroProxyDownloads: true,
+    renderBandwidthMode: 'direct-redirect',
     uptimeSec: Math.round(process.uptime()),
   });
 });
@@ -2578,6 +2590,7 @@ app.get('/api/store/mods', async (req, res) => {
       totalLoves += Number(m.loveCount) || 0;
       totalDownloads += Number(m.downloadCount) || 0;
     }
+    res.setHeader('Cache-Control', 'private, max-age=15');
     return res.json({
       ok: true,
       siteName: SITE_NAME,
