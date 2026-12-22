@@ -762,6 +762,8 @@
         adminMods = Array.isArray(modsData.mods) ? modsData.mods : [];
         renderModsTable();
       }
+
+      void loadAiProviderConfig();
     } catch {
       setBanner('admin-banner', 'Unable to refresh admin data.', 'err');
     }
@@ -3622,6 +3624,613 @@
     stopGoogleDriveAutoSync();
     closeAdminLiveStream();
   });
+
+  // ================= AI Assistant Provider Manager =================
+  let aiProviderState = {
+    configured: false,
+    source: 'none',
+    name: 'Freellmapi',
+    baseUrl: '',
+    modelsUrl: '',
+    authHeader: 'bearer',
+    protocol: 'openai',
+    activeModel: 'auto',
+    models: [],
+    hasApiKey: false,
+    apiKeyPreview: '',
+  };
+  let aiDraftModels = [];
+  let aiDraftActiveModel = 'auto';
+  let aiDraftAuthHeader = 'bearer';
+  let aiFetchedModels = [];
+  let aiPickerSelectedIds = new Set();
+
+  function formatContextWindowLabel(tokens) {
+    const n = Number(tokens) || 0;
+    if (n <= 0) return '';
+    if (n >= 1000000) return (n / 1000000).toFixed(1).replace(/\.0$/, '') + 'M ctx';
+    if (n >= 1000) return Math.round(n / 1000) + 'k ctx';
+    return n + ' ctx';
+  }
+
+  function renderAiProviderSummary() {
+    const nameEl = document.getElementById('ai-prov-summary-name');
+    const detailEl = document.getElementById('ai-prov-summary-detail');
+    const statusEl = document.getElementById('ai-prov-summary-status');
+    const openBtn = document.getElementById('ai-prov-open-btn');
+    const quickTestBtn = document.getElementById('ai-prov-quick-test-btn');
+    if (!nameEl || !detailEl || !statusEl) return;
+
+    const p = aiProviderState || {};
+    if (p.configured) {
+      nameEl.textContent = (p.name || 'Freellmapi') + ' · ' + (p.activeModel || 'auto');
+      const parts = [];
+      if (p.baseUrl) parts.push(p.baseUrl);
+      if (p.apiKeyPreview) parts.push('Key ' + p.apiKeyPreview);
+      if (Array.isArray(p.models) && p.models.length > 0) parts.push(p.models.length + ' model(s)');
+      if (p.source === 'env') parts.push('from server env');
+      detailEl.textContent = parts.join(' · ') || 'Connected';
+      statusEl.textContent = 'Active';
+      statusEl.className = 'db-state is-ok';
+      if (openBtn) openBtn.textContent = 'Edit Provider';
+      if (quickTestBtn) quickTestBtn.hidden = false;
+    } else {
+      nameEl.textContent = 'No AI provider configured';
+      detailEl.textContent = 'Click Add Provider to connect FreeLLMAPI, fetch models, and enable Store chat.';
+      statusEl.textContent = 'Not Configured';
+      statusEl.className = 'db-state is-warn';
+      if (openBtn) openBtn.textContent = 'Add Provider';
+      if (quickTestBtn) quickTestBtn.hidden = true;
+    }
+  }
+
+  async function loadAiProviderConfig() {
+    if (!isAdminUnlocked && !adminToken) return;
+    try {
+      const res = await fetch('/api/admin/ai-provider', {
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      });
+      if (res.status === 401) return;
+      const data = await res.json().catch(() => null);
+      if (res.ok && data && data.ok && data.provider) {
+        aiProviderState = data.provider;
+        renderAiProviderSummary();
+      }
+    } catch {
+      // Keep current summary silently on transient failure
+    }
+  }
+
+  function syncAiAuthToggleUi() {
+    const bearerBtn = document.getElementById('ai-auth-bearer-btn');
+    const xkeyBtn = document.getElementById('ai-auth-xkey-btn');
+    const hint = document.getElementById('ai-auth-hint');
+    if (bearerBtn) bearerBtn.classList.toggle('is-active', aiDraftAuthHeader === 'bearer');
+    if (xkeyBtn) xkeyBtn.classList.toggle('is-active', aiDraftAuthHeader === 'x-api-key');
+    if (hint) {
+      hint.textContent = aiDraftAuthHeader === 'x-api-key'
+        ? 'x-api-key: <key> — used by Anthropic-compatible gateways.'
+        : 'Authorization: Bearer <key> — used by FreeLLMAPI and most providers.';
+    }
+  }
+
+  function syncAiProtocolHint() {
+    const protoEl = document.getElementById('ai-prov-protocol');
+    const hint = document.getElementById('ai-prov-endpoint-hint');
+    if (!hint) return;
+    const isAnthropic = protoEl && protoEl.value === 'anthropic';
+    hint.textContent = isAnthropic
+      ? 'Calls <base URL>/v1/messages'
+      : 'Calls <base URL>/v1/chat/completions';
+  }
+
+  function renderAiDraftModelsList() {
+    const listEl = document.getElementById('ai-prov-saved-models');
+    const countEl = document.getElementById('ai-prov-models-count');
+    if (countEl) countEl.textContent = String(aiDraftModels.length);
+    if (!listEl) return;
+    listEl.replaceChildren();
+
+    if (aiDraftModels.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'photo-hint';
+      empty.textContent = 'No models added yet. Click "Fetch the provider\'s list" or type a model ID above (default: auto).';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    for (const m of aiDraftModels) {
+      const isActive = m.id === aiDraftActiveModel;
+      const row = document.createElement('div');
+      row.className = 'ai-saved-model-row' + (isActive ? ' is-active' : '');
+
+      const info = document.createElement('div');
+      info.className = 'ai-saved-model-info';
+      const nameDiv = document.createElement('div');
+      nameDiv.className = 'ai-saved-model-name';
+      nameDiv.textContent = m.name || m.id;
+      const idDiv = document.createElement('div');
+      idDiv.className = 'ai-saved-model-id mono';
+      const ctxLbl = formatContextWindowLabel(m.contextWindow);
+      idDiv.textContent = m.id + (ctxLbl ? ' · ' + ctxLbl : '');
+      info.appendChild(nameDiv);
+      info.appendChild(idDiv);
+
+      const btns = document.createElement('div');
+      btns.className = 'ai-saved-model-btns';
+
+      const useBtn = document.createElement('button');
+      useBtn.type = 'button';
+      useBtn.className = isActive ? 'btn btn-primary' : 'btn btn-ghost';
+      useBtn.style.minHeight = '32px';
+      useBtn.style.padding = '4px 10px';
+      useBtn.style.fontSize = '12px';
+      useBtn.textContent = isActive ? 'Active' : 'Use';
+      useBtn.disabled = isActive;
+      useBtn.addEventListener('click', () => {
+        aiDraftActiveModel = m.id;
+        renderAiDraftModelsList();
+      });
+
+      const testBtn = document.createElement('button');
+      testBtn.type = 'button';
+      testBtn.className = 'btn btn-secondary';
+      testBtn.style.minHeight = '32px';
+      testBtn.style.padding = '4px 10px';
+      testBtn.style.fontSize = '12px';
+      testBtn.textContent = 'Test';
+      testBtn.addEventListener('click', () => {
+        void runAiProviderConnectionTest(m.id, testBtn);
+      });
+
+      const rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.className = 'btn btn-ghost';
+      rmBtn.style.minHeight = '32px';
+      rmBtn.style.padding = '4px 9px';
+      rmBtn.style.fontSize = '12px';
+      rmBtn.textContent = '×';
+      rmBtn.setAttribute('aria-label', 'Remove model ' + m.id);
+      rmBtn.addEventListener('click', () => {
+        aiDraftModels = aiDraftModels.filter((x) => x.id !== m.id);
+        if (aiDraftActiveModel === m.id) {
+          aiDraftActiveModel = aiDraftModels[0] ? aiDraftModels[0].id : 'auto';
+        }
+        renderAiDraftModelsList();
+      });
+
+      btns.appendChild(useBtn);
+      btns.appendChild(testBtn);
+      btns.appendChild(rmBtn);
+      row.appendChild(info);
+      row.appendChild(btns);
+      listEl.appendChild(row);
+    }
+  }
+
+  function openAiProviderModal() {
+    const p = aiProviderState || {};
+    const modal = document.getElementById('ai-provider-modal');
+    if (!modal) return;
+    document.getElementById('ai-provider-modal-title').textContent = p.configured && p.source === 'admin'
+      ? 'Edit ' + (p.name || 'Provider')
+      : 'Add provider';
+    document.getElementById('ai-prov-name').value = p.name || 'Freellmapi';
+    document.getElementById('ai-prov-base-url').value = p.baseUrl || '';
+    document.getElementById('ai-prov-models-url').value = p.modelsUrl || '';
+    document.getElementById('ai-prov-protocol').value = p.protocol === 'anthropic' ? 'anthropic' : 'openai';
+    const keyInput = document.getElementById('ai-prov-api-key');
+    keyInput.value = '';
+    keyInput.placeholder = p.hasApiKey
+      ? 'Saved (' + (p.apiKeyPreview || '••••') + ') — leave blank to keep'
+      : 'freellmapi-...';
+    document.getElementById('ai-prov-key-hint').textContent = p.hasApiKey
+      ? 'A key is already saved on the server (' + (p.apiKeyPreview || '••••') + '). Enter a new one only to replace it.'
+      : 'Stored securely in Cloud MongoDB on the server — never exposed to visitors.';
+    document.getElementById('ai-prov-manual-model').value = '';
+    aiDraftAuthHeader = p.authHeader === 'x-api-key' ? 'x-api-key' : 'bearer';
+    aiDraftModels = Array.isArray(p.models)
+      ? p.models.map((m) => ({
+          id: String(m.id || ''),
+          name: String(m.name || m.id || ''),
+          ownedBy: String(m.ownedBy || ''),
+          contextWindow: Number(m.contextWindow) || 0,
+        })).filter((m) => m.id)
+      : [];
+    aiDraftActiveModel = String(p.activeModel || (aiDraftModels[0] ? aiDraftModels[0].id : 'auto') || 'auto');
+    if (aiDraftModels.length === 0 && aiDraftActiveModel) {
+      aiDraftModels = [{ id: aiDraftActiveModel, name: aiDraftActiveModel, ownedBy: '', contextWindow: 0 }];
+    }
+
+    const delBtn = document.getElementById('ai-prov-delete-btn');
+    if (delBtn) delBtn.hidden = p.source !== 'admin';
+    const testStatus = document.getElementById('ai-prov-test-status');
+    if (testStatus) {
+      testStatus.textContent = 'Sends one short message to the active model below.';
+      testStatus.className = 'ai-prov-test-status';
+    }
+    const fetchStatus = document.getElementById('ai-prov-fetch-status');
+    if (fetchStatus) {
+      fetchStatus.textContent = '';
+      fetchStatus.className = 'ai-prov-test-status';
+    }
+    setBanner('ai-prov-banner', '', '');
+    syncAiAuthToggleUi();
+    syncAiProtocolHint();
+    renderAiDraftModelsList();
+    modal.hidden = false;
+    document.getElementById('ai-prov-base-url').focus();
+  }
+
+  function closeAiProviderModal() {
+    const modal = document.getElementById('ai-provider-modal');
+    if (modal) modal.hidden = true;
+    closeAiModelsPickerModal();
+  }
+
+  function openAiModelsPickerModal(providerName, modelsUrlLabel) {
+    const modal = document.getElementById('ai-models-modal');
+    if (!modal) return;
+    document.getElementById('ai-models-modal-title').textContent =
+      (providerName || 'Provider') + ': ' + aiFetchedModels.length + ' models';
+    document.getElementById('ai-models-modal-sub').textContent = modelsUrlLabel || '';
+    document.getElementById('ai-models-search').value = '';
+    aiPickerSelectedIds = new Set(aiDraftModels.map((m) => m.id));
+    renderAiModelsPickerList();
+    modal.hidden = false;
+    document.getElementById('ai-models-search').focus();
+  }
+
+  function closeAiModelsPickerModal() {
+    const modal = document.getElementById('ai-models-modal');
+    if (modal) modal.hidden = true;
+  }
+
+  function renderAiModelsPickerList() {
+    const listEl = document.getElementById('ai-models-picker-list');
+    const searchEl = document.getElementById('ai-models-search');
+    const countEl = document.getElementById('ai-models-selected-count');
+    if (!listEl) return;
+
+    const q = searchEl ? searchEl.value.trim().toLowerCase() : '';
+    const existingIds = new Set(aiDraftModels.map((m) => m.id));
+    const filtered = aiFetchedModels.filter((m) => {
+      if (!q) return true;
+      return String(m.name || '').toLowerCase().includes(q) || String(m.id || '').toLowerCase().includes(q);
+    });
+
+    if (countEl) {
+      countEl.textContent = aiPickerSelectedIds.size + ' selected' + (q ? ' · ' + filtered.length + ' shown' : '');
+    }
+
+    listEl.replaceChildren();
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'photo-hint';
+      empty.style.padding = '16px 4px';
+      empty.textContent = 'No models match your search.';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    for (const m of filtered) {
+      const label = document.createElement('label');
+      label.className = 'ai-model-pick-row';
+
+      const chk = document.createElement('input');
+      chk.type = 'checkbox';
+      chk.checked = aiPickerSelectedIds.has(m.id);
+      chk.addEventListener('change', () => {
+        if (chk.checked) aiPickerSelectedIds.add(m.id);
+        else aiPickerSelectedIds.delete(m.id);
+        if (countEl) {
+          countEl.textContent = aiPickerSelectedIds.size + ' selected' + (q ? ' · ' + filtered.length + ' shown' : '');
+        }
+      });
+
+      const meta = document.createElement('div');
+      meta.className = 'ai-model-pick-meta';
+      const nameDiv = document.createElement('div');
+      nameDiv.className = 'ai-model-pick-name';
+      nameDiv.textContent = m.name || m.id;
+      const idDiv = document.createElement('div');
+      idDiv.className = 'ai-model-pick-id mono';
+      const parts = [m.id];
+      const ctxLbl = formatContextWindowLabel(m.contextWindow);
+      if (ctxLbl) parts.push(ctxLbl);
+      if (existingIds.has(m.id)) parts.push('added');
+      idDiv.textContent = parts.join(' · ');
+
+      meta.appendChild(nameDiv);
+      meta.appendChild(idDiv);
+      label.appendChild(chk);
+      label.appendChild(meta);
+      listEl.appendChild(label);
+    }
+  }
+
+  async function fetchProviderModelsList() {
+    const btn = document.getElementById('ai-prov-fetch-models-btn');
+    const statusEl = document.getElementById('ai-prov-fetch-status');
+    const baseUrl = document.getElementById('ai-prov-base-url').value.trim();
+    const modelsUrl = document.getElementById('ai-prov-models-url').value.trim();
+    const apiKey = document.getElementById('ai-prov-api-key').value.trim();
+    const protocol = document.getElementById('ai-prov-protocol').value;
+    const provName = document.getElementById('ai-prov-name').value.trim() || 'Freellmapi';
+
+    if (!baseUrl && !modelsUrl) {
+      setBanner('ai-prov-banner', 'Enter a Base URL or Models URL first.', 'err');
+      return;
+    }
+
+    setBanner('ai-prov-banner', '', '');
+    if (btn) btn.disabled = true;
+    if (statusEl) {
+      statusEl.textContent = 'Fetching models...';
+      statusEl.className = 'ai-prov-test-status';
+    }
+    try {
+      const res = await fetch('/api/admin/ai-provider/models', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          baseUrl,
+          modelsUrl,
+          apiKey,
+          authHeader: aiDraftAuthHeader,
+          protocol,
+        }),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        const msg = data.error || 'Failed to fetch models list.';
+        if (statusEl) {
+          statusEl.textContent = msg;
+          statusEl.className = 'ai-prov-test-status is-err';
+        }
+        setBanner('ai-prov-banner', msg, 'err');
+        return;
+      }
+      aiFetchedModels = Array.isArray(data.models) ? data.models : [];
+      if (statusEl) {
+        statusEl.textContent = 'Found ' + aiFetchedModels.length + ' model(s).';
+        statusEl.className = 'ai-prov-test-status is-ok';
+      }
+      openAiModelsPickerModal(provName, data.modelsUrl || modelsUrl);
+    } catch {
+      if (statusEl) {
+        statusEl.textContent = 'Network error fetching models list.';
+        statusEl.className = 'ai-prov-test-status is-err';
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function runAiProviderConnectionTest(overrideModelId, triggerBtn) {
+    const statusEl = document.getElementById('ai-prov-test-status');
+    const modal = document.getElementById('ai-provider-modal');
+    const fromModal = modal && !modal.hidden;
+    const baseUrl = fromModal ? document.getElementById('ai-prov-base-url').value.trim() : aiProviderState.baseUrl;
+    const apiKey = fromModal ? document.getElementById('ai-prov-api-key').value.trim() : '';
+    const protocol = fromModal ? document.getElementById('ai-prov-protocol').value : aiProviderState.protocol;
+    const authHeader = fromModal ? aiDraftAuthHeader : aiProviderState.authHeader;
+    const model = overrideModelId || (fromModal ? aiDraftActiveModel : aiProviderState.activeModel) || 'auto';
+
+    if (triggerBtn) triggerBtn.disabled = true;
+    if (fromModal && statusEl) {
+      statusEl.textContent = 'Testing ' + model + '...';
+      statusEl.className = 'ai-prov-test-status';
+    }
+    try {
+      const res = await fetch('/api/admin/ai-provider/test', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          baseUrl,
+          apiKey,
+          authHeader,
+          protocol,
+          model,
+        }),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        const msg = data.error || 'Connection test failed.';
+        if (fromModal && statusEl) {
+          statusEl.textContent = msg;
+          statusEl.className = 'ai-prov-test-status is-err';
+        }
+        showToast(msg, 'err');
+        return;
+      }
+      const okMsg = 'Connected (' + data.latencyMs + ' ms) · ' + (data.model || model) + ': ' + (data.reply || 'OK');
+      if (fromModal && statusEl) {
+        statusEl.textContent = okMsg;
+        statusEl.className = 'ai-prov-test-status is-ok';
+      }
+      showToast('AI provider connected (' + data.latencyMs + ' ms)!', 'ok');
+    } catch {
+      if (fromModal && statusEl) {
+        statusEl.textContent = 'Network error testing provider.';
+        statusEl.className = 'ai-prov-test-status is-err';
+      }
+      showToast('Network error testing provider.', 'err');
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
+  async function saveAiProviderForm(e) {
+    e.preventDefault();
+    const saveBtn = document.getElementById('ai-prov-save-btn');
+    const name = document.getElementById('ai-prov-name').value.trim() || 'Freellmapi';
+    const baseUrl = document.getElementById('ai-prov-base-url').value.trim();
+    const modelsUrl = document.getElementById('ai-prov-models-url').value.trim();
+    const apiKey = document.getElementById('ai-prov-api-key').value.trim();
+    const protocol = document.getElementById('ai-prov-protocol').value;
+
+    if (!baseUrl) {
+      setBanner('ai-prov-banner', 'Enter your FreeLLMAPI Base URL.', 'err');
+      return;
+    }
+
+    setBanner('ai-prov-banner', '', '');
+    saveBtn.disabled = true;
+    try {
+      const res = await fetch('/api/admin/ai-provider', {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          name,
+          baseUrl,
+          modelsUrl,
+          apiKey,
+          authHeader: aiDraftAuthHeader,
+          protocol,
+          activeModel: aiDraftActiveModel || 'auto',
+          models: aiDraftModels,
+        }),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok || !data.provider) {
+        setBanner('ai-prov-banner', data.error || 'Could not save AI provider settings.', 'err');
+        return;
+      }
+      aiProviderState = data.provider;
+      renderAiProviderSummary();
+      closeAiProviderModal();
+      showToast('AI provider saved! Store AI Assistant is now connected.', 'ok');
+    } catch {
+      setBanner('ai-prov-banner', 'Network error saving AI provider settings.', 'err');
+    } finally {
+      saveBtn.disabled = false;
+    }
+  }
+
+  const aiOpenBtn = document.getElementById('ai-prov-open-btn');
+  if (aiOpenBtn) aiOpenBtn.addEventListener('click', openAiProviderModal);
+  const aiQuickTestBtn = document.getElementById('ai-prov-quick-test-btn');
+  if (aiQuickTestBtn) aiQuickTestBtn.addEventListener('click', () => void runAiProviderConnectionTest('', aiQuickTestBtn));
+  const aiCloseBtn = document.getElementById('ai-prov-close-btn');
+  if (aiCloseBtn) aiCloseBtn.addEventListener('click', closeAiProviderModal);
+  const aiCancelBtn = document.getElementById('ai-prov-cancel-btn');
+  if (aiCancelBtn) aiCancelBtn.addEventListener('click', closeAiProviderModal);
+  const aiForm = document.getElementById('ai-prov-form');
+  if (aiForm) aiForm.addEventListener('submit', saveAiProviderForm);
+  const aiProtoEl = document.getElementById('ai-prov-protocol');
+  if (aiProtoEl) aiProtoEl.addEventListener('change', syncAiProtocolHint);
+  const aiBearerBtn = document.getElementById('ai-auth-bearer-btn');
+  if (aiBearerBtn) aiBearerBtn.addEventListener('click', () => { aiDraftAuthHeader = 'bearer'; syncAiAuthToggleUi(); });
+  const aiXkeyBtn = document.getElementById('ai-auth-xkey-btn');
+  if (aiXkeyBtn) aiXkeyBtn.addEventListener('click', () => { aiDraftAuthHeader = 'x-api-key'; syncAiAuthToggleUi(); });
+  const aiTestBtn = document.getElementById('ai-prov-test-btn');
+  if (aiTestBtn) aiTestBtn.addEventListener('click', () => void runAiProviderConnectionTest('', aiTestBtn));
+  const aiFetchModelsBtn = document.getElementById('ai-prov-fetch-models-btn');
+  if (aiFetchModelsBtn) aiFetchModelsBtn.addEventListener('click', () => void fetchProviderModelsList());
+
+  const aiAddModelBtn = document.getElementById('ai-prov-add-model-btn');
+  if (aiAddModelBtn) {
+    aiAddModelBtn.addEventListener('click', () => {
+      const inp = document.getElementById('ai-prov-manual-model');
+      const id = inp ? inp.value.trim() : '';
+      if (!id) return;
+      if (!aiDraftModels.some((m) => m.id === id)) {
+        aiDraftModels.unshift({ id, name: id, ownedBy: '', contextWindow: 0 });
+      }
+      aiDraftActiveModel = id;
+      if (inp) inp.value = '';
+      renderAiDraftModelsList();
+    });
+  }
+
+  const aiDelBtn = document.getElementById('ai-prov-delete-btn');
+  if (aiDelBtn) {
+    aiDelBtn.addEventListener('click', async () => {
+      aiDelBtn.disabled = true;
+      try {
+        const res = await fetch('/api/admin/ai-provider', {
+          method: 'DELETE',
+          credentials: 'same-origin',
+          headers: authHeaders(),
+        });
+        if (res.status === 401) {
+          forceLockout('Your admin session expired.');
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok && data.provider) {
+          aiProviderState = data.provider;
+          renderAiProviderSummary();
+          closeAiProviderModal();
+          showToast('Saved AI provider removed.', 'ok');
+        }
+      } finally {
+        aiDelBtn.disabled = false;
+      }
+    });
+  }
+
+  const aiModelsCloseBtn = document.getElementById('ai-models-close-btn');
+  if (aiModelsCloseBtn) aiModelsCloseBtn.addEventListener('click', closeAiModelsPickerModal);
+  const aiModelsCancelBtn = document.getElementById('ai-models-cancel-btn');
+  if (aiModelsCancelBtn) aiModelsCancelBtn.addEventListener('click', closeAiModelsPickerModal);
+  const aiModelsSearch = document.getElementById('ai-models-search');
+  if (aiModelsSearch) aiModelsSearch.addEventListener('input', renderAiModelsPickerList);
+  const aiModelsSelectAll = document.getElementById('ai-models-select-all');
+  if (aiModelsSelectAll) {
+    aiModelsSelectAll.addEventListener('click', () => {
+      const q = (document.getElementById('ai-models-search').value || '').trim().toLowerCase();
+      for (const m of aiFetchedModels) {
+        if (!q || String(m.name || '').toLowerCase().includes(q) || String(m.id || '').toLowerCase().includes(q)) {
+          aiPickerSelectedIds.add(m.id);
+        }
+      }
+      renderAiModelsPickerList();
+    });
+  }
+  const aiModelsSelectNone = document.getElementById('ai-models-select-none');
+  if (aiModelsSelectNone) {
+    aiModelsSelectNone.addEventListener('click', () => {
+      aiPickerSelectedIds.clear();
+      renderAiModelsPickerList();
+    });
+  }
+  const aiModelsApplyBtn = document.getElementById('ai-models-apply-btn');
+  if (aiModelsApplyBtn) {
+    aiModelsApplyBtn.addEventListener('click', () => {
+      const fetchedById = new Map(aiFetchedModels.map((m) => [m.id, m]));
+      const prevById = new Map(aiDraftModels.map((m) => [m.id, m]));
+      const next = [];
+      for (const id of aiPickerSelectedIds) {
+        const chosen = fetchedById.get(id) || prevById.get(id);
+        if (chosen) next.push(chosen);
+      }
+      aiDraftModels = next;
+      if (!aiDraftModels.some((m) => m.id === aiDraftActiveModel)) {
+        aiDraftActiveModel = aiDraftModels[0] ? aiDraftModels[0].id : 'auto';
+      }
+      renderAiDraftModelsList();
+      closeAiModelsPickerModal();
+      showToast('Updated model list (' + aiDraftModels.length + ' selected). Click Save to apply.', 'ok');
+    });
+  }
 
   bootstrapAuth();
 })();

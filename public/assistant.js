@@ -458,11 +458,28 @@
           contextModId: contextModId || undefined,
         }),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.ok || !data.reply) {
-        const msg = data && typeof data.error === 'string' && data.error
-          ? data.error
-          : 'Unable to get a reply right now. Please try again.';
+      const rawText = await res.text();
+      let data = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+      if (!res.ok || !data || !data.ok || !data.reply) {
+        let msg = '';
+        if (data && typeof data.error === 'string' && data.error) {
+          msg = data.error;
+        } else if (res.status === 404) {
+          msg = 'AI Assistant API is not live on this server yet (404). Redeploy the latest code.';
+        } else if (res.status === 503) {
+          msg = 'AI Assistant is not configured yet. Add a provider in Admin Panel.';
+        } else if (res.status === 429) {
+          msg = 'Too many messages right now. Please wait a minute and try again.';
+        } else if (!res.ok) {
+          msg = 'AI Assistant error (HTTP ' + res.status + '). Check your provider settings in Admin Panel.';
+        } else {
+          msg = 'Unable to get a reply right now. Please try again.';
+        }
         setError(msg, text);
         return;
       }

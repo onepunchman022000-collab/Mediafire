@@ -402,6 +402,7 @@ function enrichVaultCacheItems(rawItems) {
 let claimedAdminState = null;
 let adminSessionsState = [];
 let googleDriveConfigState = null;
+let aiProviderConfigState = null;
 let activeStorageProvider = 'GOOGLE_DRIVE';
 
 const googleDriveUploadSessions = new Map();
@@ -508,6 +509,9 @@ function ensureLocalBackupLoaded() {
     }
     if (!googleDriveConfigState && authDoc.googleDriveConfig && typeof authDoc.googleDriveConfig === 'object') {
       googleDriveConfigState = authDoc.googleDriveConfig;
+    }
+    if (!aiProviderConfigState && authDoc.aiProviderConfig && typeof authDoc.aiProviderConfig === 'object') {
+      aiProviderConfigState = authDoc.aiProviderConfig;
     }
   }
 }
@@ -835,6 +839,9 @@ async function hydrateCloudState(force = false) {
         if (authDoc.googleDriveConfig && typeof authDoc.googleDriveConfig === 'object') {
           googleDriveConfigState = authDoc.googleDriveConfig;
         }
+        if (authDoc.aiProviderConfig && typeof authDoc.aiProviderConfig === 'object') {
+          aiProviderConfigState = authDoc.aiProviderConfig;
+        }
       } else {
         authNeedsSeed = true;
       }
@@ -902,6 +909,7 @@ function buildCloudAuthSnapshot() {
     claimedAdmin: claimedAdminState,
     sessions: adminSessionsState.slice(-50),
     googleDriveConfig: googleDriveConfigState,
+    aiProviderConfig: aiProviderConfigState,
     activeStorageProvider: 'GOOGLE_DRIVE',
     updatedAt: new Date().toISOString(),
   };
@@ -2678,46 +2686,225 @@ app.get('/api/health', (_req, res) => {
     realFilenameMode: bw.realFilenameMode,
     cloudflareWorkerConfigured: bw.cloudflareWorkerConfigured,
     driveApiKeyConfigured: bw.driveApiKeyConfigured,
-    chatAssistantConfigured: Boolean(resolveFreeLlmApiChatUrl(FREELLMAPI_BASE_URL) && FREELLMAPI_API_KEY),
+    chatAssistantConfigured: Boolean(getEffectiveAiProviderConfig().configured),
     uptimeSec: Math.round(process.uptime()),
   });
 });
 
-function resolveFreeLlmApiChatUrl(rawBaseUrl) {
-  const input = String(rawBaseUrl || '').trim();
-  if (!input) return '';
+function validateSafeProviderUrl(rawUrl) {
+  const input = String(rawUrl || '').trim();
+  if (!input) return null;
   let parsed;
   try {
     parsed = new URL(input);
   } catch {
-    return '';
+    return null;
   }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
-  if (parsed.username || parsed.password) return '';
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  if (parsed.username || parsed.password) return null;
   const host = String(parsed.hostname || '').toLowerCase();
-  if (!host) return '';
+  if (!host) return null;
   if (
     host === '169.254.169.254' ||
     host === 'metadata.google.internal' ||
     host === 'metadata.goog' ||
     host.startsWith('169.254.')
   ) {
-    return '';
+    return null;
   }
+  return parsed;
+}
+
+function normalizeProviderAuthHeader(val) {
+  return String(val || '').trim().toLowerCase() === 'x-api-key' ? 'x-api-key' : 'bearer';
+}
+
+function normalizeProviderProtocol(val, baseUrl) {
+  const raw = String(val || '').trim().toLowerCase();
+  if (raw === 'anthropic' || raw === 'messages') return 'anthropic';
+  if (raw === 'openai' || raw === 'chat') return 'openai';
+  if (/\/messages\/?$/i.test(String(baseUrl || '').trim())) return 'anthropic';
+  return 'openai';
+}
+
+function sanitizeProviderModels(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    let id = '';
+    let name = '';
+    let contextWindow = 0;
+    let ownedBy = '';
+    if (typeof item === 'string') {
+      id = sanitizeChatText(item, 140);
+    } else if (item && typeof item === 'object') {
+      id = sanitizeChatText(item.id || item.model || item.name || '', 140);
+      name = sanitizeChatText(item.display_name || item.displayName || item.name || item.label || '', 140);
+      ownedBy = sanitizeChatText(item.owned_by || item.ownedBy || item.provider || '', 80);
+      const ctxRaw = Number(item.contextWindow || item.context_window || item.context_length || item.max_tokens || 0);
+      if (Number.isFinite(ctxRaw) && ctxRaw > 0 && ctxRaw <= 10000000) {
+        contextWindow = Math.round(ctxRaw);
+      }
+    }
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      name: name || id,
+      ownedBy,
+      contextWindow,
+    });
+    if (out.length >= 500) break;
+  }
+  return out;
+}
+
+function resolveFreeLlmApiChatUrl(rawBaseUrl, protocol = 'openai') {
+  const parsed = validateSafeProviderUrl(rawBaseUrl);
+  if (!parsed) return '';
   let cleanPath = String(parsed.pathname || '').replace(/\/+$/, '');
-  if (!cleanPath) {
-    cleanPath = '/v1/chat/completions';
-  } else if (/\/chat\/completions$/i.test(cleanPath)) {
-    // Already points to chat completions endpoint
-  } else if (/\/v1$/i.test(cleanPath)) {
-    cleanPath += '/chat/completions';
+  const isAnthropic = normalizeProviderProtocol(protocol, rawBaseUrl) === 'anthropic';
+  if (isAnthropic) {
+    if (!cleanPath) {
+      cleanPath = '/v1/messages';
+    } else if (/\/messages$/i.test(cleanPath)) {
+      // Already points to messages endpoint
+    } else if (/\/chat\/completions$/i.test(cleanPath)) {
+      cleanPath = cleanPath.replace(/\/chat\/completions$/i, '/messages');
+    } else if (/\/v1$/i.test(cleanPath)) {
+      cleanPath += '/messages';
+    } else {
+      cleanPath += '/v1/messages';
+    }
   } else {
-    cleanPath += '/v1/chat/completions';
+    if (!cleanPath) {
+      cleanPath = '/v1/chat/completions';
+    } else if (/\/chat\/completions$/i.test(cleanPath)) {
+      // Already points to chat completions endpoint
+    } else if (/\/messages$/i.test(cleanPath)) {
+      cleanPath = cleanPath.replace(/\/messages$/i, '/chat/completions');
+    } else if (/\/v1$/i.test(cleanPath)) {
+      cleanPath += '/chat/completions';
+    } else {
+      cleanPath += '/v1/chat/completions';
+    }
   }
   parsed.pathname = cleanPath;
   parsed.search = '';
   parsed.hash = '';
   return parsed.toString();
+}
+
+function resolveProviderModelsUrl(rawBaseUrl, rawModelsUrl) {
+  const explicit = validateSafeProviderUrl(rawModelsUrl);
+  if (explicit) {
+    explicit.hash = '';
+    return explicit.toString();
+  }
+  const parsed = validateSafeProviderUrl(rawBaseUrl);
+  if (!parsed) return '';
+  let cleanPath = String(parsed.pathname || '').replace(/\/+$/, '');
+  cleanPath = cleanPath.replace(/\/(chat\/completions|messages)$/i, '');
+  if (!cleanPath) {
+    cleanPath = '/v1/models';
+  } else if (/\/models$/i.test(cleanPath)) {
+    // Already points to models endpoint
+  } else if (/\/v1$/i.test(cleanPath)) {
+    cleanPath += '/models';
+  } else {
+    cleanPath += '/v1/models';
+  }
+  parsed.pathname = cleanPath;
+  parsed.search = '';
+  parsed.hash = '';
+  return parsed.toString();
+}
+
+function buildProviderAuthHeaders(authHeader, apiKey, protocol) {
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  };
+  if (apiKey) {
+    if (normalizeProviderAuthHeader(authHeader) === 'x-api-key') {
+      headers['x-api-key'] = apiKey;
+    } else {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
+  }
+  if (protocol === 'anthropic') {
+    headers['anthropic-version'] = '2023-06-01';
+  }
+  return headers;
+}
+
+function maskApiKeyPreview(apiKey) {
+  const raw = String(apiKey || '').trim();
+  if (!raw) return '';
+  if (raw.length <= 6) return '••••••';
+  return '••••' + raw.slice(-4);
+}
+
+function getEffectiveAiProviderConfig() {
+  const saved = aiProviderConfigState && typeof aiProviderConfigState === 'object' ? aiProviderConfigState : null;
+  if (saved && saved.baseUrl) {
+    const baseUrl = String(saved.baseUrl || '').trim();
+    const apiKey = String(saved.apiKey || '').trim() || FREELLMAPI_API_KEY;
+    const protocol = normalizeProviderProtocol(saved.protocol, baseUrl);
+    const authHeader = normalizeProviderAuthHeader(saved.authHeader);
+    const chatUrl = resolveFreeLlmApiChatUrl(baseUrl, protocol);
+    const models = sanitizeProviderModels(saved.models);
+    const activeModel = sanitizeChatText(saved.activeModel || (models[0] ? models[0].id : '') || FREELLMAPI_MODEL || 'auto', 140) || 'auto';
+    return {
+      source: 'admin',
+      name: sanitizeChatText(saved.name || 'Freellmapi', 80) || 'Freellmapi',
+      baseUrl,
+      modelsUrl: String(saved.modelsUrl || '').trim(),
+      authHeader,
+      protocol,
+      apiKey,
+      activeModel,
+      models,
+      chatUrl,
+      configured: Boolean(chatUrl && apiKey),
+      updatedAt: String(saved.updatedAt || ''),
+    };
+  }
+  const envChatUrl = resolveFreeLlmApiChatUrl(FREELLMAPI_BASE_URL, 'openai');
+  return {
+    source: envChatUrl ? 'env' : 'none',
+    name: envChatUrl ? 'FreeLLMAPI (Env)' : '',
+    baseUrl: FREELLMAPI_BASE_URL,
+    modelsUrl: '',
+    authHeader: 'bearer',
+    protocol: 'openai',
+    apiKey: FREELLMAPI_API_KEY,
+    activeModel: FREELLMAPI_MODEL || 'auto',
+    models: FREELLMAPI_MODEL ? [{ id: FREELLMAPI_MODEL, name: FREELLMAPI_MODEL, ownedBy: '', contextWindow: 0 }] : [],
+    chatUrl: envChatUrl,
+    configured: Boolean(envChatUrl && FREELLMAPI_API_KEY),
+    updatedAt: '',
+  };
+}
+
+function maskAiProviderConfig(cfg) {
+  return {
+    configured: Boolean(cfg.configured),
+    source: cfg.source || 'none',
+    name: cfg.name || '',
+    baseUrl: cfg.baseUrl || '',
+    modelsUrl: cfg.modelsUrl || '',
+    resolvedModelsUrl: resolveProviderModelsUrl(cfg.baseUrl, cfg.modelsUrl),
+    resolvedChatUrl: cfg.chatUrl || resolveFreeLlmApiChatUrl(cfg.baseUrl, cfg.protocol),
+    authHeader: cfg.authHeader || 'bearer',
+    protocol: cfg.protocol || 'openai',
+    activeModel: cfg.activeModel || 'auto',
+    models: Array.isArray(cfg.models) ? cfg.models : [],
+    hasApiKey: Boolean(cfg.apiKey),
+    apiKeyPreview: maskApiKeyPreview(cfg.apiKey),
+    updatedAt: cfg.updatedAt || '',
+  };
 }
 
 function getClientIpKey(req) {
@@ -2754,17 +2941,145 @@ function sanitizeChatText(value, maxLen) {
 }
 
 function extractChatCompletionText(payload) {
-  const content = payload && Array.isArray(payload.choices) && payload.choices[0] && payload.choices[0].message
-    ? payload.choices[0].message.content
-    : '';
-  if (typeof content === 'string') return content.trim();
-  if (Array.isArray(content)) {
-    return content
+  if (!payload || typeof payload !== 'object') return '';
+  // OpenAI-compatible format
+  const openAiContent =
+    Array.isArray(payload.choices) && payload.choices[0] && payload.choices[0].message
+      ? payload.choices[0].message.content
+      : undefined;
+  if (typeof openAiContent === 'string' && openAiContent.trim()) return openAiContent.trim();
+  if (Array.isArray(openAiContent)) {
+    const joined = openAiContent
       .map((part) => (typeof part === 'string' ? part : (part && typeof part.text === 'string' ? part.text : '')))
       .join('\n')
       .trim();
+    if (joined) return joined;
+  }
+  // Anthropic /v1/messages format
+  if (Array.isArray(payload.content)) {
+    const joined = payload.content
+      .map((part) => (part && typeof part.text === 'string' ? part.text : ''))
+      .join('\n')
+      .trim();
+    if (joined) return joined;
+  }
+  if (typeof payload.output_text === 'string' && payload.output_text.trim()) {
+    return payload.output_text.trim();
   }
   return '';
+}
+
+function extractUpstreamErrorMessage(rawText, status) {
+  const txt = String(rawText || '').trim();
+  if (txt) {
+    try {
+      const parsed = JSON.parse(txt);
+      const msg =
+        (parsed && parsed.error && (parsed.error.message || (typeof parsed.error === 'string' ? parsed.error : ''))) ||
+        (parsed && typeof parsed.message === 'string' ? parsed.message : '');
+      if (msg) return sanitizeChatText(msg, 220);
+    } catch {
+      // Non-JSON error body
+    }
+  }
+  if (status === 401 || status === 403) return 'Provider rejected the API key (' + status + ').';
+  if (status === 404) return 'Provider endpoint not found (404). Check Base URL or protocol.';
+  if (status === 429) return 'Provider rate limit reached (429). Try again shortly.';
+  return 'Provider gateway returned an error (' + status + ').';
+}
+
+function extractProviderModelsList(payload) {
+  let raw = [];
+  if (Array.isArray(payload)) {
+    raw = payload;
+  } else if (payload && Array.isArray(payload.data)) {
+    raw = payload.data;
+  } else if (payload && Array.isArray(payload.models)) {
+    raw = payload.models;
+  } else if (payload && Array.isArray(payload.items)) {
+    raw = payload.items;
+  }
+  const normalized = sanitizeProviderModels(raw);
+  normalized.sort((a, b) => {
+    if (a.id === 'auto') return -1;
+    if (b.id === 'auto') return 1;
+    return String(a.name || a.id).localeCompare(String(b.name || b.id));
+  });
+  return normalized;
+}
+
+async function callAiProviderChat({ chatUrl, apiKey, authHeader, protocol, model, systemPrompt, messages, maxTokens = 700, timeoutMs = CHAT_TIMEOUT_MS }) {
+  const startedAt = Date.now();
+  const isAnthropic = protocol === 'anthropic';
+  const reqBody = isAnthropic
+    ? {
+        model,
+        max_tokens: maxTokens,
+        temperature: 0.4,
+        system: systemPrompt,
+        messages,
+      }
+    : {
+        model,
+        messages: [{ role: 'system', content: systemPrompt }, ...messages],
+        temperature: 0.4,
+        max_tokens: maxTokens,
+      };
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  let upstreamRes;
+  let rawText = '';
+  try {
+    upstreamRes = await fetch(chatUrl, {
+      method: 'POST',
+      headers: buildProviderAuthHeaders(authHeader, apiKey, protocol),
+      body: JSON.stringify(reqBody),
+      signal: controller.signal,
+    });
+    rawText = await upstreamRes.text();
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  const latencyMs = Math.max(0, Date.now() - startedAt);
+  if (!upstreamRes.ok) {
+    return {
+      ok: false,
+      status: upstreamRes.status,
+      latencyMs,
+      error: extractUpstreamErrorMessage(rawText, upstreamRes.status),
+    };
+  }
+
+  let data = null;
+  try {
+    data = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    return {
+      ok: false,
+      status: 502,
+      latencyMs,
+      error: 'Provider returned invalid JSON instead of a chat completion.',
+    };
+  }
+
+  const reply = extractChatCompletionText(data);
+  if (!reply) {
+    return {
+      ok: false,
+      status: 502,
+      latencyMs,
+      error: 'Provider returned an empty response. Try another model.',
+    };
+  }
+
+  return {
+    ok: true,
+    reply,
+    model: data && typeof data.model === 'string' ? data.model : model,
+    latencyMs,
+  };
 }
 
 function buildStoreAssistantSystemPrompt(mods, contextModId) {
@@ -2836,12 +3151,13 @@ app.post('/api/chat', async (req, res) => {
       });
     }
 
-    const chatUrl = resolveFreeLlmApiChatUrl(FREELLMAPI_BASE_URL);
-    if (!chatUrl || !FREELLMAPI_API_KEY) {
+    await hydrateCloudState(false);
+    const cfg = getEffectiveAiProviderConfig();
+    if (!cfg.configured || !cfg.chatUrl || !cfg.apiKey) {
       return res.status(503).json({
         ok: false,
         code: 'NOT_CONFIGURED',
-        error: 'AI Assistant is not configured yet. Set FREELLMAPI_BASE_URL and FREELLMAPI_API_KEY on the server.',
+        error: 'AI Assistant is not configured yet. Add a provider in Admin Panel or set FREELLMAPI_BASE_URL and FREELLMAPI_API_KEY.',
       });
     }
 
@@ -2869,55 +3185,30 @@ app.post('/api/chat', async (req, res) => {
     const { merged } = await getMergedMods(deviceTokens, false);
     const systemPrompt = buildStoreAssistantSystemPrompt(merged, contextModId);
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), CHAT_TIMEOUT_MS);
-    let upstreamRes;
-    try {
-      upstreamRes = await fetch(chatUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${FREELLMAPI_API_KEY}`,
-        },
-        body: JSON.stringify({
-          model: FREELLMAPI_MODEL,
-          messages: [{ role: 'system', content: systemPrompt }, ...cleanMessages],
-          temperature: 0.4,
-          max_tokens: 700,
-        }),
-        signal: controller.signal,
-      });
-    } finally {
-      clearTimeout(timeoutId);
-    }
+    const result = await callAiProviderChat({
+      chatUrl: cfg.chatUrl,
+      apiKey: cfg.apiKey,
+      authHeader: cfg.authHeader,
+      protocol: cfg.protocol,
+      model: cfg.activeModel || 'auto',
+      systemPrompt,
+      messages: cleanMessages,
+      maxTokens: 700,
+      timeoutMs: CHAT_TIMEOUT_MS,
+    });
 
-    if (!upstreamRes.ok) {
-      const status = upstreamRes.status;
+    if (!result.ok) {
       return res.status(502).json({
         ok: false,
         code: 'GATEWAY_ERROR',
-        error: status === 401 || status === 403
-          ? 'FreeLLMAPI gateway rejected the API key.'
-          : status === 429
-            ? 'FreeLLMAPI gateway is busy. Please try again shortly.'
-            : `FreeLLMAPI gateway returned an error (${status}).`,
-      });
-    }
-
-    const data = await upstreamRes.json().catch(() => null);
-    const reply = extractChatCompletionText(data);
-    if (!reply) {
-      return res.status(502).json({
-        ok: false,
-        code: 'GATEWAY_ERROR',
-        error: 'FreeLLMAPI returned an empty response. Please try again.',
+        error: result.error || 'Provider gateway returned an error.',
       });
     }
 
     return res.json({
       ok: true,
-      reply,
-      model: data && typeof data.model === 'string' ? data.model : FREELLMAPI_MODEL,
+      reply: result.reply,
+      model: result.model,
     });
   } catch (err) {
     const isAbort = err && (err.name === 'AbortError' || err.code === 'ABORT_ERR');
@@ -2926,7 +3217,193 @@ app.post('/api/chat', async (req, res) => {
       code: 'GATEWAY_ERROR',
       error: isAbort
         ? 'The AI Assistant took too long to respond. Please try again.'
-        : 'Unable to reach the FreeLLMAPI gateway right now.',
+        : 'Unable to reach the AI provider gateway right now.',
+    });
+  }
+});
+
+// Admin AI Provider Management Routes (keys stored strictly server-side in vault_store_auth)
+app.get('/api/admin/ai-provider', requireAdmin, async (_req, res) => {
+  await hydrateCloudState(false);
+  return res.json({
+    ok: true,
+    provider: maskAiProviderConfig(getEffectiveAiProviderConfig()),
+  });
+});
+
+app.put('/api/admin/ai-provider', requireAdmin, async (req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const name = sanitizeChatText(body.name || 'Freellmapi', 80) || 'Freellmapi';
+    const baseUrl = String(body.baseUrl || '').trim().slice(0, 400);
+    const modelsUrl = String(body.modelsUrl || '').trim().slice(0, 400);
+    if (!validateSafeProviderUrl(baseUrl)) {
+      return res.status(400).json({ ok: false, error: 'Enter a valid http:// or https:// Base URL.' });
+    }
+    if (modelsUrl && !validateSafeProviderUrl(modelsUrl)) {
+      return res.status(400).json({ ok: false, error: 'Enter a valid http:// or https:// Models URL.' });
+    }
+
+    const existing = aiProviderConfigState && typeof aiProviderConfigState === 'object' ? aiProviderConfigState : null;
+    const incomingKey = String(body.apiKey || '').trim();
+    const apiKey = incomingKey || (existing && existing.apiKey ? String(existing.apiKey).trim() : '') || FREELLMAPI_API_KEY;
+    if (!apiKey) {
+      return res.status(400).json({ ok: false, error: 'Enter an API key for this provider.' });
+    }
+
+    const authHeader = normalizeProviderAuthHeader(body.authHeader);
+    const protocol = normalizeProviderProtocol(body.protocol, baseUrl);
+    const models = sanitizeProviderModels(body.models);
+    const activeModel = sanitizeChatText(body.activeModel || (models[0] ? models[0].id : '') || 'auto', 140) || 'auto';
+    if (activeModel && !models.some((m) => m.id === activeModel)) {
+      models.unshift({ id: activeModel, name: activeModel, ownedBy: '', contextWindow: 0 });
+    }
+
+    aiProviderConfigState = {
+      name,
+      baseUrl,
+      modelsUrl,
+      authHeader,
+      protocol,
+      apiKey,
+      activeModel,
+      models,
+      updatedAt: new Date().toISOString(),
+    };
+    await persistCloudAuthNow();
+    return res.json({
+      ok: true,
+      provider: maskAiProviderConfig(getEffectiveAiProviderConfig()),
+    });
+  } catch {
+    return res.status(500).json({ ok: false, error: 'Failed to save AI provider settings.' });
+  }
+});
+
+app.delete('/api/admin/ai-provider', requireAdmin, async (_req, res) => {
+  await hydrateCloudState(false);
+  aiProviderConfigState = null;
+  await persistCloudAuthNow();
+  return res.json({
+    ok: true,
+    provider: maskAiProviderConfig(getEffectiveAiProviderConfig()),
+  });
+});
+
+app.post('/api/admin/ai-provider/models', requireAdmin, async (req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const existing = getEffectiveAiProviderConfig();
+    const baseUrl = String(body.baseUrl || existing.baseUrl || '').trim();
+    const modelsUrlRaw = String(body.modelsUrl || existing.modelsUrl || '').trim();
+    const resolvedModelsUrl = resolveProviderModelsUrl(baseUrl, modelsUrlRaw);
+    if (!resolvedModelsUrl) {
+      return res.status(400).json({ ok: false, error: 'Enter a valid Base URL or Models URL first.' });
+    }
+
+    const authHeader = normalizeProviderAuthHeader(body.authHeader || existing.authHeader);
+    const protocol = normalizeProviderProtocol(body.protocol || existing.protocol, baseUrl);
+    const apiKey = String(body.apiKey || '').trim() || existing.apiKey || '';
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 18000);
+    let upstreamRes;
+    let rawText = '';
+    try {
+      upstreamRes = await fetch(resolvedModelsUrl, {
+        method: 'GET',
+        headers: buildProviderAuthHeaders(authHeader, apiKey, protocol),
+        signal: controller.signal,
+      });
+      rawText = await upstreamRes.text();
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    if (!upstreamRes.ok) {
+      return res.status(502).json({
+        ok: false,
+        error: extractUpstreamErrorMessage(rawText, upstreamRes.status),
+      });
+    }
+
+    let payload = null;
+    try {
+      payload = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      return res.status(502).json({ ok: false, error: 'Models URL did not return valid JSON.' });
+    }
+
+    const models = extractProviderModelsList(payload);
+    return res.json({
+      ok: true,
+      modelsUrl: resolvedModelsUrl,
+      count: models.length,
+      models,
+    });
+  } catch (err) {
+    const isAbort = err && (err.name === 'AbortError' || err.code === 'ABORT_ERR');
+    return res.status(502).json({
+      ok: false,
+      error: isAbort
+        ? 'Timed out fetching the provider model list.'
+        : 'Unable to reach the Models URL from the server.',
+    });
+  }
+});
+
+app.post('/api/admin/ai-provider/test', requireAdmin, async (req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const existing = getEffectiveAiProviderConfig();
+    const baseUrl = String(body.baseUrl || existing.baseUrl || '').trim();
+    const protocol = normalizeProviderProtocol(body.protocol || existing.protocol, baseUrl);
+    const authHeader = normalizeProviderAuthHeader(body.authHeader || existing.authHeader);
+    const apiKey = String(body.apiKey || '').trim() || existing.apiKey || '';
+    const model = sanitizeChatText(body.model || existing.activeModel || 'auto', 140) || 'auto';
+    const chatUrl = resolveFreeLlmApiChatUrl(baseUrl, protocol);
+
+    if (!chatUrl) {
+      return res.status(400).json({ ok: false, error: 'Enter a valid http:// or https:// Base URL first.' });
+    }
+    if (!apiKey) {
+      return res.status(400).json({ ok: false, error: 'Enter an API key first.' });
+    }
+
+    const result = await callAiProviderChat({
+      chatUrl,
+      apiKey,
+      authHeader,
+      protocol,
+      model,
+      systemPrompt: 'You are testing connectivity. Reply briefly with "OK".',
+      messages: [{ role: 'user', content: 'Say OK.' }],
+      maxTokens: 64,
+      timeoutMs: 20000,
+    });
+
+    if (!result.ok) {
+      return res.status(502).json({
+        ok: false,
+        latencyMs: result.latencyMs,
+        error: result.error,
+      });
+    }
+
+    return res.json({
+      ok: true,
+      model: result.model,
+      latencyMs: result.latencyMs,
+      reply: sanitizeChatText(result.reply, 120),
+    });
+  } catch (err) {
+    const isAbort = err && (err.name === 'AbortError' || err.code === 'ABORT_ERR');
+    return res.status(502).json({
+      ok: false,
+      error: isAbort ? 'Connection test timed out.' : 'Unable to reach the provider gateway.',
     });
   }
 });
@@ -3241,7 +3718,7 @@ app.get('/share/:id', async (req, res) => {
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+Khmer:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=20261223" />
 </head>
 <body class="share-body" data-context-mod-id="${escapeHtml(mod.id)}" data-context-mod-title="${escapeHtml(mod.title)}">
   <main class="share-shell">
@@ -3290,7 +3767,7 @@ app.get('/share/:id', async (req, res) => {
     </article>
   </main>
   <script src="/share.js"></script>
-  <script src="/assistant.js"></script>
+  <script src="/assistant.js?v=20261223"></script>
 </body>
 </html>`);
   } catch {

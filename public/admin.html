@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=20261223" />
 </head>
 <body>
   <header id="admin-topbar" class="topbar" hidden>
@@ -247,6 +247,28 @@
         </div>
       </section>
     </div>
+
+    <!-- AI Assistant Provider Panel -->
+    <section class="panel ai-prov-panel" aria-label="AI assistant provider settings">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">AI Assistant Provider</h2>
+          <p class="panel-sub">Connect FreeLLMAPI or any OpenAI / Anthropic-compatible gateway for the Store &amp; Share AI Assistant.</p>
+        </div>
+        <div class="ai-prov-actions">
+          <button type="button" id="ai-prov-quick-test-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;" hidden>Test Connection</button>
+          <button type="button" id="ai-prov-open-btn" class="btn btn-primary" style="min-height:36px;padding:6px 14px;">Add Provider</button>
+        </div>
+      </div>
+
+      <div class="ai-prov-summary">
+        <div class="ai-prov-summary-meta">
+          <div id="ai-prov-summary-name" class="ai-prov-summary-name">No provider configured</div>
+          <div id="ai-prov-summary-detail" class="ai-prov-summary-detail mono">Click Add Provider to connect FreeLLMAPI, fetch models, and enable Store chat.</div>
+        </div>
+        <div id="ai-prov-summary-status" class="db-state is-warn" style="margin:0;">Status: Checking...</div>
+      </div>
+    </section>
 
     <!-- Uploaded Mods Management Table -->
     <section class="panel" aria-label="Uploaded mods table">
@@ -500,8 +522,133 @@
     </div>
   </div>
 
+  <!-- Add / Edit AI Provider Modal -->
+  <div id="ai-provider-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="ai-provider-modal-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="ai-provider-modal-title" class="panel-title">Add provider</h2>
+          <p class="mod-cell-file">Connect your FreeLLMAPI gateway domain and choose models for the Store AI Assistant.</p>
+        </div>
+        <button type="button" id="ai-prov-close-btn" class="btn btn-ghost" style="min-height:36px;padding:6px 12px;">Close</button>
+      </div>
+
+      <div id="ai-prov-banner" class="banner" role="alert"></div>
+
+      <form id="ai-prov-form" novalidate>
+        <div class="ai-prov-section">
+          <h3 class="ai-prov-section-title">Connection</h3>
+          <p class="ai-prov-section-sub">Where the Store AI Assistant sends its requests and how it authenticates. API keys stay strictly on the server.</p>
+
+          <div class="field">
+            <label class="field-label" for="ai-prov-name">Name</label>
+            <input id="ai-prov-name" class="input" type="text" maxlength="80" placeholder="Freellmapi" value="Freellmapi" required />
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="ai-prov-base-url">Base URL</label>
+            <input id="ai-prov-base-url" class="input mono" type="url" maxlength="400" placeholder="https://your-gateway.dpdns.org" required />
+            <span id="ai-prov-endpoint-hint" class="photo-hint mono">Calls &lt;base URL&gt;/v1/chat/completions</span>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="ai-prov-protocol">API Format</label>
+            <select id="ai-prov-protocol" class="select">
+              <option value="openai">OpenAI compatible (/v1/chat/completions)</option>
+              <option value="anthropic">Anthropic compatible (/v1/messages)</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="ai-prov-api-key">API key</label>
+            <input id="ai-prov-api-key" class="input mono" type="password" maxlength="512" autocomplete="off" placeholder="freellmapi-..." />
+            <span id="ai-prov-key-hint" class="photo-hint">Stored securely in Cloud MongoDB on the server — never exposed to visitors.</span>
+          </div>
+
+          <div class="field">
+            <span class="field-label">How the key is sent</span>
+            <div class="ai-auth-toggle" role="group" aria-label="Authentication header style">
+              <button type="button" id="ai-auth-bearer-btn" class="ai-auth-btn is-active" data-auth-mode="bearer">Bearer token</button>
+              <button type="button" id="ai-auth-xkey-btn" class="ai-auth-btn" data-auth-mode="x-api-key">x-api-key header</button>
+            </div>
+            <span id="ai-auth-hint" class="photo-hint mono">Authorization: Bearer &lt;key&gt; — used by FreeLLMAPI and most providers.</span>
+          </div>
+
+          <div class="ai-prov-test-row">
+            <button type="button" id="ai-prov-test-btn" class="btn btn-secondary" style="min-height:38px;padding:6px 14px;">Test connection</button>
+            <span id="ai-prov-test-status" class="ai-prov-test-status">Sends one short message to the active model below.</span>
+          </div>
+        </div>
+
+        <div class="ai-prov-section">
+          <h3 class="ai-prov-section-title">Models (<span id="ai-prov-models-count">0</span>)</h3>
+          <p class="ai-prov-section-sub">Fetch all available models from FreeLLMAPI or add a model ID manually, then pick which model is active for Store chat.</p>
+
+          <div class="field">
+            <label class="field-label" for="ai-prov-models-url">Models URL (optional)</label>
+            <input id="ai-prov-models-url" class="input mono" type="url" maxlength="400" placeholder="Leave blank to use <base URL>/v1/models" />
+          </div>
+
+          <div class="ai-prov-test-row" style="margin-top:6px;">
+            <button type="button" id="ai-prov-fetch-models-btn" class="btn btn-secondary" style="min-height:38px;padding:6px 14px;">Fetch the provider's list</button>
+            <span id="ai-prov-fetch-status" class="ai-prov-test-status"></span>
+          </div>
+
+          <div class="ai-manual-model-row">
+            <label class="sr-only" for="ai-prov-manual-model">Manual model ID</label>
+            <input id="ai-prov-manual-model" class="input mono" type="text" maxlength="140" placeholder="model id, e.g. auto or gemini-2.5-flash" />
+            <button type="button" id="ai-prov-add-model-btn" class="btn btn-secondary" style="min-height:40px;padding:6px 14px;">+ Add</button>
+          </div>
+
+          <div id="ai-prov-saved-models" class="ai-saved-models-list"></div>
+        </div>
+
+        <div class="modal-footer ai-prov-footer-split">
+          <button type="button" id="ai-prov-delete-btn" class="btn btn-danger" style="min-height:38px;padding:6px 12px;" hidden>Remove Provider</button>
+          <div style="display:flex;gap:8px;margin-left:auto;">
+            <button type="button" id="ai-prov-cancel-btn" class="btn btn-ghost">Cancel</button>
+            <button type="submit" id="ai-prov-save-btn" class="btn btn-primary">Save</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Searchable Provider Models Picker Modal -->
+  <div id="ai-models-modal" class="modal-backdrop" hidden>
+    <div class="modal-card ai-models-modal-card" role="dialog" aria-modal="true" aria-labelledby="ai-models-modal-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="ai-models-modal-title" class="panel-title">Provider models</h2>
+          <p id="ai-models-modal-sub" class="mod-cell-file mono"></p>
+        </div>
+        <button type="button" id="ai-models-close-btn" class="btn btn-ghost" style="min-height:36px;padding:6px 12px;">Close</button>
+      </div>
+
+      <div class="field" style="margin-bottom:6px;">
+        <label class="sr-only" for="ai-models-search">Search models</label>
+        <input id="ai-models-search" class="input" type="search" placeholder="Search models..." autocomplete="off" />
+      </div>
+
+      <div class="ai-models-toolbar">
+        <div class="ai-models-bulk-btns">
+          <button type="button" id="ai-models-select-all" class="ai-models-link-btn">Select all</button>
+          <button type="button" id="ai-models-select-none" class="ai-models-link-btn">None</button>
+        </div>
+        <span id="ai-models-selected-count" class="mod-cell-file mono tabular">0 selected</span>
+      </div>
+
+      <div id="ai-models-picker-list" class="ai-models-picker-list"></div>
+
+      <div class="modal-footer" style="margin-top:14px;">
+        <button type="button" id="ai-models-cancel-btn" class="btn btn-ghost">Cancel</button>
+        <button type="button" id="ai-models-apply-btn" class="btn btn-primary">Save Selection</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/cropper.js"></script>
-  <script src="/admin.js"></script>
+  <script src="/admin.js?v=20261223"></script>
 </body>
 </html>
