@@ -984,18 +984,25 @@ function broadcastToSet(clientSet, eventName, data) {
   }
 }
 
+function sumPreservedEngagementTotals(analytics) {
+  const src = analytics && typeof analytics === 'object' ? analytics : analyticsState;
+  let totalLoves = 0;
+  let totalDownloads = 0;
+  const lovesMap = src.loves && typeof src.loves === 'object' ? src.loves : {};
+  const dlsMap = src.downloads && typeof src.downloads === 'object' ? src.downloads : {};
+  for (const list of Object.values(lovesMap)) {
+    if (Array.isArray(list)) totalLoves += list.length;
+  }
+  for (const list of Object.values(dlsMap)) {
+    if (Array.isArray(list)) totalDownloads += list.length;
+  }
+  return { totalLoves, totalDownloads };
+}
+
 function computeKnownTotals() {
   const hidden = new Set(analyticsState.hiddenRemoteIds);
   const activeIds = new Set([...knownVisibleModIds]);
-  let totalLoves = 0;
-  let totalDownloads = 0;
-  for (const id of activeIds) {
-    if (hidden.has(id)) continue;
-    const loves = analyticsState.loves[id];
-    const dls = analyticsState.downloads[id];
-    if (Array.isArray(loves)) totalLoves += loves.length;
-    if (Array.isArray(dls)) totalDownloads += dls.length;
-  }
+  const { totalLoves, totalDownloads } = sumPreservedEngagementTotals(analyticsState);
   return {
     totalVisits: analyticsState.visits.length,
     totalMods: [...activeIds].filter((id) => !hidden.has(id)).length,
@@ -2503,6 +2510,7 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
         storage: 'DARKRED_DB_URL',
         loveCount: loveList.length,
         downloadCount: dlList.length,
+        downloadEnabled: overlay.downloadEnabled !== false,
         lovedByDevice: listMatchesDevice(loveList, deviceTokens, loveIndexes.get(modId)),
         downloadedByDevice: listMatchesDevice(dlList, deviceTokens, downloadIndexes.get(modId)),
         shareUrl: '/share/' + encodeURIComponent(modId),
@@ -2569,6 +2577,7 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
         storage: 'GOOGLE_DRIVE',
         loveCount: loveList.length,
         downloadCount: dlList.length,
+        downloadEnabled: rel.downloadEnabled !== false,
         lovedByDevice: listMatchesDevice(loveList, deviceTokens, loveIndexes.get(modId)),
         downloadedByDevice: listMatchesDevice(dlList, deviceTokens, downloadIndexes.get(modId)),
         shareUrl: '/share/' + encodeURIComponent(modId),
@@ -2595,12 +2604,7 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
 }
 
 function buildSummary(mods, analytics) {
-  let totalLoves = 0;
-  let totalDownloads = 0;
-  for (const mod of mods) {
-    totalLoves += Number(mod.loveCount) || 0;
-    totalDownloads += Number(mod.downloadCount) || 0;
-  }
+  const { totalLoves, totalDownloads } = sumPreservedEngagementTotals(analytics);
   return {
     totalVisits: analytics.visits.length,
     totalMods: mods.length,
@@ -2674,13 +2678,8 @@ app.get('/api/health', (_req, res) => {
 app.get('/api/store/mods', async (req, res) => {
   try {
     const deviceTokens = getDeviceTokens(req, res, true);
-    const { merged } = await getMergedMods(deviceTokens, false);
-    let totalLoves = 0;
-    let totalDownloads = 0;
-    for (const m of merged) {
-      totalLoves += Number(m.loveCount) || 0;
-      totalDownloads += Number(m.downloadCount) || 0;
-    }
+    const { merged, analytics } = await getMergedMods(deviceTokens, false);
+    const { totalLoves, totalDownloads } = sumPreservedEngagementTotals(analytics);
     res.setHeader('Cache-Control', 'private, max-age=15');
     return res.json({
       ok: true,
@@ -2824,6 +2823,9 @@ async function handleDownloadRequest(req, res) {
         : null;
 
     if (gdRel && typeof gdRel === 'object') {
+      if (gdRel.downloadEnabled === false) {
+        return res.status(403).send('Download is currently disabled for this release.');
+      }
       const attachments = Array.isArray(gdRel.attachments)
         ? gdRel.attachments.filter((a) => a && a.id && (a.driveFileId || a.remoteId))
         : [];
@@ -2877,6 +2879,9 @@ async function handleDownloadRequest(req, res) {
     }
 
     const overlay = analytics.remoteMeta[modId] || {};
+    if (overlay.downloadEnabled === false) {
+      return res.status(403).send('Download is currently disabled for this release.');
+    }
     const attachments = Array.isArray(overlay.attachments)
       ? overlay.attachments.filter((a) => a && a.id && (a.remoteId || a.driveFileId))
       : [];
@@ -2958,20 +2963,26 @@ app.get('/share/:id', async (req, res) => {
     const releaseFiles = Array.isArray(mod.files) && mod.files.length > 0
       ? mod.files
       : [{ id: 'primary', originalName: mod.originalName, label: '', sizeBytes: mod.sizeBytes, downloadUrl: mod.downloadUrl }];
+    const isDownloadEnabled = mod.downloadEnabled !== false;
     const isMultiFile = releaseFiles.length > 1;
     const filesHtml = isMultiFile
       ? `<div class="share-files-list" aria-label="Downloadable files">${releaseFiles.map((f, idx) => {
           const displayTitle = f.label ? f.label : f.originalName;
           const showSubName = Boolean(f.label && f.label !== f.originalName);
+          const actionHtml = isDownloadEnabled
+            ? `<a class="btn btn-primary share-file-dl" href="${escapeHtml(f.downloadUrl)}" data-mod-id="${escapeHtml(mod.id)}" data-share-dl-btn="true" download aria-label="Download file ${idx + 1}: ${escapeHtml(displayTitle)}">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>Download</span>
+            </a>`
+            : `<button class="btn btn-primary share-file-dl btn-dl-disabled" type="button" disabled aria-label="Download disabled for ${escapeHtml(displayTitle)}">
+              <span>Download Off</span>
+            </button>`;
           return `<div class="share-file-row">
             <div class="share-file-info">
               <div class="share-file-name">${escapeHtml(displayTitle)}</div>
               <div class="share-file-meta mono tabular">${showSubName ? `${escapeHtml(f.originalName)} · ` : ''}${escapeHtml(formatBytes(f.sizeBytes))}</div>
             </div>
-            <a class="btn btn-primary share-file-dl" href="${escapeHtml(f.downloadUrl)}" data-mod-id="${escapeHtml(mod.id)}" data-share-dl-btn="true" download aria-label="Download file ${idx + 1}: ${escapeHtml(displayTitle)}">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-              <span>Download</span>
-            </a>
+            ${actionHtml}
           </div>`;
         }).join('')}</div>`
       : '';
@@ -3024,11 +3035,16 @@ app.get('/share/:id', async (req, res) => {
             <svg width="16" height="16" viewBox="0 0 24 24" fill="${mod.lovedByDevice ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
             <span id="share-love-label">${loveLabel}</span>
           </button>
-          ${!isMultiFile ? `<a id="share-dl-btn" class="btn btn-primary" href="${escapeHtml(releaseFiles[0].downloadUrl)}" data-mod-id="${escapeHtml(mod.id)}" data-share-dl-btn="true" download>
+          ${!isMultiFile ? (isDownloadEnabled
+            ? `<a id="share-dl-btn" class="btn btn-primary" href="${escapeHtml(releaseFiles[0].downloadUrl)}" data-mod-id="${escapeHtml(mod.id)}" data-share-dl-btn="true" download>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
             <span>Download (${escapeHtml(formatBytes(releaseFiles[0].sizeBytes))})</span>
-          </a>` : ''}
+          </a>`
+            : `<button id="share-dl-btn" class="btn btn-primary btn-dl-disabled" type="button" disabled>
+            <span>Download Disabled</span>
+          </button>`) : ''}
         </div>
+        ${!isDownloadEnabled ? '<p class="share-paused-note">Downloads for this release are currently turned off.</p>' : ''}
         <p id="share-feedback" class="share-feedback" role="status" aria-live="polite"></p>
         <p class="share-note">Each device counts once for Love and once for Download. Repeat downloads remain available anytime.</p>
       </div>
@@ -3662,6 +3678,11 @@ app.put('/api/admin/mods/:id', requireAdmin, async (req, res) => {
       ? cleanFileLabel(labelMap.primary)
       : cleanFileLabel(existingRecord.primaryLabel);
 
+    const hasIncomingDlToggle = Object.prototype.hasOwnProperty.call(req.body || {}, 'downloadEnabled');
+    const nextDownloadEnabled = hasIncomingDlToggle
+      ? (req.body.downloadEnabled !== false && String(req.body.downloadEnabled).toLowerCase() !== 'false')
+      : existingRecord.downloadEnabled !== false;
+
     if (gdRel) {
       const hasIncomingExt = Object.prototype.hasOwnProperty.call(req.body || {}, 'externalDownloadUrl');
       const extCheck = hasIncomingExt
@@ -3679,6 +3700,7 @@ app.put('/api/admin/mods/:id', requireAdmin, async (req, res) => {
         owner: cleanOwner(req.body?.owner ?? gdRel.owner),
         videoUrl: videoCheck.url,
         externalDownloadUrl: extCheck.url,
+        downloadEnabled: nextDownloadEnabled,
         photoUrl: nextPhotoUrl,
         photoWidth: nextPhotoWidth,
         photoHeight: nextPhotoHeight,
@@ -3694,6 +3716,7 @@ app.put('/api/admin/mods/:id', requireAdmin, async (req, res) => {
         description: cleanDescription(req.body?.description ?? existingRecord.description),
         owner: cleanOwner(req.body?.owner ?? existingRecord.owner),
         videoUrl: videoCheck.url,
+        downloadEnabled: nextDownloadEnabled,
         photoUrl: nextPhotoUrl,
         photoWidth: nextPhotoWidth,
         photoHeight: nextPhotoHeight,
@@ -3723,12 +3746,71 @@ app.put('/api/admin/mods/:id', requireAdmin, async (req, res) => {
       id: modId,
       scope: gdRel ? 'google_drive' : 'cloud',
       category: nextRemoteCategory,
+      downloadEnabled: nextDownloadEnabled,
       photoUrl: cover.url,
       photoWidth: cover.width,
       photoHeight: cover.height,
     });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to update release.' });
+  }
+});
+
+app.patch('/api/admin/mods/:id/download-toggle', requireAdmin, async (req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const modId = String(req.params.id || '').trim();
+    if (!modId) return res.status(400).json({ ok: false, error: 'Invalid mod id.' });
+
+    const analytics = loadAnalytics();
+    const gdRel =
+      analytics.googleDriveReleases && typeof analytics.googleDriveReleases === 'object'
+        ? analytics.googleDriveReleases[modId]
+        : null;
+    const existingRecord = gdRel || analytics.remoteMeta[modId] || null;
+    if (!gdRel && !existingRecord && !knownVisibleModIds.has(modId)) {
+      return res.status(404).json({ ok: false, error: 'Release not found.' });
+    }
+
+    const currentEnabled = existingRecord ? existingRecord.downloadEnabled !== false : true;
+    const hasExplicit = Object.prototype.hasOwnProperty.call(req.body || {}, 'downloadEnabled');
+    const nextEnabled = hasExplicit
+      ? (req.body.downloadEnabled !== false && String(req.body.downloadEnabled).toLowerCase() !== 'false')
+      : !currentEnabled;
+
+    if (gdRel) {
+      analytics.googleDriveReleases[modId] = {
+        ...gdRel,
+        downloadEnabled: nextEnabled,
+      };
+    } else {
+      analytics.remoteMeta[modId] = {
+        ...(existingRecord || {}),
+        downloadEnabled: nextEnabled,
+      };
+    }
+
+    try {
+      await persistCloudStateNow();
+      if (gdRel) {
+        const gToken = getGoogleAccessTokenFromReq(req);
+        if (gToken) await saveGoogleDriveManifestStandalone(gToken);
+      }
+    } catch (err) {
+      return res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to update download button state.',
+      });
+    }
+
+    broadcastCatalogUpdate('edit', modId);
+    return res.json({
+      ok: true,
+      id: modId,
+      downloadEnabled: nextEnabled,
+    });
+  } catch {
+    return res.status(500).json({ ok: false, error: 'Failed to toggle download button.' });
   }
 });
 
@@ -3776,11 +3858,8 @@ app.delete('/api/admin/mods/:id', requireAdmin, async (req, res) => {
       if (gdRel) {
         delete analytics.googleDriveReleases[modId];
       }
-      delete analytics.loves[modId];
-      delete analytics.downloads[modId];
+      // Preserve analytics.loves[modId] and analytics.downloads[modId] permanently so store totals never decrease
       delete analytics.remoteMeta[modId];
-      loveIndexes.delete(modId);
-      downloadIndexes.delete(modId);
       knownVisibleModIds.delete(modId);
 
       try {
@@ -3796,10 +3875,14 @@ app.delete('/api/admin/mods/:id', requireAdmin, async (req, res) => {
       }
       broadcastCatalogUpdate('delete', modId);
     }
+    const preservedLoves = Array.isArray(analytics.loves[modId]) ? analytics.loves[modId].length : 0;
+    const preservedDownloads = Array.isArray(analytics.downloads[modId]) ? analytics.downloads[modId].length : 0;
     return res.json({
       ok: true,
       deletedId: modId,
       scope: gdRel ? 'google_drive_removed' : 'cloud_hidden',
+      preservedLoves,
+      preservedDownloads,
     });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to delete mod.' });

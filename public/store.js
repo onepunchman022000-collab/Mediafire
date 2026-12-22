@@ -426,20 +426,35 @@
         fInfo.appendChild(nameEl);
         fInfo.appendChild(subEl);
 
-        const fHref = isSafeRelativeOrHttp(f.downloadUrl) ? f.downloadUrl : '#';
-        const fDl = document.createElement('a');
-        fDl.className = 'btn btn-primary mod-file-dl';
-        fDl.href = fHref;
-        fDl.setAttribute('download', '');
-        fDl.setAttribute('aria-label', 'Download file ' + (idx + 1) + ': ' + displayTitle);
-        fDl.appendChild(downloadIcon());
-        const fDlText = document.createElement('span');
-        fDlText.textContent = 'Download';
-        fDl.appendChild(fDlText);
-        fDl.addEventListener('click', () => handleDownloadClick(mod.id));
+        const isDownloadEnabled = mod.downloadEnabled !== false;
+        let fActionEl;
+        if (isDownloadEnabled) {
+          const fHref = isSafeRelativeOrHttp(f.downloadUrl) ? f.downloadUrl : '#';
+          const fDl = document.createElement('a');
+          fDl.className = 'btn btn-primary mod-file-dl';
+          fDl.href = fHref;
+          fDl.setAttribute('download', '');
+          fDl.setAttribute('aria-label', 'Download file ' + (idx + 1) + ': ' + displayTitle);
+          fDl.appendChild(downloadIcon());
+          const fDlText = document.createElement('span');
+          fDlText.textContent = 'Download';
+          fDl.appendChild(fDlText);
+          fDl.addEventListener('click', () => handleDownloadClick(mod.id));
+          fActionEl = fDl;
+        } else {
+          const fDisabled = document.createElement('button');
+          fDisabled.type = 'button';
+          fDisabled.className = 'btn btn-primary mod-file-dl btn-dl-disabled';
+          fDisabled.disabled = true;
+          fDisabled.setAttribute('aria-label', 'Download disabled for ' + displayTitle);
+          const fDlText = document.createElement('span');
+          fDlText.textContent = 'Download Off';
+          fDisabled.appendChild(fDlText);
+          fActionEl = fDisabled;
+        }
 
         row.appendChild(fInfo);
-        row.appendChild(fDl);
+        row.appendChild(fActionEl);
         filesList.appendChild(row);
       });
 
@@ -465,18 +480,29 @@
     actions.appendChild(loveBtn);
 
     if (!isMultiFile) {
-      const lead = releaseFiles[0];
-      const dlHref = isSafeRelativeOrHttp(lead.downloadUrl) ? lead.downloadUrl : '#';
-      const dlLink = document.createElement('a');
-      dlLink.className = 'btn btn-primary';
-      dlLink.href = dlHref;
-      dlLink.setAttribute('download', '');
-      dlLink.appendChild(downloadIcon());
-      const dlText = document.createElement('span');
-      dlText.textContent = 'Download';
-      dlLink.appendChild(dlText);
-      dlLink.addEventListener('click', () => handleDownloadClick(mod.id));
-      actions.appendChild(dlLink);
+      if (mod.downloadEnabled !== false) {
+        const lead = releaseFiles[0];
+        const dlHref = isSafeRelativeOrHttp(lead.downloadUrl) ? lead.downloadUrl : '#';
+        const dlLink = document.createElement('a');
+        dlLink.className = 'btn btn-primary';
+        dlLink.href = dlHref;
+        dlLink.setAttribute('download', '');
+        dlLink.appendChild(downloadIcon());
+        const dlText = document.createElement('span');
+        dlText.textContent = 'Download';
+        dlLink.appendChild(dlText);
+        dlLink.addEventListener('click', () => handleDownloadClick(mod.id));
+        actions.appendChild(dlLink);
+      } else {
+        const dlDisabled = document.createElement('button');
+        dlDisabled.type = 'button';
+        dlDisabled.className = 'btn btn-primary btn-dl-disabled';
+        dlDisabled.disabled = true;
+        const dlText = document.createElement('span');
+        dlText.textContent = 'Download Off';
+        dlDisabled.appendChild(dlText);
+        actions.appendChild(dlDisabled);
+      }
     }
 
     const shareHref = isSafeRelativeOrHttp(mod.shareUrl) ? mod.shareUrl : '#';

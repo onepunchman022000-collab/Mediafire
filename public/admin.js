@@ -46,12 +46,16 @@
     photoWidth: 0,
     photoHeight: 0,
     removePhoto: false,
+    downloadEnabled: true,
     files: [],
     removedFileIds: [],
     pendingFiles: [],
     storage: 'GOOGLE_DRIVE',
     isSaving: false,
   };
+  let editGdItems = [];
+  let editGdPickerOpen = false;
+  let editGdLoading = false;
   let uploadCanceled = false;
   let isGoogleDriveConnected = false;
   let googleDriveInfo = null;
@@ -477,6 +481,15 @@
       copyBtn.addEventListener('click', () => copyShareUrl(m.shareUrl));
       actions.appendChild(copyBtn);
 
+      const dlEnabled = m.downloadEnabled !== false;
+      const dlToggleBtn = document.createElement('button');
+      dlToggleBtn.type = 'button';
+      dlToggleBtn.className = 'btn btn-ghost btn-dl-state ' + (dlEnabled ? 'is-on' : 'is-off');
+      dlToggleBtn.textContent = dlEnabled ? 'DL ON' : 'DL OFF';
+      dlToggleBtn.title = dlEnabled ? 'Click to turn Download button OFF' : 'Click to turn Download button ON';
+      dlToggleBtn.addEventListener('click', () => void toggleModDownload(m, dlToggleBtn));
+      actions.appendChild(dlToggleBtn);
+
       const editBtn = document.createElement('button');
       editBtn.type = 'button';
       editBtn.className = 'btn btn-secondary';
@@ -767,6 +780,38 @@
     }
   }
 
+  async function toggleModDownload(mod, btnEl) {
+    if (!mod || !mod.id) return;
+    const nextEnabled = mod.downloadEnabled === false;
+    if (btnEl) btnEl.disabled = true;
+    try {
+      const res = await fetch('/api/admin/mods/' + encodeURIComponent(mod.id) + '/download-toggle', {
+        method: 'PATCH',
+        credentials: 'same-origin',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ downloadEnabled: nextEnabled }),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        showToast(data.error || 'Could not update download button.', 'err');
+        return;
+      }
+      const saved = data.downloadEnabled !== false;
+      const idx = adminMods.findIndex((x) => x.id === mod.id);
+      if (idx !== -1) adminMods[idx] = { ...adminMods[idx], downloadEnabled: saved };
+      renderModsTable();
+      showToast(saved ? 'Download button turned ON.' : 'Download button turned OFF.', 'ok');
+    } catch {
+      showToast('Network error updating download button.', 'err');
+    } finally {
+      if (btnEl) btnEl.disabled = false;
+    }
+  }
+
   async function deleteMod(modId, deleteDriveFiles) {
     try {
       const qs = deleteDriveFiles ? '?deleteDriveFiles=true' : '';
@@ -785,7 +830,12 @@
         return;
       }
       pendingDeleteId = '';
-      showToast(deleteDriveFiles ? 'Release removed from Store & Google Drive.' : 'Release removed from store.', 'ok');
+      showToast(
+        deleteDriveFiles
+          ? 'Release removed from Store & Google Drive (Loves & Downloads saved).'
+          : 'Release removed from store (Loves & Downloads saved).',
+        'ok'
+      );
       await loadDashboardData();
     } catch {
       showToast('Network error while deleting.', 'err');
@@ -2082,7 +2132,7 @@
     const res = await openGdConfirmDialog({
       title: 'Delete Google Drive Release',
       description:
-        'Remove "' + (mod.title || mod.originalName) + '" (' + fCount + (fCount === 1 ? ' file' : ' files') + ') from the DarkRed Store?',
+        'Remove "' + (mod.title || mod.originalName) + '" (' + fCount + (fCount === 1 ? ' file' : ' files') + ') from the DarkRed Store? Total Loves and Downloads will remain permanently saved.',
       confirmText: 'Delete Release',
       showDriveCheckbox: true,
       driveCheckboxChecked: hasToken,
@@ -3018,6 +3068,7 @@
         if (totalActive <= 1) return;
         editState.removedFileIds.push(f.id);
         renderEditFilesList();
+        if (editGdPickerOpen) renderEditGdPickerList();
       });
 
       controls.appendChild(lblInput);
@@ -3078,6 +3129,214 @@
     }
   }
 
+  function syncEditDownloadToggleUi() {
+    const chk = document.getElementById('edit-download-enabled');
+    const lbl = document.getElementById('edit-download-state-lbl');
+    const hint = document.getElementById('edit-download-status');
+    const enabled = chk ? Boolean(chk.checked) : editState.downloadEnabled !== false;
+    editState.downloadEnabled = enabled;
+    if (lbl) lbl.textContent = enabled ? 'ON' : 'OFF';
+    if (hint) {
+      hint.textContent = enabled
+        ? 'ON — Users can download files'
+        : 'OFF — Download button is disabled on Store & Share';
+    }
+  }
+
+  function closeEditGdPicker() {
+    editGdPickerOpen = false;
+    const panel = document.getElementById('edit-gd-picker');
+    if (panel) panel.hidden = true;
+    const searchEl = document.getElementById('edit-gd-search');
+    if (searchEl) searchEl.value = '';
+  }
+
+  function getAttachedDriveIdsInEditState() {
+    const removedSet = new Set(editState.removedFileIds);
+    const ids = new Set();
+    for (const f of editState.files) {
+      if (removedSet.has(f.id)) continue;
+      if (f.driveFileId) ids.add(String(f.driveFileId));
+    }
+    return ids;
+  }
+
+  function renderEditGdPickerList() {
+    const listEl = document.getElementById('edit-gd-list');
+    const statusEl = document.getElementById('edit-gd-status');
+    const searchEl = document.getElementById('edit-gd-search');
+    if (!listEl) return;
+
+    const q = searchEl ? searchEl.value.trim().toLowerCase() : '';
+    const attachedIds = getAttachedDriveIdsInEditState();
+    const filtered = editGdItems.filter((item) => {
+      if (!q) return true;
+      return String(item.name || '').toLowerCase().includes(q) || String(item.driveFileId || '').toLowerCase().includes(q);
+    });
+
+    if (statusEl) {
+      statusEl.textContent = 'Google Drive Files (' + filtered.length + (editGdItems.length !== filtered.length ? '/' + editGdItems.length : '') + ')';
+    }
+
+    listEl.replaceChildren();
+    if (editGdLoading && editGdItems.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'edit-gd-empty';
+      empty.textContent = 'Loading Google Drive files...';
+      listEl.appendChild(empty);
+      return;
+    }
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'edit-gd-empty';
+      empty.textContent = editGdItems.length === 0
+        ? 'No Google Drive files synced yet. Tap Sync Live to load files from your Drive.'
+        : 'No Drive files match your search.';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    for (const item of filtered) {
+      const row = document.createElement('div');
+      row.className = 'edit-gd-row';
+
+      const meta = document.createElement('div');
+      meta.className = 'edit-gd-meta';
+      const nameEl = document.createElement('div');
+      nameEl.className = 'edit-gd-name mono';
+      nameEl.textContent = String(item.name || item.driveFileId || 'file');
+      nameEl.title = nameEl.textContent;
+      const subEl = document.createElement('div');
+      subEl.className = 'edit-gd-sub mono tabular';
+      subEl.textContent = formatBytes(Number(item.sizeBytes) || 0) + (item.isPublished ? ' · In Store' : ' · Unlisted');
+      meta.appendChild(nameEl);
+      meta.appendChild(subEl);
+
+      const isAttached = attachedIds.has(String(item.driveFileId || ''));
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = isAttached ? 'btn btn-ghost' : 'btn btn-secondary';
+      btn.style.minHeight = '32px';
+      btn.style.padding = '4px 10px';
+      btn.style.fontSize = '12px';
+      btn.style.flexShrink = '0';
+      btn.textContent = isAttached ? 'Attached' : '+ Attach';
+      btn.disabled = isAttached || editState.isSaving;
+      if (!isAttached) {
+        btn.addEventListener('click', () => void attachDriveFileToEditMod(item, btn));
+      }
+
+      row.appendChild(meta);
+      row.appendChild(btn);
+      listEl.appendChild(row);
+    }
+  }
+
+  async function loadEditGdPickerFiles({ userTriggered = false } = {}) {
+    const refreshBtn = document.getElementById('edit-gd-refresh-btn');
+    if (userTriggered && isGoogleDriveConnected && !googleDriveAccessToken && (gdGsiClient || gdFirebaseSdk)) {
+      const ok = await handleGoogleDriveSignIn({
+        forceAccountPicker: false,
+        skipReload: true,
+        quietSuccess: true,
+      });
+      if (!ok || !googleDriveAccessToken) {
+        setBanner('edit-banner', 'Authorize Google Drive to sync live files.', 'warn');
+        return;
+      }
+    }
+    editGdLoading = true;
+    if (refreshBtn) refreshBtn.disabled = true;
+    renderEditGdPickerList();
+    try {
+      const res = await fetch('/api/google-drive/files', {
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        if (data && data.needsGoogleReauth) {
+          googleDriveAccessToken = '';
+          renderGoogleDriveStatus(googleDriveInfo);
+          setBanner('edit-banner', data.error || 'Tap Sync Live to refresh Google Drive files.', 'warn');
+          return;
+        }
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      if (!res.ok || !data.ok) {
+        setBanner('edit-banner', data.error || 'Could not load Google Drive files.', 'err');
+        return;
+      }
+      editGdItems = Array.isArray(data.items) ? data.items : [];
+      if (data.syncedAt) gdLastSyncedAtIso = String(data.syncedAt);
+      if (refreshBtn) {
+        refreshBtn.textContent = (data.source === 'cache' || !googleDriveAccessToken) ? 'Sync Live' : 'Refresh';
+      }
+    } catch {
+      setBanner('edit-banner', 'Network error loading Google Drive files.', 'err');
+    } finally {
+      editGdLoading = false;
+      if (refreshBtn) refreshBtn.disabled = false;
+      renderEditGdPickerList();
+    }
+  }
+
+  async function attachDriveFileToEditMod(item, btnEl) {
+    if (!editState.modId || !item || !item.driveFileId || editState.isSaving) return;
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = 'Adding...';
+    }
+    try {
+      const attachRes = await fetch('/api/admin/mods/' + encodeURIComponent(editState.modId) + '/attachments', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          storage: 'GOOGLE_DRIVE',
+          remoteId: 'gd-' + String(item.driveFileId),
+          driveFileId: String(item.driveFileId),
+          md5: String(item.md5 || ''),
+          originalName: String(item.name || 'file.bin'),
+          label: '',
+          sizeBytes: Number(item.sizeBytes) || 0,
+          sha256: String(item.md5 || ''),
+          uploadedAt: String(item.modifiedTime || new Date().toISOString()),
+        }),
+      });
+      if (attachRes.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const data = await attachRes.json().catch(() => ({}));
+      if (!attachRes.ok || !data.ok || !data.attachment) {
+        setBanner('edit-banner', data.error || 'Could not attach Google Drive file.', 'err');
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.textContent = '+ Attach';
+        }
+        return;
+      }
+      editState.files.push({
+        id: String(data.attachment.id),
+        originalName: String(data.attachment.originalName || item.name || 'file.bin'),
+        label: String(data.attachment.label || ''),
+        sizeBytes: Number(data.attachment.sizeBytes) || Number(item.sizeBytes) || 0,
+        driveFileId: String(item.driveFileId),
+      });
+      renderEditFilesList();
+      renderEditGdPickerList();
+      showToast('Attached "' + (item.name || 'file') + '" from Google Drive!', 'ok');
+    } catch {
+      setBanner('edit-banner', 'Network error attaching Google Drive file.', 'err');
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = '+ Attach';
+      }
+    }
+  }
+
   function openEditModal(mod) {
     revokeUrlSafe(editState.previewUrl);
     const modFiles = Array.isArray(mod.files) && mod.files.length > 0
@@ -3086,12 +3345,14 @@
           originalName: String(f.originalName || mod.originalName || mod.id),
           label: String(f.label || ''),
           sizeBytes: Number(f.sizeBytes) || 0,
+          driveFileId: String(f.driveFileId || (f.id === 'primary' ? (mod.driveFileId || '') : '')),
         }))
       : [{
           id: 'primary',
           originalName: String(mod.originalName || mod.id),
           label: '',
           sizeBytes: Number(mod.sizeBytes) || 0,
+          driveFileId: String(mod.driveFileId || ''),
         }];
     editState = {
       modId: mod.id,
@@ -3104,6 +3365,7 @@
       photoWidth: 0,
       photoHeight: 0,
       removePhoto: false,
+      downloadEnabled: mod.downloadEnabled !== false,
       files: modFiles,
       removedFileIds: [],
       pendingFiles: [],
@@ -3121,9 +3383,13 @@
     document.getElementById('edit-description').value = mod.description || '';
     const extInput = document.getElementById('edit-external-url');
     if (extInput) extInput.value = mod.externalDownloadUrl || '';
+    const dlChk = document.getElementById('edit-download-enabled');
+    if (dlChk) dlChk.checked = editState.downloadEnabled !== false;
+    syncEditDownloadToggleUi();
     document.getElementById('edit-photo-input').value = '';
     const addFilesInput = document.getElementById('edit-add-files-input');
     if (addFilesInput) addFilesInput.value = '';
+    closeEditGdPicker();
     setBanner('edit-banner', '', '');
     setEditProgressUi(false, '', 0);
     updateEditPhotoPreview();
@@ -3146,12 +3412,14 @@
       photoWidth: 0,
       photoHeight: 0,
       removePhoto: false,
+      downloadEnabled: true,
       files: [],
       removedFileIds: [],
       pendingFiles: [],
       storage: 'GOOGLE_DRIVE',
       isSaving: false,
     };
+    closeEditGdPicker();
     const modal = document.getElementById('edit-modal');
     if (modal) modal.hidden = true;
     const input = document.getElementById('edit-photo-input');
@@ -3329,6 +3597,9 @@
         }
       }
 
+      const dlChk = document.getElementById('edit-download-enabled');
+      const downloadEnabled = dlChk ? Boolean(dlChk.checked) : editState.downloadEnabled !== false;
+
       const payload = {
         title,
         version,
@@ -3337,6 +3608,7 @@
         videoUrl,
         description,
         externalDownloadUrl,
+        downloadEnabled,
         removePhoto: Boolean(editState.removePhoto && !newPhotoUrl),
         photoUrl: newPhotoUrl || '',
         photoWidth: newPhotoUrl ? (Number(editState.photoWidth) || 0) : 0,
@@ -3377,6 +3649,7 @@
           videoUrl,
           description,
           externalDownloadUrl,
+          downloadEnabled: typeof data.downloadEnabled === 'boolean' ? data.downloadEnabled : downloadEnabled,
           photoUrl: typeof data.photoUrl === 'string' ? data.photoUrl : adminMods[localIdx].photoUrl,
           photoWidth: Number.isFinite(Number(data.photoWidth)) ? Number(data.photoWidth) : adminMods[localIdx].photoWidth,
           photoHeight: Number.isFinite(Number(data.photoHeight)) ? Number(data.photoHeight) : adminMods[localIdx].photoHeight,
@@ -3427,6 +3700,36 @@
   });
   document.getElementById('start-upload-btn').addEventListener('click', startStagedUpload);
   document.getElementById('cancel-upload-btn').addEventListener('click', cancelActiveUpload);
+
+  const editDlToggle = document.getElementById('edit-download-enabled');
+  if (editDlToggle) {
+    editDlToggle.addEventListener('change', syncEditDownloadToggleUi);
+  }
+  const editGdBtn = document.getElementById('edit-gd-files-btn');
+  if (editGdBtn) {
+    editGdBtn.addEventListener('click', () => {
+      if (editState.isSaving) return;
+      const panel = document.getElementById('edit-gd-picker');
+      if (!panel) return;
+      editGdPickerOpen = !editGdPickerOpen;
+      panel.hidden = !editGdPickerOpen;
+      if (editGdPickerOpen) {
+        void loadEditGdPickerFiles({ userTriggered: false });
+      }
+    });
+  }
+  const editGdRefreshBtn = document.getElementById('edit-gd-refresh-btn');
+  if (editGdRefreshBtn) {
+    editGdRefreshBtn.addEventListener('click', () => void loadEditGdPickerFiles({ userTriggered: true }));
+  }
+  const editGdCloseBtn = document.getElementById('edit-gd-close-btn');
+  if (editGdCloseBtn) {
+    editGdCloseBtn.addEventListener('click', closeEditGdPicker);
+  }
+  const editGdSearch = document.getElementById('edit-gd-search');
+  if (editGdSearch) {
+    editGdSearch.addEventListener('input', renderEditGdPickerList);
+  }
 
   document.getElementById('edit-add-files-btn').addEventListener('click', () => {
     if (editState.isSaving) return;

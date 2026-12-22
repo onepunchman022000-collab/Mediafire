@@ -342,14 +342,44 @@
           <span class="photo-hint">Skips Google Drive warning pages completely with 0 MB Render bandwidth. Leave blank to use Google Drive.</span>
         </div>
 
+        <div class="field">
+          <div class="dl-toggle-row">
+            <div class="dl-toggle-copy">
+              <span class="field-label" style="margin-bottom:2px;">Download Button</span>
+              <span id="edit-download-status" class="photo-hint">ON — Users can download files</span>
+            </div>
+            <label class="dl-switch" for="edit-download-enabled" aria-label="Toggle Download Button On or Off">
+              <input id="edit-download-enabled" type="checkbox" checked />
+              <span class="dl-switch-track">
+                <span class="dl-switch-thumb"></span>
+              </span>
+              <span id="edit-download-state-lbl" class="dl-switch-label mono">ON</span>
+            </label>
+          </div>
+        </div>
+
         <div class="field" id="edit-files-section">
-          <div class="edit-files-head">
+          <div class="edit-files-head" style="flex-wrap:wrap;gap:8px;">
             <span class="field-label" style="margin-bottom:0;">Attached Files (<span id="edit-files-count">0</span>)</span>
-            <div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <button type="button" id="edit-gd-files-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;">Google Drive Files</button>
               <input id="edit-add-files-input" type="file" multiple accept=".xapk,.apk,.zip,.lua,*/*" hidden />
               <button type="button" id="edit-add-files-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;">+ Add Files</button>
             </div>
           </div>
+
+          <div id="edit-gd-picker" class="edit-gd-picker" hidden>
+            <div class="edit-gd-head">
+              <span id="edit-gd-status" class="edit-gd-status mono">Google Drive Files</span>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <button type="button" id="edit-gd-refresh-btn" class="btn btn-ghost" style="min-height:30px;padding:4px 10px;font-size:12px;">Sync Live</button>
+                <button type="button" id="edit-gd-close-btn" class="btn btn-ghost" style="min-height:30px;padding:4px 10px;font-size:12px;">Hide</button>
+              </div>
+            </div>
+            <input id="edit-gd-search" class="input" type="search" placeholder="Search Google Drive files..." autocomplete="off" style="margin-bottom:8px;" />
+            <div id="edit-gd-list" class="edit-gd-list"></div>
+          </div>
+
           <div id="edit-files-list" class="attached-files-list"></div>
           <div id="edit-upload-progress" class="edit-upload-progress" hidden aria-live="polite">
             <div class="progress-top">
