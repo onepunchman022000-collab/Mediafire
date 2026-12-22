@@ -2691,28 +2691,94 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-function validateSafeProviderUrl(rawUrl) {
+function isPrivateOrLocalHostname(hostname) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === '::1' ||
+    host === '0.0.0.0' ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog'
+  ) {
+    return true;
+  }
+  const parts = host.split('.');
+  if (parts.length === 4 && parts.every((p) => /^\d+$/.test(p) && Number(p) >= 0 && Number(p) <= 255)) {
+    const a = Number(parts[0]);
+    const b = Number(parts[1]);
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  if (/^(fc|fd|fe80):/i.test(host) || host.startsWith('::ffff:127.') || host.startsWith('::ffff:10.') || host.startsWith('::ffff:192.168.') || host.startsWith('::ffff:169.254.')) {
+    return true;
+  }
+  return false;
+}
+
+function getRequestHostnames(req) {
+  const hosts = new Set();
+  if (req && req.headers) {
+    const candidates = [
+      req.headers['x-forwarded-host'],
+      req.headers.host,
+      process.env.RENDER_EXTERNAL_HOSTNAME,
+    ];
+    for (const raw of candidates) {
+      if (!raw) continue;
+      for (const item of String(raw).split(',')) {
+        const cleaned = item.trim().toLowerCase().replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+        if (cleaned) hosts.add(cleaned);
+      }
+    }
+  }
+  return hosts;
+}
+
+function checkProviderUrlSafety(rawUrl, req, fieldLabel = 'Base URL') {
   const input = String(rawUrl || '').trim();
-  if (!input) return null;
+  if (!input) {
+    return { ok: false, error: `Enter a valid http:// or https:// ${fieldLabel}.` };
+  }
   let parsed;
   try {
     parsed = new URL(input);
   } catch {
-    return null;
+    return { ok: false, error: `Enter a valid http:// or https:// ${fieldLabel}.` };
   }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
-  if (parsed.username || parsed.password) return null;
-  const host = String(parsed.hostname || '').toLowerCase();
-  if (!host) return null;
-  if (
-    host === '169.254.169.254' ||
-    host === 'metadata.google.internal' ||
-    host === 'metadata.goog' ||
-    host.startsWith('169.254.')
-  ) {
-    return null;
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { ok: false, error: `${fieldLabel} must start with http:// or https://.` };
   }
-  return parsed;
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: `${fieldLabel} must not contain embedded username or password credentials.` };
+  }
+  const host = String(parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) {
+    return { ok: false, error: `Enter a valid ${fieldLabel}.` };
+  }
+  const selfHosts = getRequestHostnames(req);
+  if (selfHosts.has(host)) {
+    return {
+      ok: false,
+      error: `Do not enter this Store website URL (${host}) as the ${fieldLabel}. Enter the public domain or tunnel URL where FreeLLMAPI is hosted (for example https://llm.yourdomain.dpdns.org).`,
+    };
+  }
+  if (isPrivateOrLocalHostname(host)) {
+    return {
+      ok: false,
+      error: `Local or private IP addresses (${host}) cannot be used as the ${fieldLabel}. Expose FreeLLMAPI on a public domain (for example via Cloudflare Tunnel) and enter that domain.`,
+    };
+  }
+  return { ok: true, parsed };
+}
+
+function validateSafeProviderUrl(rawUrl) {
+  const res = checkProviderUrlSafety(rawUrl, null, 'Base URL');
+  return res.ok ? res.parsed : null;
 }
 
 function normalizeProviderAuthHeader(val) {
@@ -2966,10 +3032,20 @@ function extractChatCompletionText(payload) {
   if (typeof payload.output_text === 'string' && payload.output_text.trim()) {
     return payload.output_text.trim();
   }
+  if (Array.isArray(payload.choices) && payload.choices[0] && typeof payload.choices[0].text === 'string' && payload.choices[0].text.trim()) {
+    return payload.choices[0].text.trim();
+  }
   return '';
 }
 
-function extractUpstreamErrorMessage(rawText, status) {
+function looksLikeHtmlPayload(rawText, contentType) {
+  const ct = String(contentType || '').toLowerCase();
+  if (ct.includes('text/html') || ct.includes('application/xhtml')) return true;
+  const head = String(rawText || '').trim().slice(0, 320).toLowerCase();
+  return head.startsWith('<!doctype') || head.startsWith('<html') || head.includes('<head>') || head.includes('cloudflare');
+}
+
+function extractUpstreamErrorMessage(rawText, status, contentType) {
   const txt = String(rawText || '').trim();
   if (txt) {
     try {
@@ -2982,10 +3058,41 @@ function extractUpstreamErrorMessage(rawText, status) {
       // Non-JSON error body
     }
   }
-  if (status === 401 || status === 403) return 'Provider rejected the API key (' + status + ').';
-  if (status === 404) return 'Provider endpoint not found (404). Check Base URL or protocol.';
-  if (status === 429) return 'Provider rate limit reached (429). Try again shortly.';
-  return 'Provider gateway returned an error (' + status + ').';
+  const isHtml = looksLikeHtmlPayload(txt, contentType);
+  if (isHtml) {
+    if (status === 403) return 'Gateway domain blocked the server request (HTTP 403 / Cloudflare protection).';
+    if (status === 404) return 'Endpoint returned an HTML 404 page. Make sure Base URL points to your FreeLLMAPI gateway (not the Store site).';
+    if (status >= 520 && status <= 530) return 'Cloudflare tunnel/origin is offline or unreachable (HTTP ' + status + '). Check that FreeLLMAPI is running.';
+    return 'Gateway returned an HTML page (HTTP ' + status + ') instead of JSON. Check your Base URL.';
+  }
+  if (status === 401 || status === 403) return 'Provider rejected the API key (HTTP ' + status + ').';
+  if (status === 404) return 'Provider endpoint not found (HTTP 404). Check Base URL or API Format.';
+  if (status === 429) return 'Provider rate limit reached (HTTP 429). Try again shortly.';
+  return 'Provider gateway returned an error (HTTP ' + status + ').';
+}
+
+function describeUpstreamFetchError(err, fallbackMsg) {
+  if (!err) return fallbackMsg;
+  const code = String(err.code || (err.cause && err.cause.code) || '').toUpperCase();
+  if (err.name === 'AbortError' || code === 'ABORT_ERR') {
+    return 'Request timed out waiting for the AI provider gateway.';
+  }
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+    return 'Gateway domain could not be resolved (DNS ' + code + '). Check your Base URL.';
+  }
+  if (code === 'ECONNREFUSED') {
+    return 'Connection refused by the AI gateway. Make sure FreeLLMAPI is running.';
+  }
+  if (code === 'ECONNRESET' || code === 'UND_ERR_SOCKET') {
+    return 'Connection closed unexpectedly by the AI gateway (' + code + ').';
+  }
+  if (code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'UND_ERR_HEADERS_TIMEOUT') {
+    return 'Timed out connecting to the AI gateway (' + code + ').';
+  }
+  if (code.includes('CERT') || code.includes('SSL') || code.includes('TLS')) {
+    return 'SSL/TLS error connecting to the AI gateway (' + code + ').';
+  }
+  return code ? `${fallbackMsg} (${code})` : fallbackMsg;
 }
 
 function extractProviderModelsList(payload) {
@@ -3043,12 +3150,13 @@ async function callAiProviderChat({ chatUrl, apiKey, authHeader, protocol, model
   }
 
   const latencyMs = Math.max(0, Date.now() - startedAt);
+  const contentType = upstreamRes.headers.get('content-type') || '';
   if (!upstreamRes.ok) {
     return {
       ok: false,
       status: upstreamRes.status,
       latencyMs,
-      error: extractUpstreamErrorMessage(rawText, upstreamRes.status),
+      error: extractUpstreamErrorMessage(rawText, upstreamRes.status, contentType),
     };
   }
 
@@ -3060,7 +3168,9 @@ async function callAiProviderChat({ chatUrl, apiKey, authHeader, protocol, model
       ok: false,
       status: 502,
       latencyMs,
-      error: 'Provider returned invalid JSON instead of a chat completion.',
+      error: looksLikeHtmlPayload(rawText, contentType)
+        ? 'Gateway returned an HTML webpage instead of API JSON. Make sure Base URL is your FreeLLMAPI gateway, not a website.'
+        : 'Provider returned invalid JSON instead of a chat completion.',
     };
   }
 
@@ -3211,13 +3321,10 @@ app.post('/api/chat', async (req, res) => {
       model: result.model,
     });
   } catch (err) {
-    const isAbort = err && (err.name === 'AbortError' || err.code === 'ABORT_ERR');
     return res.status(502).json({
       ok: false,
       code: 'GATEWAY_ERROR',
-      error: isAbort
-        ? 'The AI Assistant took too long to respond. Please try again.'
-        : 'Unable to reach the AI provider gateway right now.',
+      error: describeUpstreamFetchError(err, 'Unable to reach the AI provider gateway right now.'),
     });
   }
 });
@@ -3238,11 +3345,15 @@ app.put('/api/admin/ai-provider', requireAdmin, async (req, res) => {
     const name = sanitizeChatText(body.name || 'Freellmapi', 80) || 'Freellmapi';
     const baseUrl = String(body.baseUrl || '').trim().slice(0, 400);
     const modelsUrl = String(body.modelsUrl || '').trim().slice(0, 400);
-    if (!validateSafeProviderUrl(baseUrl)) {
-      return res.status(400).json({ ok: false, error: 'Enter a valid http:// or https:// Base URL.' });
+    const baseSafety = checkProviderUrlSafety(baseUrl, req, 'Base URL');
+    if (!baseSafety.ok) {
+      return res.status(400).json({ ok: false, error: baseSafety.error });
     }
-    if (modelsUrl && !validateSafeProviderUrl(modelsUrl)) {
-      return res.status(400).json({ ok: false, error: 'Enter a valid http:// or https:// Models URL.' });
+    if (modelsUrl) {
+      const modelsSafety = checkProviderUrlSafety(modelsUrl, req, 'Models URL');
+      if (!modelsSafety.ok) {
+        return res.status(400).json({ ok: false, error: modelsSafety.error });
+      }
     }
 
     const existing = aiProviderConfigState && typeof aiProviderConfigState === 'object' ? aiProviderConfigState : null;
@@ -3298,6 +3409,17 @@ app.post('/api/admin/ai-provider/models', requireAdmin, async (req, res) => {
     const existing = getEffectiveAiProviderConfig();
     const baseUrl = String(body.baseUrl || existing.baseUrl || '').trim();
     const modelsUrlRaw = String(body.modelsUrl || existing.modelsUrl || '').trim();
+    if (modelsUrlRaw) {
+      const modelsSafety = checkProviderUrlSafety(modelsUrlRaw, req, 'Models URL');
+      if (!modelsSafety.ok) {
+        return res.status(400).json({ ok: false, error: modelsSafety.error });
+      }
+    } else if (baseUrl) {
+      const baseSafety = checkProviderUrlSafety(baseUrl, req, 'Base URL');
+      if (!baseSafety.ok) {
+        return res.status(400).json({ ok: false, error: baseSafety.error });
+      }
+    }
     const resolvedModelsUrl = resolveProviderModelsUrl(baseUrl, modelsUrlRaw);
     if (!resolvedModelsUrl) {
       return res.status(400).json({ ok: false, error: 'Enter a valid Base URL or Models URL first.' });
@@ -3322,10 +3444,11 @@ app.post('/api/admin/ai-provider/models', requireAdmin, async (req, res) => {
       clearTimeout(timeoutId);
     }
 
+    const contentType = upstreamRes.headers.get('content-type') || '';
     if (!upstreamRes.ok) {
       return res.status(502).json({
         ok: false,
-        error: extractUpstreamErrorMessage(rawText, upstreamRes.status),
+        error: extractUpstreamErrorMessage(rawText, upstreamRes.status, contentType),
       });
     }
 
@@ -3333,7 +3456,12 @@ app.post('/api/admin/ai-provider/models', requireAdmin, async (req, res) => {
     try {
       payload = rawText ? JSON.parse(rawText) : null;
     } catch {
-      return res.status(502).json({ ok: false, error: 'Models URL did not return valid JSON.' });
+      return res.status(502).json({
+        ok: false,
+        error: looksLikeHtmlPayload(rawText, contentType)
+          ? 'Models URL returned an HTML webpage instead of JSON. Check that Base URL is your FreeLLMAPI gateway.'
+          : 'Models URL did not return valid JSON.',
+      });
     }
 
     const models = extractProviderModelsList(payload);
@@ -3344,12 +3472,9 @@ app.post('/api/admin/ai-provider/models', requireAdmin, async (req, res) => {
       models,
     });
   } catch (err) {
-    const isAbort = err && (err.name === 'AbortError' || err.code === 'ABORT_ERR');
     return res.status(502).json({
       ok: false,
-      error: isAbort
-        ? 'Timed out fetching the provider model list.'
-        : 'Unable to reach the Models URL from the server.',
+      error: describeUpstreamFetchError(err, 'Unable to reach the Models URL from the server.'),
     });
   }
 });
@@ -3360,6 +3485,10 @@ app.post('/api/admin/ai-provider/test', requireAdmin, async (req, res) => {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const existing = getEffectiveAiProviderConfig();
     const baseUrl = String(body.baseUrl || existing.baseUrl || '').trim();
+    const baseSafety = checkProviderUrlSafety(baseUrl, req, 'Base URL');
+    if (!baseSafety.ok) {
+      return res.status(400).json({ ok: false, error: baseSafety.error });
+    }
     const protocol = normalizeProviderProtocol(body.protocol || existing.protocol, baseUrl);
     const authHeader = normalizeProviderAuthHeader(body.authHeader || existing.authHeader);
     const apiKey = String(body.apiKey || '').trim() || existing.apiKey || '';
@@ -3381,7 +3510,7 @@ app.post('/api/admin/ai-provider/test', requireAdmin, async (req, res) => {
       model,
       systemPrompt: 'You are testing connectivity. Reply briefly with "OK".',
       messages: [{ role: 'user', content: 'Say OK.' }],
-      maxTokens: 64,
+      maxTokens: 256,
       timeoutMs: 20000,
     });
 
@@ -3400,10 +3529,9 @@ app.post('/api/admin/ai-provider/test', requireAdmin, async (req, res) => {
       reply: sanitizeChatText(result.reply, 120),
     });
   } catch (err) {
-    const isAbort = err && (err.name === 'AbortError' || err.code === 'ABORT_ERR');
     return res.status(502).json({
       ok: false,
-      error: isAbort ? 'Connection test timed out.' : 'Unable to reach the provider gateway.',
+      error: describeUpstreamFetchError(err, 'Unable to reach the provider gateway.'),
     });
   }
 });

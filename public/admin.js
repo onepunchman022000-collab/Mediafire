@@ -3720,9 +3720,64 @@
     const hint = document.getElementById('ai-prov-endpoint-hint');
     if (!hint) return;
     const isAnthropic = protoEl && protoEl.value === 'anthropic';
-    hint.textContent = isAnthropic
+    hint.textContent = (isAnthropic
       ? 'Calls <base URL>/v1/messages'
-      : 'Calls <base URL>/v1/chat/completions';
+      : 'Calls <base URL>/v1/chat/completions') + ' — enter your FreeLLMAPI gateway domain, not this Store URL.';
+  }
+
+  function validateClientProviderUrl(rawUrl, fieldLabel) {
+    const trimmed = String(rawUrl || '').trim();
+    if (!trimmed) return '';
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return 'Enter a valid http:// or https:// ' + fieldLabel + '.';
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return fieldLabel + ' must start with http:// or https://.';
+    }
+    const host = String(parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    const currentHost = String(window.location.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    if (currentHost && host === currentHost) {
+      return 'Do not enter this Store website URL (' + host + ') as the ' + fieldLabel + '. Enter the public domain or tunnel URL where FreeLLMAPI runs (for example https://llm.yourdomain.dpdns.org).';
+    }
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host.startsWith('192.168.') ||
+      host.startsWith('10.') ||
+      host.startsWith('169.254.')
+    ) {
+      return 'Local or private IP addresses (' + host + ') cannot be reached from the cloud server. Expose FreeLLMAPI on a public domain (for example via Cloudflare Tunnel) and enter that domain.';
+    }
+    return '';
+  }
+
+  async function readApiJsonOrError(res, fallbackMsg) {
+    const raw = await res.text().catch(() => '');
+    let data = null;
+    try {
+      data = raw ? JSON.parse(raw) : null;
+    } catch {
+      data = null;
+    }
+    if (data && typeof data === 'object') {
+      return { data, error: data.error || fallbackMsg };
+    }
+    if (res.status === 404) {
+      return { data: null, error: 'Backend API route not found (HTTP 404). Redeploy the latest server.js on Render.' };
+    }
+    if (res.status >= 500) {
+      return { data: null, error: 'Server/proxy returned HTTP ' + res.status + '. Check Render logs or try again.' };
+    }
+    const snippet = raw.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+    return {
+      data: null,
+      error: snippet ? ('HTTP ' + res.status + ': ' + snippet.slice(0, 140)) : (fallbackMsg + ' (HTTP ' + res.status + ')'),
+    };
   }
 
   function renderAiDraftModelsList() {
@@ -3963,6 +4018,17 @@
       setBanner('ai-prov-banner', 'Enter a Base URL or Models URL first.', 'err');
       return;
     }
+    const urlErr = modelsUrl
+      ? validateClientProviderUrl(modelsUrl, 'Models URL')
+      : validateClientProviderUrl(baseUrl, 'Base URL');
+    if (urlErr) {
+      setBanner('ai-prov-banner', urlErr, 'err');
+      if (statusEl) {
+        statusEl.textContent = urlErr;
+        statusEl.className = 'ai-prov-test-status is-err';
+      }
+      return;
+    }
 
     setBanner('ai-prov-banner', '', '');
     if (btn) btn.disabled = true;
@@ -3987,9 +4053,10 @@
         forceLockout('Your admin session expired.');
         return;
       }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.ok) {
-        const msg = data.error || 'Failed to fetch models list.';
+      const parsed = await readApiJsonOrError(res, 'Failed to fetch models list.');
+      const data = parsed.data;
+      if (!res.ok || !data || !data.ok) {
+        const msg = parsed.error || 'Failed to fetch models list.';
         if (statusEl) {
           statusEl.textContent = msg;
           statusEl.className = 'ai-prov-test-status is-err';
@@ -4004,10 +4071,12 @@
       }
       openAiModelsPickerModal(provName, data.modelsUrl || modelsUrl);
     } catch {
+      const msg = 'Network error reaching this server while fetching models.';
       if (statusEl) {
-        statusEl.textContent = 'Network error fetching models list.';
+        statusEl.textContent = msg;
         statusEl.className = 'ai-prov-test-status is-err';
       }
+      setBanner('ai-prov-banner', msg, 'err');
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -4022,6 +4091,20 @@
     const protocol = fromModal ? document.getElementById('ai-prov-protocol').value : aiProviderState.protocol;
     const authHeader = fromModal ? aiDraftAuthHeader : aiProviderState.authHeader;
     const model = overrideModelId || (fromModal ? aiDraftActiveModel : aiProviderState.activeModel) || 'auto';
+
+    if (fromModal) {
+      const urlErr = validateClientProviderUrl(baseUrl, 'Base URL');
+      if (urlErr) {
+        setBanner('ai-prov-banner', urlErr, 'err');
+        if (statusEl) {
+          statusEl.textContent = urlErr;
+          statusEl.className = 'ai-prov-test-status is-err';
+        }
+        showToast(urlErr, 'err');
+        return;
+      }
+      setBanner('ai-prov-banner', '', '');
+    }
 
     if (triggerBtn) triggerBtn.disabled = true;
     if (fromModal && statusEl) {
@@ -4045,13 +4128,15 @@
         forceLockout('Your admin session expired.');
         return;
       }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.ok) {
-        const msg = data.error || 'Connection test failed.';
+      const parsed = await readApiJsonOrError(res, 'Connection test failed.');
+      const data = parsed.data;
+      if (!res.ok || !data || !data.ok) {
+        const msg = parsed.error || 'Connection test failed.';
         if (fromModal && statusEl) {
           statusEl.textContent = msg;
           statusEl.className = 'ai-prov-test-status is-err';
         }
+        if (fromModal) setBanner('ai-prov-banner', msg, 'err');
         showToast(msg, 'err');
         return;
       }
@@ -4060,13 +4145,16 @@
         statusEl.textContent = okMsg;
         statusEl.className = 'ai-prov-test-status is-ok';
       }
+      if (fromModal) setBanner('ai-prov-banner', '', '');
       showToast('AI provider connected (' + data.latencyMs + ' ms)!', 'ok');
     } catch {
+      const msg = 'Network error reaching this server while testing provider.';
       if (fromModal && statusEl) {
-        statusEl.textContent = 'Network error testing provider.';
+        statusEl.textContent = msg;
         statusEl.className = 'ai-prov-test-status is-err';
       }
-      showToast('Network error testing provider.', 'err');
+      if (fromModal) setBanner('ai-prov-banner', msg, 'err');
+      showToast(msg, 'err');
     } finally {
       if (triggerBtn) triggerBtn.disabled = false;
     }
@@ -4083,6 +4171,11 @@
 
     if (!baseUrl) {
       setBanner('ai-prov-banner', 'Enter your FreeLLMAPI Base URL.', 'err');
+      return;
+    }
+    const urlErr = validateClientProviderUrl(baseUrl, 'Base URL') || validateClientProviderUrl(modelsUrl, 'Models URL');
+    if (urlErr) {
+      setBanner('ai-prov-banner', urlErr, 'err');
       return;
     }
 
@@ -4108,9 +4201,10 @@
         forceLockout('Your admin session expired.');
         return;
       }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.ok || !data.provider) {
-        setBanner('ai-prov-banner', data.error || 'Could not save AI provider settings.', 'err');
+      const parsed = await readApiJsonOrError(res, 'Could not save AI provider settings.');
+      const data = parsed.data;
+      if (!res.ok || !data || !data.ok || !data.provider) {
+        setBanner('ai-prov-banner', parsed.error || 'Could not save AI provider settings.', 'err');
         return;
       }
       aiProviderState = data.provider;
