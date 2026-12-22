@@ -3600,15 +3600,33 @@ app.get('/api/google-drive/files', requireAdmin, async (req, res) => {
         })
     );
 
+    const prevCache = sanitizeGoogleDriveVaultCache(analyticsState.googleDriveVaultCache);
+    const prevSig = prevCache
+      .map((f) => `${f.driveFileId}:${f.sizeBytes}:${f.mtime}:${f.shared ? 1 : 0}`)
+      .join('|');
+    const nextSig = sanitizedForCache
+      .map((f) => `${f.driveFileId}:${f.sizeBytes}:${f.mtime}:${f.shared ? 1 : 0}`)
+      .join('|');
+    const changed = prevSig !== nextSig;
+    const prevSyncMs = Date.parse(analyticsState.googleDriveVaultSyncedAt || '') || 0;
     const syncedAt = new Date().toISOString();
     analyticsState.googleDriveVaultCache = sanitizedForCache;
     analyticsState.googleDriveVaultSyncedAt = syncedAt;
-    await persistCloudStateNow().catch(() => {});
+    if (changed || Date.now() - prevSyncMs > 5 * 60 * 1000) {
+      await persistCloudStateNow().catch(() => {});
+    }
+    if (changed) {
+      broadcastToSet(adminSseClients, 'vault-sync', {
+        count: sanitizedForCache.length,
+        syncedAt,
+      });
+    }
 
     return res.json({
       ok: true,
       source: 'live',
       needsGoogleSync: false,
+      changed,
       syncedAt,
       folderName,
       items: enrichVaultCacheItems(sanitizedForCache),

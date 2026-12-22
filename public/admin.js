@@ -67,6 +67,22 @@
   let gdGsiPromiseReject = null;
   let gdPreloadPromise = null;
   let gdConfirmResolver = null;
+  const MF_GD_AUTO_SYNC_KEY = 'mf_gd_auto_sync';
+  const GD_AUTO_SYNC_INTERVAL_MS = 30 * 1000;
+  const GD_AUTO_SYNC_MIN_GAP_MS = 8 * 1000;
+  let gdAutoSyncEnabled = (() => {
+    try {
+      const v = window.localStorage.getItem(MF_GD_AUTO_SYNC_KEY);
+      return v === null ? true : v === '1';
+    } catch {
+      return true;
+    }
+  })();
+  let gdAutoSyncTimer = null;
+  let gdAutoSyncInFlight = false;
+  let gdLastAutoSyncAt = 0;
+  let gdLastSyncedAtIso = '';
+  let gdBrowseFileIds = new Set();
   const GOOGLE_DRIVE_CHUNK_SIZE = 8 * 1024 * 1024;
   const MAX_STAGED_FILES = 100;
   const MAX_COVER_BYTES = 8 * 1024 * 1024;
@@ -287,10 +303,19 @@
       if (isAdminUnlocked) void loadDashboardData();
     });
 
+    stream.addEventListener('vault-sync', () => {
+      if (isAdminUnlocked && isBrowseModalOpen()) {
+        void loadGoogleDriveBrowseFiles({ userTriggered: false, silent: true });
+      }
+    });
+
     stream.onopen = () => {
       if (adminStreamSawDisconnect) {
         adminStreamSawDisconnect = false;
-        if (isAdminUnlocked) void loadDashboardData();
+        if (isAdminUnlocked) {
+          void loadDashboardData();
+          void runGoogleDriveAutoSync('reconnect');
+        }
       }
     };
 
@@ -307,6 +332,7 @@
     document.getElementById('admin-email-label').textContent = email || '';
     setBanner('auth-banner', '', '');
     openAdminLiveStream();
+    startGoogleDriveAutoSync();
   }
 
   function forceLockout(message) {
@@ -316,11 +342,14 @@
       activeXhr = null;
       xhr.abort();
     }
+    stopGoogleDriveAutoSync();
     closeAdminLiveStream();
     isAdminUnlocked = false;
     isGoogleDriveConnected = false;
     googleDriveInfo = null;
     googleDriveAccessToken = '';
+    gdLastSyncedAtIso = '';
+    gdBrowseFileIds = new Set();
     activeGoogleDriveSessionId = '';
     isUploading = false;
     adminToken = '';
@@ -2275,8 +2304,13 @@
 
       hideGdDomainHelp();
       renderGoogleDriveStatus(connectData.googleDrive || googleDriveInfo);
+      if (gdAutoSyncEnabled) {
+        void runGoogleDriveAutoSync('signin', true);
+      } else {
+        updateAutoSyncStatusUi();
+      }
       if (!quietSuccess) {
-        setBanner('admin-banner', 'Connected to Google Drive! Files will stream directly into "' + folderName + '" in 8 MB chunks.', 'ok');
+        setBanner('admin-banner', 'Connected to Google Drive! Auto Sync Live is active and files stream into "' + folderName + '" in 8 MB chunks.', 'ok');
         showToast('Google Drive connected!', 'ok');
       }
       if (!skipReload) {
@@ -2317,6 +2351,9 @@
       }
       gdSignedInEmail = '';
       googleDriveAccessToken = '';
+      gdLastSyncedAtIso = '';
+      gdBrowseFileIds = new Set();
+      updateAutoSyncStatusUi();
       const res = await fetch('/api/google-drive/disconnect', {
         method: 'POST',
         credentials: 'same-origin',
@@ -2375,6 +2412,101 @@
     }
   }
 
+  function isBrowseModalOpen() {
+    const modal = document.getElementById('gd-browse-modal');
+    return Boolean(modal && !modal.hidden);
+  }
+
+  function writeAutoSyncPreference(enabled) {
+    gdAutoSyncEnabled = Boolean(enabled);
+    try {
+      window.localStorage.setItem(MF_GD_AUTO_SYNC_KEY, gdAutoSyncEnabled ? '1' : '0');
+    } catch {
+      // Ignore storage errors
+    }
+    updateAutoSyncStatusUi();
+  }
+
+  function updateAutoSyncStatusUi(overrideText) {
+    const toggle = document.getElementById('gd-autosync-toggle');
+    const statusEl = document.getElementById('gd-autosync-status');
+    if (toggle) toggle.checked = gdAutoSyncEnabled;
+    if (!statusEl) return;
+
+    if (overrideText) {
+      statusEl.textContent = overrideText;
+      statusEl.className = 'gd-autosync-status mono is-live';
+      return;
+    }
+
+    const timeLabel = formatSyncTimestamp(gdLastSyncedAtIso);
+    if (!gdAutoSyncEnabled) {
+      statusEl.textContent = 'Paused' + (timeLabel ? ' · Last ' + timeLabel : '');
+      statusEl.className = 'gd-autosync-status mono is-off';
+    } else if (googleDriveAccessToken) {
+      statusEl.textContent = 'Live · Auto every 30s' + (timeLabel ? ' · Synced ' + timeLabel : '');
+      statusEl.className = 'gd-autosync-status mono is-live';
+    } else {
+      statusEl.textContent = 'Waiting for 1-tap Sync Live' + (timeLabel ? ' · Saved ' + timeLabel : '');
+      statusEl.className = 'gd-autosync-status mono is-wait';
+    }
+  }
+
+  function stopGoogleDriveAutoSync() {
+    if (gdAutoSyncTimer) {
+      clearInterval(gdAutoSyncTimer);
+      gdAutoSyncTimer = null;
+    }
+  }
+
+  function startGoogleDriveAutoSync() {
+    stopGoogleDriveAutoSync();
+    updateAutoSyncStatusUi();
+    gdAutoSyncTimer = setInterval(() => {
+      if (!isAdminUnlocked || !isGoogleDriveConnected || !gdAutoSyncEnabled) return;
+      if (document.visibilityState !== 'visible' || isUploading) return;
+      if (!googleDriveAccessToken && !isBrowseModalOpen()) return;
+      void runGoogleDriveAutoSync('interval');
+    }, GD_AUTO_SYNC_INTERVAL_MS);
+  }
+
+  async function runGoogleDriveAutoSync(reason, bypassCooldown) {
+    if (!isAdminUnlocked || !isGoogleDriveConnected || !gdAutoSyncEnabled) return;
+    if (isUploading || gdAutoSyncInFlight) return;
+    const now = Date.now();
+    if (!bypassCooldown && now - gdLastAutoSyncAt < GD_AUTO_SYNC_MIN_GAP_MS) return;
+    if (!googleDriveAccessToken && !isBrowseModalOpen()) return;
+
+    gdLastAutoSyncAt = now;
+    if (isBrowseModalOpen()) {
+      await loadGoogleDriveBrowseFiles({ userTriggered: false, silent: true });
+      return;
+    }
+
+    gdAutoSyncInFlight = true;
+    try {
+      const res = await fetch('/api/google-drive/files', {
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      });
+      if (res.status === 401) return;
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) return;
+      if (data.syncedAt) gdLastSyncedAtIso = String(data.syncedAt);
+      if (data.source === 'live' && data.changed) {
+        const count = Array.isArray(data.items) ? data.items.length : 0;
+        if (reason !== 'signin') {
+          showToast('Auto Sync Live: updated ' + count + (count === 1 ? ' file' : ' files') + ' from Google Drive.', 'ok');
+        }
+      }
+      updateAutoSyncStatusUi();
+    } catch {
+      // Silent background sync ignores transient network blips
+    } finally {
+      gdAutoSyncInFlight = false;
+    }
+  }
+
   function closeGoogleDriveBrowseModal() {
     const modal = document.getElementById('gd-browse-modal');
     if (modal) modal.hidden = true;
@@ -2388,18 +2520,20 @@
     }
     const modal = document.getElementById('gd-browse-modal');
     if (modal) modal.hidden = false;
-    await loadGoogleDriveBrowseFiles({ userTriggered: false });
+    updateAutoSyncStatusUi();
+    await loadGoogleDriveBrowseFiles({ userTriggered: false, silent: false });
   }
 
   async function loadGoogleDriveBrowseFiles(opts) {
     const userTriggered = Boolean(opts && opts.userTriggered);
+    const silent = Boolean(opts && opts.silent);
     const folderEl = document.getElementById('gd-browse-folder');
     const listEl = document.getElementById('gd-browse-list');
     const refreshBtn = document.getElementById('gd-browse-refresh-btn');
     if (folderEl) {
       folderEl.textContent = (googleDriveInfo && googleDriveInfo.folderName) || 'DarkRedVault';
     }
-    if (refreshBtn) {
+    if (refreshBtn && !silent) {
       refreshBtn.disabled = true;
       refreshBtn.textContent = userTriggered && !googleDriveAccessToken ? 'Signing in...' : 'Syncing...';
     }
@@ -2419,13 +2553,18 @@
       }
     }
 
-    if (listEl && listEl.children.length === 0) {
+    if (listEl && listEl.children.length === 0 && !silent) {
       const loading = document.createElement('div');
       loading.style.padding = '20px';
       loading.style.color = 'var(--text-muted)';
       loading.style.textAlign = 'center';
       loading.textContent = 'Loading Google Drive vault...';
       listEl.replaceChildren(loading);
+    }
+
+    if (silent) {
+      gdAutoSyncInFlight = true;
+      if (googleDriveAccessToken) updateAutoSyncStatusUi('Syncing live...');
     }
 
     try {
@@ -2438,15 +2577,20 @@
         if (data && data.needsGoogleReauth) {
           googleDriveAccessToken = '';
           renderGoogleDriveStatus(googleDriveInfo);
-          setBanner('gd-browse-banner', data.error || 'Google Drive session expired. Tap Sync Live to refresh.', 'warn');
+          updateAutoSyncStatusUi();
+          if (!silent) {
+            setBanner('gd-browse-banner', data.error || 'Google Drive session expired. Tap Sync Live to refresh.', 'warn');
+          }
           return;
         }
         forceLockout('Your admin session expired.');
         return;
       }
       if (!res.ok || !data.ok) {
-        setBanner('gd-browse-banner', data.error || 'Could not load Google Drive vault.', 'err');
-        if (listEl) listEl.replaceChildren();
+        if (!silent) {
+          setBanner('gd-browse-banner', data.error || 'Could not load Google Drive vault.', 'err');
+          if (listEl) listEl.replaceChildren();
+        }
         return;
       }
 
@@ -2454,26 +2598,61 @@
         folderEl.textContent = String(data.folderName);
       }
 
+      if (data.syncedAt) {
+        gdLastSyncedAtIso = String(data.syncedAt);
+      }
+      gdLastAutoSyncAt = Date.now();
+
       const items = Array.isArray(data.items) ? data.items : [];
       const isCached = data.source === 'cache' || Boolean(data.needsGoogleSync);
-      if (refreshBtn) {
+      if (refreshBtn && !silent) {
+        refreshBtn.textContent = isCached || !googleDriveAccessToken ? 'Sync Live' : 'Refresh';
+      } else if (refreshBtn && refreshBtn.textContent !== 'Syncing...' && refreshBtn.textContent !== 'Signing in...') {
         refreshBtn.textContent = isCached || !googleDriveAccessToken ? 'Sync Live' : 'Refresh';
       }
 
+      const nextIds = new Set(items.map((it) => it && it.driveFileId).filter(Boolean));
+      let newlyAddedCount = 0;
+      if (gdBrowseFileIds.size > 0 && !userTriggered) {
+        for (const id of nextIds) {
+          if (!gdBrowseFileIds.has(id)) newlyAddedCount += 1;
+        }
+      }
+      gdBrowseFileIds = nextIds;
+
+      const currentBanner = document.getElementById('gd-browse-banner');
+      const hasPublishShareWarning =
+        currentBanner &&
+        currentBanner.classList.contains('is-warn') &&
+        currentBanner.textContent &&
+        currentBanner.textContent.includes('Anyone with the link');
+
       if (isCached) {
-        const syncedLabel = formatSyncTimestamp(data.syncedAt);
-        const noticeMsg = data.notice
-          ? String(data.notice)
-          : items.length > 0
-            ? 'Showing saved file list' + (syncedLabel ? ' (synced ' + syncedLabel + ')' : '') + '. Tap Sync Live to load new files uploaded in the Google Drive app.'
-            : 'No saved files yet. Tap Sync Live to load files from your Google Drive folder (including APKs uploaded directly in Google Drive).';
-        setBanner('gd-browse-banner', noticeMsg, 'warn');
+        if (!hasPublishShareWarning) {
+          const syncedLabel = formatSyncTimestamp(data.syncedAt);
+          const noticeMsg = data.notice
+            ? String(data.notice)
+            : items.length > 0
+              ? 'Showing saved file list' + (syncedLabel ? ' (synced ' + syncedLabel + ')' : '') + '. Tap Sync Live once to activate automatic live sync with Google Drive.'
+              : 'No saved files yet. Tap Sync Live once to load files from your Google Drive folder and turn on automatic live sync.';
+          setBanner('gd-browse-banner', noticeMsg, 'warn');
+        }
       } else if (userTriggered) {
         setBanner('gd-browse-banner', '', '');
         showToast('Synced ' + items.length + (items.length === 1 ? ' file' : ' files') + ' from Google Drive.', 'ok');
       } else {
-        setBanner('gd-browse-banner', '', '');
+        if (!hasPublishShareWarning) {
+          setBanner('gd-browse-banner', '', '');
+        }
+        if (silent && newlyAddedCount > 0) {
+          showToast(
+            'Auto Sync Live: found ' + newlyAddedCount + ' new ' + (newlyAddedCount === 1 ? 'file' : 'files') + ' in Google Drive.',
+            'ok'
+          );
+        }
       }
+
+      updateAutoSyncStatusUi();
 
       if (!listEl) return;
       listEl.replaceChildren();
@@ -2549,9 +2728,15 @@
         listEl.appendChild(row);
       }
     } catch {
-      setBanner('gd-browse-banner', 'Network error reading Google Drive vault.', 'err');
+      if (!silent) {
+        setBanner('gd-browse-banner', 'Network error reading Google Drive vault.', 'err');
+      }
     } finally {
-      if (refreshBtn) {
+      if (silent) {
+        gdAutoSyncInFlight = false;
+        updateAutoSyncStatusUi();
+      }
+      if (refreshBtn && !silent) {
         refreshBtn.disabled = false;
         if (refreshBtn.textContent === 'Syncing...' || refreshBtn.textContent === 'Signing in...') {
           refreshBtn.textContent = googleDriveAccessToken ? 'Refresh' : 'Sync Live';
@@ -2677,7 +2862,18 @@
   document.getElementById('gd-browse-btn').addEventListener('click', openGoogleDriveBrowseModal);
   document.getElementById('db-sync-btn').addEventListener('click', handleDbSync);
   document.getElementById('gd-browse-close-btn').addEventListener('click', closeGoogleDriveBrowseModal);
-  document.getElementById('gd-browse-refresh-btn').addEventListener('click', () => loadGoogleDriveBrowseFiles({ userTriggered: true }));
+  document.getElementById('gd-browse-refresh-btn').addEventListener('click', () => loadGoogleDriveBrowseFiles({ userTriggered: true, silent: false }));
+  const gdAutoSyncToggleEl = document.getElementById('gd-autosync-toggle');
+  if (gdAutoSyncToggleEl) {
+    gdAutoSyncToggleEl.checked = gdAutoSyncEnabled;
+    gdAutoSyncToggleEl.addEventListener('change', (e) => {
+      const enabled = Boolean(e.target && e.target.checked);
+      writeAutoSyncPreference(enabled);
+      if (enabled) {
+        void runGoogleDriveAutoSync('toggle', true);
+      }
+    });
+  }
   document.getElementById('gd-browse-modal').addEventListener('click', (e) => {
     if (e.target === e.currentTarget) closeGoogleDriveBrowseModal();
   });
@@ -3341,16 +3537,31 @@
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && isAdminUnlocked) {
       void loadDashboardData();
+      void runGoogleDriveAutoSync('visibility');
+    }
+  });
+
+  window.addEventListener('focus', () => {
+    if (isAdminUnlocked && document.visibilityState === 'visible') {
+      void runGoogleDriveAutoSync('focus');
+    }
+  });
+
+  window.addEventListener('online', () => {
+    if (isAdminUnlocked) {
+      void runGoogleDriveAutoSync('online', true);
     }
   });
 
   window.addEventListener('pageshow', (e) => {
     if (e.persisted && isAdminUnlocked) {
       void loadDashboardData();
+      void runGoogleDriveAutoSync('pageshow');
     }
   });
 
   window.addEventListener('pagehide', () => {
+    stopGoogleDriveAutoSync();
     closeAdminLiveStream();
   });
 
