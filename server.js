@@ -153,10 +153,14 @@ const dbStatusState = {
   lastError: '',
 };
 
-const GOOGLE_DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive.file'];
+const GOOGLE_DRIVE_SCOPES = [
+  'https://www.googleapis.com/auth/drive.file',
+  'https://www.googleapis.com/auth/drive.readonly',
+];
 const GOOGLE_DRIVE_CHUNK_SIZE = 8 * 1024 * 1024;
 const GOOGLE_DRIVE_DEFAULT_FOLDER = 'DarkRedVault';
 const GOOGLE_DRIVE_MANIFEST_NAME = '.darkred_vault_manifest.json';
+const MAX_GOOGLE_DRIVE_CACHE_ITEMS = 200;
 const ALLOWED_GOOGLE_DRIVE_HOSTS = new Set([
   'www.googleapis.com',
   'googleapis.com',
@@ -284,7 +288,107 @@ const analyticsState = {
   remoteMeta: {},
   hiddenRemoteIds: [],
   googleDriveReleases: {},
+  googleDriveVaultCache: [],
+  googleDriveVaultSyncedAt: '',
 };
+
+function sanitizeGoogleDriveWebViewLink(rawUrl, driveFileId) {
+  const safeId = isValidGoogleDriveFileId(driveFileId) ? String(driveFileId).trim() : '';
+  const fallback = safeId ? `https://drive.google.com/file/d/${encodeURIComponent(safeId)}/view` : '';
+  const raw = String(rawUrl || '').trim();
+  if (!raw) return fallback;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'drive.google.com') {
+      return parsed.toString().slice(0, 320);
+    }
+  } catch {
+    // Fall back to canonical Google Drive viewer URL
+  }
+  return fallback;
+}
+
+function sanitizeGoogleDriveVaultCache(items) {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set();
+  const clean = [];
+  for (const raw of items) {
+    if (!raw || typeof raw !== 'object') continue;
+    const driveFileId = String(raw.driveFileId || raw.id || '').trim();
+    if (!isValidGoogleDriveFileId(driveFileId) || seen.has(driveFileId)) continue;
+    const name = path.basename(String(raw.name || 'file.bin').trim() || 'file.bin').slice(0, 180);
+    if (!name || name === GOOGLE_DRIVE_MANIFEST_NAME) continue;
+    seen.add(driveFileId);
+    const sizeBytes = Number.isFinite(Number(raw.sizeBytes ?? raw.size))
+      ? Math.max(0, Math.floor(Number(raw.sizeBytes ?? raw.size)))
+      : 0;
+    const shared = typeof raw.shared === 'boolean' ? raw.shared : false;
+    const uploadedVia = raw.uploadedVia === 'app' || raw.uploadedVia === 'drive-app' ? raw.uploadedVia : '';
+    clean.push({
+      driveFileId,
+      name,
+      sizeBytes,
+      md5: String(raw.md5 || raw.md5Checksum || '').trim().slice(0, 64),
+      mtime: String(raw.mtime || raw.modifiedTime || '').trim().slice(0, 48),
+      mimeType: String(raw.mimeType || '').trim().slice(0, 120),
+      shared,
+      webViewLink: sanitizeGoogleDriveWebViewLink(raw.webViewLink, driveFileId),
+      uploadedVia,
+    });
+    if (clean.length >= MAX_GOOGLE_DRIVE_CACHE_ITEMS) break;
+  }
+  return clean;
+}
+
+function upsertGoogleDriveVaultCacheEntry(entry) {
+  if (!entry || !isValidGoogleDriveFileId(entry.driveFileId)) return;
+  const normalized = sanitizeGoogleDriveVaultCache([entry])[0];
+  if (!normalized) return;
+  const current = Array.isArray(analyticsState.googleDriveVaultCache)
+    ? analyticsState.googleDriveVaultCache
+    : [];
+  const filtered = current.filter((item) => item && item.driveFileId !== normalized.driveFileId);
+  analyticsState.googleDriveVaultCache = [normalized, ...filtered].slice(0, MAX_GOOGLE_DRIVE_CACHE_ITEMS);
+  if (!analyticsState.googleDriveVaultSyncedAt) {
+    analyticsState.googleDriveVaultSyncedAt = new Date().toISOString();
+  }
+}
+
+function removeGoogleDriveVaultCacheEntry(fileId) {
+  const cleanId = String(fileId || '').trim();
+  if (!cleanId) return;
+  const current = Array.isArray(analyticsState.googleDriveVaultCache)
+    ? analyticsState.googleDriveVaultCache
+    : [];
+  analyticsState.googleDriveVaultCache = current.filter((item) => item && item.driveFileId !== cleanId);
+}
+
+function collectPublishedDriveFileIds() {
+  const existingGd = analyticsState.googleDriveReleases || {};
+  const publishedIds = new Set();
+  for (const rel of Object.values(existingGd)) {
+    if (rel && rel.driveFileId) publishedIds.add(String(rel.driveFileId));
+    if (rel && Array.isArray(rel.attachments)) {
+      for (const att of rel.attachments) {
+        if (att && att.driveFileId) publishedIds.add(String(att.driveFileId));
+      }
+    }
+  }
+  return publishedIds;
+}
+
+function enrichVaultCacheItems(rawItems) {
+  const publishedIds = collectPublishedDriveFileIds();
+  return sanitizeGoogleDriveVaultCache(rawItems).map((item) => {
+    const published = publishedIds.has(item.driveFileId);
+    const uploadedVia = item.uploadedVia || (published ? 'app' : item.shared ? 'app' : 'drive-app');
+    return {
+      ...item,
+      published,
+      uploadedVia,
+    };
+  });
+}
 
 let claimedAdminState = null;
 let adminSessionsState = [];
@@ -362,6 +466,12 @@ function ensureLocalBackupLoaded() {
       !Array.isArray(stateDoc.googleDriveReleases)
     ) {
       analyticsState.googleDriveReleases = stateDoc.googleDriveReleases;
+    }
+    if (Array.isArray(stateDoc.googleDriveVaultCache)) {
+      analyticsState.googleDriveVaultCache = sanitizeGoogleDriveVaultCache(stateDoc.googleDriveVaultCache);
+    }
+    if (typeof stateDoc.googleDriveVaultSyncedAt === 'string') {
+      analyticsState.googleDriveVaultSyncedAt = stateDoc.googleDriveVaultSyncedAt.slice(0, 48);
     }
     rebuildAnalyticsIndexes();
   }
@@ -668,6 +778,27 @@ async function hydrateCloudState(force = false) {
             ...analyticsState.googleDriveReleases,
           };
         }
+        if (Array.isArray(stateDoc.googleDriveVaultCache)) {
+          const remoteCache = sanitizeGoogleDriveVaultCache(stateDoc.googleDriveVaultCache);
+          const remoteSyncedAt =
+            typeof stateDoc.googleDriveVaultSyncedAt === 'string'
+              ? stateDoc.googleDriveVaultSyncedAt.slice(0, 48)
+              : '';
+          const localCache = sanitizeGoogleDriveVaultCache(analyticsState.googleDriveVaultCache);
+          const localSyncedAt = analyticsState.googleDriveVaultSyncedAt || '';
+          const remoteTime = Date.parse(remoteSyncedAt) || 0;
+          const localTime = Date.parse(localSyncedAt) || 0;
+          if (remoteCache.length > 0 && (localCache.length === 0 || remoteTime >= localTime)) {
+            analyticsState.googleDriveVaultCache = remoteCache;
+            analyticsState.googleDriveVaultSyncedAt = remoteSyncedAt || localSyncedAt;
+          } else if (localCache.length > 0 && remoteCache.length > 0) {
+            const byId = new Map();
+            for (const it of remoteCache) byId.set(it.driveFileId, it);
+            for (const it of localCache) byId.set(it.driveFileId, it);
+            analyticsState.googleDriveVaultCache = Array.from(byId.values()).slice(0, MAX_GOOGLE_DRIVE_CACHE_ITEMS);
+            analyticsState.googleDriveVaultSyncedAt = localSyncedAt || remoteSyncedAt;
+          }
+        }
         rebuildAnalyticsIndexes();
       } else {
         stateNeedsSeed = true;
@@ -750,6 +881,8 @@ function buildCloudStateSnapshot() {
     remoteMeta: analyticsState.remoteMeta,
     hiddenRemoteIds: analyticsState.hiddenRemoteIds,
     googleDriveReleases: analyticsState.googleDriveReleases,
+    googleDriveVaultCache: sanitizeGoogleDriveVaultCache(analyticsState.googleDriveVaultCache),
+    googleDriveVaultSyncedAt: String(analyticsState.googleDriveVaultSyncedAt || '').slice(0, 48),
     updatedAt: new Date().toISOString(),
   };
 }
@@ -3416,58 +3549,69 @@ app.get('/api/google-drive/files', requireAdmin, async (req, res) => {
     if (!googleDriveConfigState || !googleDriveConfigState.folderId) {
       return res.status(503).json({ ok: false, error: 'Google Drive is not connected.' });
     }
+    const folderName = googleDriveConfigState.folderName || GOOGLE_DRIVE_DEFAULT_FOLDER;
     const accessToken = getGoogleAccessTokenFromReq(req);
-    if (!accessToken) {
-      return res.status(401).json({
-        ok: false,
-        needsGoogleReauth: true,
-        error: 'Google Drive session expired. Click Sign in with Google again.',
+    const sendCachedResponse = (notice) => {
+      const cachedItems = enrichVaultCacheItems(analyticsState.googleDriveVaultCache);
+      return res.json({
+        ok: true,
+        source: 'cache',
+        needsGoogleSync: true,
+        syncedAt: analyticsState.googleDriveVaultSyncedAt || '',
+        folderName,
+        notice: notice || '',
+        items: cachedItems,
       });
+    };
+
+    if (!accessToken) {
+      return sendCachedResponse('');
     }
+
     const q = `'${googleDriveConfigState.folderId}' in parents and mimeType!='application/vnd.google-apps.folder' and trashed=false`;
-    const listUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name,size,md5Checksum,modifiedTime)&orderBy=modifiedTime desc&pageSize=200`;
+    const listUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name,size,md5Checksum,modifiedTime,mimeType,shared,webViewLink)&orderBy=modifiedTime desc&pageSize=${MAX_GOOGLE_DRIVE_CACHE_ITEMS}`;
     const resp = await googleDriveFetchJson(listUrl, accessToken);
     if (resp.status === 401) {
-      return res.status(401).json({
-        ok: false,
-        needsGoogleReauth: true,
-        error: 'Google Drive session expired. Click Sign in with Google again.',
-      });
+      return sendCachedResponse('Google Drive access expired. Showing saved file list.');
     }
     if (!resp.ok) {
-      return res.status(502).json({
-        ok: false,
-        error: resp.json?.error?.message || 'Unable to list Google Drive vault folder.',
-      });
+      return sendCachedResponse(resp.json?.error?.message || 'Unable to reach Google Drive right now. Showing saved file list.');
     }
 
-    const existingGd = analyticsState.googleDriveReleases || {};
-    const publishedIds = new Set();
-    for (const rel of Object.values(existingGd)) {
-      if (rel && rel.driveFileId) publishedIds.add(String(rel.driveFileId));
-      if (rel && Array.isArray(rel.attachments)) {
-        for (const att of rel.attachments) {
-          if (att && att.driveFileId) publishedIds.add(String(att.driveFileId));
-        }
-      }
-    }
-
+    const publishedIds = collectPublishedDriveFileIds();
     const rawFiles = Array.isArray(resp.json?.files) ? resp.json.files : [];
-    const items = rawFiles
-      .filter((f) => f && f.id && f.name !== GOOGLE_DRIVE_MANIFEST_NAME)
-      .map((f) => ({
-        driveFileId: String(f.id),
-        name: String(f.name || 'file.bin'),
-        sizeBytes: Number(f.size) || 0,
-        md5: String(f.md5Checksum || ''),
-        mtime: String(f.modifiedTime || ''),
-        published: publishedIds.has(String(f.id)),
-      }));
+    const sanitizedForCache = sanitizeGoogleDriveVaultCache(
+      rawFiles
+        .filter((f) => f && f.id && f.name !== GOOGLE_DRIVE_MANIFEST_NAME)
+        .map((f) => {
+          const id = String(f.id);
+          const isPublished = publishedIds.has(id);
+          return {
+            driveFileId: id,
+            name: String(f.name || 'file.bin'),
+            sizeBytes: Number(f.size) || 0,
+            md5: String(f.md5Checksum || ''),
+            mtime: String(f.modifiedTime || ''),
+            mimeType: String(f.mimeType || ''),
+            shared: Boolean(f.shared),
+            webViewLink: String(f.webViewLink || ''),
+            uploadedVia: isPublished || Boolean(f.shared) ? 'app' : 'drive-app',
+          };
+        })
+    );
+
+    const syncedAt = new Date().toISOString();
+    analyticsState.googleDriveVaultCache = sanitizedForCache;
+    analyticsState.googleDriveVaultSyncedAt = syncedAt;
+    await persistCloudStateNow().catch(() => {});
 
     return res.json({
       ok: true,
-      folderName: googleDriveConfigState.folderName || GOOGLE_DRIVE_DEFAULT_FOLDER,
-      items,
+      source: 'live',
+      needsGoogleSync: false,
+      syncedAt,
+      folderName,
+      items: enrichVaultCacheItems(sanitizedForCache),
     });
   } catch (err) {
     return res.status(502).json({
@@ -3484,15 +3628,22 @@ app.post('/api/google-drive/import', requireAdmin, async (req, res) => {
       return res.status(503).json({ ok: false, error: 'Google Drive is not connected.' });
     }
     const driveFileId = String(req.body?.driveFileId || '').trim();
-    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(driveFileId)) {
+    if (!isValidGoogleDriveFileId(driveFileId)) {
       return res.status(400).json({ ok: false, error: 'Invalid Google Drive file ID.' });
     }
+    const cachedEntry = (Array.isArray(analyticsState.googleDriveVaultCache)
+      ? analyticsState.googleDriveVaultCache
+      : []
+    ).find((it) => it && it.driveFileId === driveFileId);
     const accessToken = getGoogleAccessTokenFromReq(req);
+    let sharedPublicly = Boolean(cachedEntry && cachedEntry.shared);
     if (accessToken) {
-      await grantGoogleDrivePublicRead(accessToken, driveFileId).catch(() => false);
+      const granted = await grantGoogleDrivePublicRead(accessToken, driveFileId).catch(() => false);
+      if (granted) sharedPublicly = true;
     }
     const originalName = path.basename(String(req.body?.originalName || 'file.bin').trim() || 'file.bin');
     const sizeBytes = Math.max(0, Number(req.body?.sizeBytes) || 0);
+    const md5 = String(req.body?.md5 || '').trim().slice(0, 128);
     const modId = 'gd-' + driveFileId;
 
     const analytics = loadAnalytics();
@@ -3506,7 +3657,7 @@ app.post('/api/google-drive/import', requireAdmin, async (req, res) => {
       driveFileId,
       originalName,
       sizeBytes,
-      md5: String(req.body?.md5 || '').trim().slice(0, 128),
+      md5,
       title: cleanDisplayTitle(req.body?.title, originalName),
       version: cleanVersion(req.body?.version),
       category,
@@ -3522,11 +3673,22 @@ app.post('/api/google-drive/import', requireAdmin, async (req, res) => {
       uploadedAt: new Date().toISOString(),
       storage: 'GOOGLE_DRIVE',
     };
+    upsertGoogleDriveVaultCacheEntry({
+      driveFileId,
+      name: originalName,
+      sizeBytes,
+      md5,
+      mtime: (cachedEntry && cachedEntry.mtime) || new Date().toISOString(),
+      mimeType: (cachedEntry && cachedEntry.mimeType) || '',
+      shared: sharedPublicly,
+      webViewLink: (cachedEntry && cachedEntry.webViewLink) || '',
+      uploadedVia: (cachedEntry && cachedEntry.uploadedVia) || (sharedPublicly ? 'app' : 'drive-app'),
+    });
     knownVisibleModIds.add(modId);
     await persistCloudStateNow();
     if (accessToken) await saveGoogleDriveManifestStandalone(accessToken);
     broadcastCatalogUpdate('upload', modId);
-    return res.status(201).json({ ok: true, id: modId });
+    return res.status(201).json({ ok: true, id: modId, sharedPublicly });
   } catch (err) {
     return res.status(500).json({
       ok: false,
@@ -3539,20 +3701,35 @@ app.delete('/api/google-drive/files/:fileId', requireAdmin, async (req, res) => 
   try {
     await hydrateCloudState(false);
     const fileId = String(req.params.fileId || '').trim();
+    if (!isValidGoogleDriveFileId(fileId)) {
+      return res.status(400).json({ ok: false, error: 'Invalid Google Drive file ID.' });
+    }
     const accessToken = getGoogleAccessTokenFromReq(req);
     if (!accessToken) {
       return res.status(401).json({
         ok: false,
         needsGoogleReauth: true,
-        error: 'Google Drive sign-in expired. Click Sign in with Google again.',
+        error: 'Tap Sync Live first to authorize deleting files from Google Drive.',
       });
     }
     await deleteGoogleDriveFile(accessToken, fileId);
+    removeGoogleDriveVaultCacheEntry(fileId);
+    await persistCloudStateNow().catch(() => {});
     return res.json({ ok: true, deletedFileId: fileId });
   } catch (err) {
-    return res.status(400).json({
+    const rawMsg = err instanceof Error ? err.message : 'Could not delete Google Drive file.';
+    const lower = rawMsg.toLowerCase();
+    const isPermissionError =
+      lower.includes('403') ||
+      lower.includes('insufficient') ||
+      lower.includes('permission') ||
+      lower.includes('app does not have permission') ||
+      lower.includes('forbidden');
+    return res.status(isPermissionError ? 403 : 400).json({
       ok: false,
-      error: err instanceof Error ? err.message : 'Could not delete Google Drive file.',
+      error: isPermissionError
+        ? 'This file was uploaded directly inside the Google Drive app. Delete it in Google Drive directly, or remove only the store listing.'
+        : rawMsg,
     });
   }
 });
@@ -3762,6 +3939,19 @@ app.put('/api/google-drive/upload/chunk/:sessionId', requireAdmin, async (req, r
               });
               return;
             }
+            const uploadedAt = new Date().toISOString();
+            upsertGoogleDriveVaultCacheEntry({
+              driveFileId,
+              name: session.safeName,
+              sizeBytes: Number(parsed.size) || session.sizeBytes,
+              md5: String(parsed.md5Checksum || ''),
+              mtime: uploadedAt,
+              mimeType: session.mimeType || '',
+              shared: true,
+              webViewLink: '',
+              uploadedVia: 'app',
+            });
+            scheduleAnalyticsSave();
             finish(201, {
               ok: true,
               complete: true,
@@ -3773,7 +3963,7 @@ app.put('/api/google-drive/upload/chunk/:sessionId', requireAdmin, async (req, r
                 sizeBytes: Number(parsed.size) || session.sizeBytes,
                 md5: String(parsed.md5Checksum || ''),
                 storage: 'GOOGLE_DRIVE',
-                uploadedAt: new Date().toISOString(),
+                uploadedAt,
               },
             });
             return;

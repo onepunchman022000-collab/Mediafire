@@ -2111,7 +2111,10 @@
 
       const scopes = Array.isArray(cfgData.scopes) && cfgData.scopes.length > 0
         ? cfgData.scopes
-        : ['https://www.googleapis.com/auth/drive.file'];
+        : [
+            'https://www.googleapis.com/auth/drive.file',
+            'https://www.googleapis.com/auth/drive.readonly',
+          ];
       const isRunAppHost = /\.run\.app$/i.test(window.location.hostname || '');
 
       // Use GIS token client only when GOOGLE_CLIENT_ID is explicitly set on a non-run.app host (or when Firebase config is absent)
@@ -2337,6 +2340,41 @@
     }
   }
 
+  function isSafeDriveViewUrl(rawUrl, driveFileId) {
+    const raw = String(rawUrl || '').trim();
+    if (raw) {
+      try {
+        const u = new URL(raw);
+        if (u.protocol === 'https:' && u.hostname.toLowerCase() === 'drive.google.com') {
+          return u.toString();
+        }
+      } catch {
+        // Fall through to canonical Drive viewer link
+      }
+    }
+    const cleanId = String(driveFileId || '').trim();
+    if (/^[a-zA-Z0-9_-]{4,128}$/.test(cleanId)) {
+      return 'https://drive.google.com/file/d/' + encodeURIComponent(cleanId) + '/view';
+    }
+    return '';
+  }
+
+  function formatSyncTimestamp(isoStr) {
+    if (!isoStr) return '';
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return '';
+    try {
+      return d.toLocaleString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+      });
+    } catch {
+      return '';
+    }
+  }
+
   function closeGoogleDriveBrowseModal() {
     const modal = document.getElementById('gd-browse-modal');
     if (modal) modal.hidden = true;
@@ -2348,32 +2386,40 @@
       setBanner('admin-banner', 'Sign in with Google first to browse your Google Drive vault.', 'warn');
       return;
     }
-    if (!googleDriveAccessToken) {
-      if (gdGsiClient || gdFirebaseSdk) {
-        const ok = await handleGoogleDriveSignIn({
-          forceAccountPicker: false,
-          skipReload: true,
-          quietSuccess: true,
-        });
-        if (!ok || !googleDriveAccessToken) return;
-      } else {
-        setBanner('admin-banner', 'Tap Continue on the right to refresh Google Drive access before browsing files.', 'warn');
-        return;
-      }
-    }
     const modal = document.getElementById('gd-browse-modal');
     if (modal) modal.hidden = false;
-    await loadGoogleDriveBrowseFiles();
+    await loadGoogleDriveBrowseFiles({ userTriggered: false });
   }
 
-  async function loadGoogleDriveBrowseFiles() {
+  async function loadGoogleDriveBrowseFiles(opts) {
+    const userTriggered = Boolean(opts && opts.userTriggered);
     const folderEl = document.getElementById('gd-browse-folder');
     const listEl = document.getElementById('gd-browse-list');
+    const refreshBtn = document.getElementById('gd-browse-refresh-btn');
     if (folderEl) {
       folderEl.textContent = (googleDriveInfo && googleDriveInfo.folderName) || 'DarkRedVault';
     }
-    setBanner('gd-browse-banner', '', '');
-    if (listEl) {
+    if (refreshBtn) {
+      refreshBtn.disabled = true;
+      refreshBtn.textContent = userTriggered && !googleDriveAccessToken ? 'Signing in...' : 'Syncing...';
+    }
+
+    if (userTriggered && !googleDriveAccessToken) {
+      const signedIn = await handleGoogleDriveSignIn({
+        forceAccountPicker: false,
+        skipReload: true,
+        quietSuccess: true,
+      });
+      if (!signedIn || !googleDriveAccessToken) {
+        setBanner(
+          'gd-browse-banner',
+          'Could not refresh live Google Drive access. Showing saved file list.',
+          'warn'
+        );
+      }
+    }
+
+    if (listEl && listEl.children.length === 0) {
       const loading = document.createElement('div');
       loading.style.padding = '20px';
       loading.style.color = 'var(--text-muted)';
@@ -2392,8 +2438,7 @@
         if (data && data.needsGoogleReauth) {
           googleDriveAccessToken = '';
           renderGoogleDriveStatus(googleDriveInfo);
-          setBanner('gd-browse-banner', data.error || 'Google Drive session expired. Close and tap Sign in with Google again.', 'warn');
-          if (listEl) listEl.replaceChildren();
+          setBanner('gd-browse-banner', data.error || 'Google Drive session expired. Tap Sync Live to refresh.', 'warn');
           return;
         }
         forceLockout('Your admin session expired.');
@@ -2405,7 +2450,31 @@
         return;
       }
 
+      if (folderEl && data.folderName) {
+        folderEl.textContent = String(data.folderName);
+      }
+
       const items = Array.isArray(data.items) ? data.items : [];
+      const isCached = data.source === 'cache' || Boolean(data.needsGoogleSync);
+      if (refreshBtn) {
+        refreshBtn.textContent = isCached || !googleDriveAccessToken ? 'Sync Live' : 'Refresh';
+      }
+
+      if (isCached) {
+        const syncedLabel = formatSyncTimestamp(data.syncedAt);
+        const noticeMsg = data.notice
+          ? String(data.notice)
+          : items.length > 0
+            ? 'Showing saved file list' + (syncedLabel ? ' (synced ' + syncedLabel + ')' : '') + '. Tap Sync Live to load new files uploaded in the Google Drive app.'
+            : 'No saved files yet. Tap Sync Live to load files from your Google Drive folder (including APKs uploaded directly in Google Drive).';
+        setBanner('gd-browse-banner', noticeMsg, 'warn');
+      } else if (userTriggered) {
+        setBanner('gd-browse-banner', '', '');
+        showToast('Synced ' + items.length + (items.length === 1 ? ' file' : ' files') + ' from Google Drive.', 'ok');
+      } else {
+        setBanner('gd-browse-banner', '', '');
+      }
+
       if (!listEl) return;
       listEl.replaceChildren();
 
@@ -2414,7 +2483,9 @@
         empty.style.padding = '24px';
         empty.style.color = 'var(--text-muted)';
         empty.style.textAlign = 'center';
-        empty.textContent = 'No uploaded files found in this Google Drive folder yet.';
+        empty.textContent = isCached
+          ? 'Tap Sync Live above to load your Google Drive vault files (including APKs uploaded directly in the Google Drive app).'
+          : 'No uploaded files found in this Google Drive folder yet.';
         listEl.appendChild(empty);
         return;
       }
@@ -2428,14 +2499,31 @@
         const nameEl = document.createElement('div');
         nameEl.className = 'tb-browse-name mono';
         nameEl.textContent = it.name;
+
+        const tags = [formatBytes(it.sizeBytes)];
+        if (it.published) tags.push('Published in Store');
+        if (it.uploadedVia === 'drive-app') tags.push('Direct Drive Upload');
+        if (it.shared === false) tags.push('Not Public');
+
         const subEl = document.createElement('div');
         subEl.className = 'tb-browse-meta mono tabular';
-        subEl.textContent = formatBytes(it.sizeBytes) + (it.published ? ' · Published in Store' : '');
+        subEl.textContent = tags.join(' · ');
         meta.appendChild(nameEl);
         meta.appendChild(subEl);
 
         const actions = document.createElement('div');
-        actions.className = 'row-actions';
+        actions.className = 'row-actions tb-browse-actions';
+
+        const viewUrl = isSafeDriveViewUrl(it.webViewLink, it.driveFileId);
+        if (viewUrl && isSafeHref(viewUrl)) {
+          const openLink = document.createElement('a');
+          openLink.href = viewUrl;
+          openLink.target = '_blank';
+          openLink.rel = 'noopener noreferrer';
+          openLink.className = 'btn btn-ghost gd-drive-link';
+          openLink.textContent = 'Open in Drive';
+          actions.appendChild(openLink);
+        }
 
         const pubBtn = document.createElement('button');
         pubBtn.type = 'button';
@@ -2462,7 +2550,13 @@
       }
     } catch {
       setBanner('gd-browse-banner', 'Network error reading Google Drive vault.', 'err');
-      if (listEl) listEl.replaceChildren();
+    } finally {
+      if (refreshBtn) {
+        refreshBtn.disabled = false;
+        if (refreshBtn.textContent === 'Syncing...' || refreshBtn.textContent === 'Signing in...') {
+          refreshBtn.textContent = googleDriveAccessToken ? 'Refresh' : 'Sync Live';
+        }
+      }
     }
   }
 
@@ -2500,6 +2594,13 @@
         btnEl.textContent = 'Published';
         btnEl.className = 'btn btn-ghost';
       }
+      if (data.sharedPublicly === false) {
+        setBanner(
+          'gd-browse-banner',
+          'Published "' + item.name + '" to Store! Because it was uploaded directly in Google Drive, tap Open in Drive and set access to "Anyone with the link" so visitors can download it.',
+          'warn'
+        );
+      }
       showToast('Published "' + item.name + '" to Store!', 'ok');
       await loadDashboardData();
     } catch {
@@ -2512,6 +2613,10 @@
   }
 
   async function deleteGoogleDriveFileFromBrowser(item, btnEl) {
+    if (!googleDriveAccessToken) {
+      setBanner('gd-browse-banner', 'Tap Sync Live first to authorize deleting files from Google Drive.', 'warn');
+      return;
+    }
     const confirmed = await openGdConfirmDialog({
       title: 'Delete File from Google Drive',
       description:
@@ -2533,7 +2638,7 @@
         if (data && data.needsGoogleReauth) {
           googleDriveAccessToken = '';
           renderGoogleDriveStatus(googleDriveInfo);
-          setBanner('gd-browse-banner', data.error || 'Google Drive session expired. Tap Sign in with Google again.', 'warn');
+          setBanner('gd-browse-banner', data.error || 'Tap Sync Live first to authorize deleting files from Google Drive.', 'warn');
           if (btnEl) btnEl.disabled = false;
           return;
         }
@@ -2546,7 +2651,7 @@
         return;
       }
       showToast('Deleted "' + item.name + '" from Google Drive.', 'ok');
-      await loadGoogleDriveBrowseFiles();
+      await loadGoogleDriveBrowseFiles({ userTriggered: false });
     } catch {
       setBanner('gd-browse-banner', 'Network error deleting Google Drive file.', 'err');
       if (btnEl) btnEl.disabled = false;
@@ -2572,7 +2677,7 @@
   document.getElementById('gd-browse-btn').addEventListener('click', openGoogleDriveBrowseModal);
   document.getElementById('db-sync-btn').addEventListener('click', handleDbSync);
   document.getElementById('gd-browse-close-btn').addEventListener('click', closeGoogleDriveBrowseModal);
-  document.getElementById('gd-browse-refresh-btn').addEventListener('click', loadGoogleDriveBrowseFiles);
+  document.getElementById('gd-browse-refresh-btn').addEventListener('click', () => loadGoogleDriveBrowseFiles({ userTriggered: true }));
   document.getElementById('gd-browse-modal').addEventListener('click', (e) => {
     if (e.target === e.currentTarget) closeGoogleDriveBrowseModal();
   });

@@ -2198,9 +2198,33 @@ button, input, select, textarea {
   margin-top: 2px;
 }
 
+.tb-browse-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.gd-drive-link {
+  min-height: 34px;
+  padding: 4px 10px;
+  font-size: 12px;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
 @media (max-width: 720px) {
   .tb-oauth-actions {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .tb-browse-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .tb-browse-actions {
+    width: 100%;
+    justify-content: flex-start;
   }
 }
 
