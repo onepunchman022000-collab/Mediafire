@@ -3876,14 +3876,14 @@
       ? 'Edit ' + (p.name || 'Provider')
       : 'Add provider';
     document.getElementById('ai-prov-name').value = p.name || 'Freellmapi';
-    document.getElementById('ai-prov-base-url').value = p.baseUrl || '';
-    document.getElementById('ai-prov-models-url').value = p.modelsUrl || '';
+    document.getElementById('ai-prov-base-url').value = p.baseUrl || 'http://localhost:3001';
+    document.getElementById('ai-prov-models-url').value = p.modelsUrl || p.resolvedModelsUrl || 'http://localhost:3001/v1/models';
     document.getElementById('ai-prov-protocol').value = p.protocol === 'anthropic' ? 'anthropic' : 'openai';
     const keyInput = document.getElementById('ai-prov-api-key');
     keyInput.value = '';
     keyInput.placeholder = p.hasApiKey
       ? 'Saved (' + (p.apiKeyPreview || '••••') + ') — leave blank to keep'
-      : 'freellmapi-...';
+      : 'Optional for localhost (or freellmapi-...)';
     document.getElementById('ai-prov-key-hint').textContent = p.hasApiKey
       ? 'A key is already saved on the server (' + (p.apiKeyPreview || '••••') + '). Enter a new one only to replace it.'
       : 'Stored securely in Cloud MongoDB on the server — never exposed to visitors.';

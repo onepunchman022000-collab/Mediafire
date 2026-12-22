@@ -40,8 +40,11 @@ let DARKRED_DB_URL = (process.env.DARKRED_DB_URL || '').trim();
 const MONGODB_URI = (process.env.MONGODB_URI || process.env.MONGO_URL || '').trim();
 const MONGODB_DB_NAME_ENV = (process.env.MONGODB_DB_NAME || process.env.MONGO_DB_NAME || '').trim();
 const FREELLMAPI_BASE_URL = (process.env.FREELLMAPI_BASE_URL || '').trim();
+const FREELLMAPI_MODELS_URL = (process.env.FREELLMAPI_MODELS_URL || '').trim();
 const FREELLMAPI_API_KEY = (process.env.FREELLMAPI_API_KEY || '').trim();
 const FREELLMAPI_MODEL = (process.env.FREELLMAPI_MODEL || 'auto').trim() || 'auto';
+const FREELLMAPI_PROTOCOL_RAW = (process.env.FREELLMAPI_PROTOCOL || 'openai').trim();
+const FREELLMAPI_AUTH_HEADER_RAW = (process.env.FREELLMAPI_AUTH_HEADER || 'bearer').trim();
 const CHAT_WINDOW_MS = 60 * 1000;
 const MAX_CHAT_REQUESTS_PER_WINDOW = 15;
 const MAX_CHAT_HISTORY_MESSAGES = 12;
@@ -2959,7 +2962,7 @@ function getEffectiveAiProviderConfig() {
       source: 'admin',
       name: sanitizeChatText(saved.name || 'Freellmapi', 80) || 'Freellmapi',
       baseUrl,
-      modelsUrl: String(saved.modelsUrl || '').trim(),
+      modelsUrl: String(saved.modelsUrl || '').trim() || FREELLMAPI_MODELS_URL,
       authHeader,
       protocol,
       apiKey,
@@ -2970,14 +2973,17 @@ function getEffectiveAiProviderConfig() {
       updatedAt: String(saved.updatedAt || ''),
     };
   }
-  const envChatUrl = resolveFreeLlmApiChatUrl(FREELLMAPI_BASE_URL, 'openai');
+  const envProtocol = normalizeProviderProtocol(FREELLMAPI_PROTOCOL_RAW, FREELLMAPI_BASE_URL);
+  const envAuthHeader = normalizeProviderAuthHeader(FREELLMAPI_AUTH_HEADER_RAW);
+  const envChatUrl = resolveFreeLlmApiChatUrl(FREELLMAPI_BASE_URL, envProtocol);
+  const envModelsUrl = FREELLMAPI_MODELS_URL || resolveProviderModelsUrl(FREELLMAPI_BASE_URL, '');
   return {
     source: envChatUrl ? 'env' : 'none',
-    name: envChatUrl ? 'FreeLLMAPI (Env)' : '',
+    name: envChatUrl ? 'Freellmapi (Env)' : '',
     baseUrl: FREELLMAPI_BASE_URL,
-    modelsUrl: '',
-    authHeader: 'bearer',
-    protocol: 'openai',
+    modelsUrl: envModelsUrl,
+    authHeader: envAuthHeader,
+    protocol: envProtocol,
     apiKey: FREELLMAPI_API_KEY,
     activeModel: FREELLMAPI_MODEL || 'auto',
     models: FREELLMAPI_MODEL ? [{ id: FREELLMAPI_MODEL, name: FREELLMAPI_MODEL, ownedBy: '', contextWindow: 0 }] : [],

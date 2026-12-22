@@ -30,9 +30,15 @@ services:
       - key: CLOUDFLARE_DOWNLOAD_WORKER_URL
         sync: false
       - key: FREELLMAPI_BASE_URL
-        sync: false
+        value: "http://localhost:3001"
+      - key: FREELLMAPI_MODELS_URL
+        value: "http://localhost:3001/v1/models"
       - key: FREELLMAPI_API_KEY
         sync: false
       - key: FREELLMAPI_MODEL
         value: "auto"
+      - key: FREELLMAPI_PROTOCOL
+        value: "openai"
+      - key: FREELLMAPI_AUTH_HEADER
+        value: "bearer"
 
