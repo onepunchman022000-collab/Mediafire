@@ -1580,6 +1580,18 @@ async function saveGoogleDriveManifestStandalone(accessToken) {
   }
 }
 
+function buildGoogleDriveDirectDownloadUrl(driveFileId) {
+  const cleanId = String(driveFileId || '').trim();
+  if (!isValidGoogleDriveFileId(cleanId)) return '';
+  return `https://drive.usercontent.google.com/download?id=${encodeURIComponent(cleanId)}&export=download&confirm=t`;
+}
+
+function buildGoogleDriveThumbnailUrl(driveFileId) {
+  const cleanId = String(driveFileId || '').trim();
+  if (!isValidGoogleDriveFileId(cleanId)) return '';
+  return `https://drive.google.com/thumbnail?id=${encodeURIComponent(cleanId)}&sz=w1200`;
+}
+
 async function streamGoogleDriveDownloadToClient(
   req,
   res,
@@ -2314,7 +2326,21 @@ app.get('/admin/', (_req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'admin.html'));
 });
 
-app.use(express.static(path.join(__dirname, 'public'), { extensions: ['html'] }));
+app.use(
+  express.static(path.join(__dirname, 'public'), {
+    extensions: ['html'],
+    setHeaders: (res, filePath) => {
+      const ext = path.extname(filePath).toLowerCase();
+      if (ext === '.html') {
+        res.setHeader('Cache-Control', 'no-cache');
+      } else if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.ico', '.woff2'].includes(ext)) {
+        res.setHeader('Cache-Control', 'public, max-age=604800');
+      } else if (ext === '.css' || ext === '.js') {
+        res.setHeader('Cache-Control', 'public, max-age=300');
+      }
+    },
+  })
+);
 
 app.get('/api/health', (_req, res) => {
   res.json({
@@ -2503,15 +2529,11 @@ async function handleDownloadRequest(req, res) {
       }
 
       if (chosenFile.storage === 'GOOGLE_DRIVE' || chosenFile.driveFileId) {
+        const directUrl = buildGoogleDriveDirectDownloadUrl(chosenFile.driveFileId);
+        if (!directUrl) return res.status(400).send('Invalid Google Drive file ID.');
         recordReleaseDownload(modId, deviceTokens);
-        await streamGoogleDriveDownloadToClient(
-          req,
-          res,
-          chosenFile.driveFileId,
-          chosenFile.originalName || 'download.bin',
-          { accessToken: getGoogleAccessTokenFromReq(req) }
-        );
-        return undefined;
+        res.setHeader('Cache-Control', 'no-store');
+        return res.redirect(302, directUrl);
       }
 
       const remoteRaw = await fetchRemoteObjects();
@@ -2548,15 +2570,11 @@ async function handleDownloadRequest(req, res) {
     }
 
     if (targetAtt && (targetAtt.storage === 'GOOGLE_DRIVE' || targetAtt.driveFileId)) {
+      const directUrl = buildGoogleDriveDirectDownloadUrl(targetAtt.driveFileId);
+      if (!directUrl) return res.status(400).send('Invalid Google Drive file ID.');
       recordReleaseDownload(modId, deviceTokens);
-      await streamGoogleDriveDownloadToClient(
-        req,
-        res,
-        targetAtt.driveFileId,
-        targetAtt.originalName || 'download.bin',
-        { accessToken: getGoogleAccessTokenFromReq(req) }
-      );
-      return undefined;
+      res.setHeader('Cache-Control', 'no-store');
+      return res.redirect(302, directUrl);
     }
 
     if (!targetRemoteId) {
@@ -3756,13 +3774,22 @@ app.get('/api/google-drive/cover/:fileId', async (req, res) => {
   try {
     await hydrateCloudState(false);
     const fileId = String(req.params.fileId || '').trim();
-    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(fileId) || !isAllowedGoogleDriveCoverId(fileId)) {
+    if (!isValidGoogleDriveFileId(fileId) || !isAllowedGoogleDriveCoverId(fileId)) {
       return res.status(404).send('Cover not found.');
     }
-    await streamGoogleDriveDownloadToClient(req, res, fileId, 'cover-' + fileId + '.jpg', {
-      inlineImage: true,
-    });
-    return undefined;
+    const wantsProxy = String(req.query.proxy || '') === '1';
+    if (wantsProxy && getValidSession(req)) {
+      await streamGoogleDriveDownloadToClient(req, res, fileId, 'cover-' + fileId + '.jpg', {
+        inlineImage: true,
+      });
+      return undefined;
+    }
+    const thumbnailUrl = buildGoogleDriveThumbnailUrl(fileId);
+    if (!thumbnailUrl) {
+      return res.status(404).send('Cover not found.');
+    }
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.redirect(302, thumbnailUrl);
   } catch {
     if (!res.headersSent) return res.status(404).send('Cover unavailable.');
     return undefined;

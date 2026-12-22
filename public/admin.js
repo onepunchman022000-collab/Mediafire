@@ -3468,9 +3468,13 @@
     const src = editState.originalPhotoFile || editState.photoFile || (!editState.removePhoto ? editState.existingPhotoUrl : '');
     if (!src || !window.DarkRedCropper) return;
     const isFile = src instanceof File;
+    let cropSource = src;
+    if (!isFile && typeof src === 'string' && src.startsWith('/api/google-drive/cover/') && !src.includes('proxy=1')) {
+      cropSource = src + (src.includes('?') ? '&' : '?') + 'proxy=1';
+    }
     setBanner('edit-banner', '', '');
     window.DarkRedCropper.open({
-      source: src,
+      source: cropSource,
       fileName: isFile ? src.name : 'cover.jpg',
       mime: isFile ? src.type : (/\.png(\?|$)/i.test(String(src)) ? 'image/png' : 'image/jpeg'),
       onApply: (result) => {
