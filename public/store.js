@@ -2,6 +2,7 @@
   const DEVICE_STORAGE_KEY = 'mf_client_device_id';
   const state = {
     mods: [],
+    storeDownloadsEnabled: true,
     filter: 'all',
     search: '',
     sort: 'newest',
@@ -426,7 +427,7 @@
         fInfo.appendChild(nameEl);
         fInfo.appendChild(subEl);
 
-        const isDownloadEnabled = mod.downloadEnabled !== false;
+        const isDownloadEnabled = state.storeDownloadsEnabled !== false && mod.effectiveDownloadEnabled !== false && mod.downloadEnabled !== false;
         let fActionEl;
         if (isDownloadEnabled) {
           const fHref = isSafeRelativeOrHttp(f.downloadUrl) ? f.downloadUrl : '#';
@@ -480,7 +481,7 @@
     actions.appendChild(loveBtn);
 
     if (!isMultiFile) {
-      if (mod.downloadEnabled !== false) {
+      if (state.storeDownloadsEnabled !== false && mod.effectiveDownloadEnabled !== false && mod.downloadEnabled !== false) {
         const lead = releaseFiles[0];
         const dlHref = isSafeRelativeOrHttp(lead.downloadUrl) ? lead.downloadUrl : '#';
         const dlLink = document.createElement('a');
@@ -679,6 +680,12 @@
       }
       if (data.siteName) {
         document.getElementById('footer-brand').textContent = data.siteName + ' Store';
+      }
+      state.storeDownloadsEnabled = data.storeDownloadsEnabled !== false;
+      const pausedBanner = document.getElementById('store-dl-paused-banner');
+      if (pausedBanner) {
+        pausedBanner.hidden = state.storeDownloadsEnabled;
+        pausedBanner.className = 'banner banner-warn store-dl-paused-banner' + (state.storeDownloadsEnabled ? '' : ' is-visible');
       }
       state.mods = Array.isArray(data.mods) ? data.mods : [];
       updateSummary();

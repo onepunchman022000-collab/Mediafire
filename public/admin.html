@@ -250,14 +250,29 @@
 
     <!-- Uploaded Mods Management Table -->
     <section class="panel" aria-label="Uploaded mods table">
-      <div class="panel-head">
+      <div class="panel-head" style="flex-wrap:wrap;gap:12px;">
         <div>
           <h2 class="panel-title">Uploaded Releases</h2>
-          <p class="panel-sub">Manage published store items, copy share links, or remove entries.</p>
+          <p class="panel-sub">Manage published store items, toggle downloads, copy share links, or remove entries.</p>
         </div>
-        <div class="search-wrap" style="max-width:300px;flex:1 1 220px;">
-          <label class="sr-only" for="admin-search">Filter uploaded releases</label>
-          <input id="admin-search" class="input" type="search" placeholder="Filter releases..." autocomplete="off" />
+        <div class="uploaded-head-controls">
+          <div class="store-dl-master-card">
+            <div class="store-dl-master-copy">
+              <span class="store-dl-master-title">Store Downloads</span>
+              <span id="store-dl-master-hint" class="store-dl-master-hint mono">All Enabled</span>
+            </div>
+            <label class="dl-switch" for="store-downloads-toggle" aria-label="Toggle downloads for the entire store">
+              <input id="store-downloads-toggle" type="checkbox" checked />
+              <span class="dl-switch-track">
+                <span class="dl-switch-thumb"></span>
+              </span>
+              <span id="store-dl-master-lbl" class="dl-switch-label mono">ON</span>
+            </label>
+          </div>
+          <div class="search-wrap" style="max-width:300px;flex:1 1 220px;">
+            <label class="sr-only" for="admin-search">Filter uploaded releases</label>
+            <input id="admin-search" class="input" type="search" placeholder="Filter releases..." autocomplete="off" />
+          </div>
         </div>
       </div>
 
@@ -370,13 +385,27 @@
 
           <div id="edit-gd-picker" class="edit-gd-picker" hidden>
             <div class="edit-gd-head">
-              <span id="edit-gd-status" class="edit-gd-status mono">Google Drive Files</span>
-              <div style="display:flex;align-items:center;gap:6px;">
-                <button type="button" id="edit-gd-refresh-btn" class="btn btn-ghost" style="min-height:30px;padding:4px 10px;font-size:12px;">Sync Live</button>
-                <button type="button" id="edit-gd-close-btn" class="btn btn-ghost" style="min-height:30px;padding:4px 10px;font-size:12px;">Hide</button>
+              <div>
+                <div class="edit-gd-title">Google Drive Vault</div>
+                <div id="edit-gd-folder" class="edit-gd-folder mono">DarkRedVault</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <button type="button" id="edit-gd-refresh-btn" class="btn btn-secondary" style="min-height:32px;padding:4px 10px;font-size:12px;">Sync Live</button>
+                <button type="button" id="edit-gd-close-btn" class="btn btn-ghost" style="min-height:32px;padding:4px 10px;font-size:12px;">Hide</button>
               </div>
             </div>
-            <input id="edit-gd-search" class="input" type="search" placeholder="Search Google Drive files..." autocomplete="off" style="margin-bottom:8px;" />
+            <div class="gd-autosync-bar" style="margin-bottom:8px;">
+              <label class="gd-autosync-toggle" for="edit-gd-autosync-toggle">
+                <input id="edit-gd-autosync-toggle" type="checkbox" checked />
+                <span>Auto Sync Live</span>
+              </label>
+              <span id="edit-gd-autosync-status" class="gd-autosync-status mono">Waiting for live sync...</span>
+            </div>
+            <div id="edit-gd-notice" class="banner banner-warn edit-gd-notice" role="status" hidden></div>
+            <div class="edit-gd-toolbar">
+              <input id="edit-gd-search" class="input" type="search" placeholder="Search Google Drive files..." autocomplete="off" />
+              <span id="edit-gd-status" class="edit-gd-status mono">0 files</span>
+            </div>
             <div id="edit-gd-list" class="edit-gd-list"></div>
           </div>
 

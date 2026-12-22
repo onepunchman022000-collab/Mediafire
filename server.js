@@ -290,6 +290,7 @@ const analyticsState = {
   googleDriveReleases: {},
   googleDriveVaultCache: [],
   googleDriveVaultSyncedAt: '',
+  storeDownloadsEnabled: true,
 };
 
 function sanitizeGoogleDriveWebViewLink(rawUrl, driveFileId) {
@@ -472,6 +473,9 @@ function ensureLocalBackupLoaded() {
     }
     if (typeof stateDoc.googleDriveVaultSyncedAt === 'string') {
       analyticsState.googleDriveVaultSyncedAt = stateDoc.googleDriveVaultSyncedAt.slice(0, 48);
+    }
+    if (typeof stateDoc.storeDownloadsEnabled === 'boolean') {
+      analyticsState.storeDownloadsEnabled = stateDoc.storeDownloadsEnabled;
     }
     rebuildAnalyticsIndexes();
   }
@@ -799,6 +803,9 @@ async function hydrateCloudState(force = false) {
             analyticsState.googleDriveVaultSyncedAt = localSyncedAt || remoteSyncedAt;
           }
         }
+        if (typeof stateDoc.storeDownloadsEnabled === 'boolean') {
+          analyticsState.storeDownloadsEnabled = stateDoc.storeDownloadsEnabled;
+        }
         rebuildAnalyticsIndexes();
       } else {
         stateNeedsSeed = true;
@@ -883,6 +890,7 @@ function buildCloudStateSnapshot() {
     googleDriveReleases: analyticsState.googleDriveReleases,
     googleDriveVaultCache: sanitizeGoogleDriveVaultCache(analyticsState.googleDriveVaultCache),
     googleDriveVaultSyncedAt: String(analyticsState.googleDriveVaultSyncedAt || '').slice(0, 48),
+    storeDownloadsEnabled: analyticsState.storeDownloadsEnabled !== false,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -2511,6 +2519,7 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
         loveCount: loveList.length,
         downloadCount: dlList.length,
         downloadEnabled: overlay.downloadEnabled !== false,
+        effectiveDownloadEnabled: analytics.storeDownloadsEnabled !== false && overlay.downloadEnabled !== false,
         lovedByDevice: listMatchesDevice(loveList, deviceTokens, loveIndexes.get(modId)),
         downloadedByDevice: listMatchesDevice(dlList, deviceTokens, downloadIndexes.get(modId)),
         shareUrl: '/share/' + encodeURIComponent(modId),
@@ -2578,6 +2587,7 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
         loveCount: loveList.length,
         downloadCount: dlList.length,
         downloadEnabled: rel.downloadEnabled !== false,
+        effectiveDownloadEnabled: analytics.storeDownloadsEnabled !== false && rel.downloadEnabled !== false,
         lovedByDevice: listMatchesDevice(loveList, deviceTokens, loveIndexes.get(modId)),
         downloadedByDevice: listMatchesDevice(dlList, deviceTokens, downloadIndexes.get(modId)),
         shareUrl: '/share/' + encodeURIComponent(modId),
@@ -2684,6 +2694,7 @@ app.get('/api/store/mods', async (req, res) => {
     return res.json({
       ok: true,
       siteName: SITE_NAME,
+      storeDownloadsEnabled: analytics.storeDownloadsEnabled !== false,
       mods: merged,
       summary: {
         totalMods: merged.length,
@@ -2811,6 +2822,10 @@ async function handleDownloadRequest(req, res) {
     if (!modId) return res.status(400).send('Invalid file id.');
     const deviceTokens = getDeviceTokens(req, res, true);
     const analytics = loadAnalytics();
+
+    if (analytics.storeDownloadsEnabled === false) {
+      return res.status(403).send('Downloads are temporarily paused for the entire store.');
+    }
 
     const hidden = new Set(analytics.hiddenRemoteIds);
     if (hidden.has(modId)) {
@@ -2963,7 +2978,8 @@ app.get('/share/:id', async (req, res) => {
     const releaseFiles = Array.isArray(mod.files) && mod.files.length > 0
       ? mod.files
       : [{ id: 'primary', originalName: mod.originalName, label: '', sizeBytes: mod.sizeBytes, downloadUrl: mod.downloadUrl }];
-    const isDownloadEnabled = mod.downloadEnabled !== false;
+    const isStoreDownloadsEnabled = analyticsState.storeDownloadsEnabled !== false;
+    const isDownloadEnabled = isStoreDownloadsEnabled && mod.downloadEnabled !== false;
     const isMultiFile = releaseFiles.length > 1;
     const filesHtml = isMultiFile
       ? `<div class="share-files-list" aria-label="Downloadable files">${releaseFiles.map((f, idx) => {
@@ -3044,7 +3060,7 @@ app.get('/share/:id', async (req, res) => {
             <span>Download Disabled</span>
           </button>`) : ''}
         </div>
-        ${!isDownloadEnabled ? '<p class="share-paused-note">Downloads for this release are currently turned off.</p>' : ''}
+        ${!isDownloadEnabled ? `<p class="share-paused-note">${!isStoreDownloadsEnabled ? 'Store downloads are temporarily paused by the owner.' : 'Downloads for this release are currently turned off.'}</p>` : ''}
         <p id="share-feedback" class="share-feedback" role="status" aria-live="polite"></p>
         <p class="share-note">Each device counts once for Love and once for Download. Repeat downloads remain available anytime.</p>
       </div>
@@ -3242,9 +3258,40 @@ app.get('/api/admin/stats', requireAdmin, async (_req, res) => {
       googleDrive: buildSafeGoogleDriveSummary(),
       database: buildSafeDatabaseSummary(),
       bandwidth: buildSafeBandwidthSummary(),
+      storeDownloadsEnabled: analytics.storeDownloadsEnabled !== false,
     });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to load admin statistics.' });
+  }
+});
+
+app.patch('/api/admin/store/download-toggle', requireAdmin, async (req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const analytics = loadAnalytics();
+    const currentEnabled = analytics.storeDownloadsEnabled !== false;
+    const hasExplicit = Object.prototype.hasOwnProperty.call(req.body || {}, 'storeDownloadsEnabled');
+    const nextEnabled = hasExplicit
+      ? (req.body.storeDownloadsEnabled !== false && String(req.body.storeDownloadsEnabled).toLowerCase() !== 'false')
+      : !currentEnabled;
+
+    analytics.storeDownloadsEnabled = nextEnabled;
+    try {
+      await persistCloudStateNow();
+    } catch (err) {
+      return res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to save global store download setting.',
+      });
+    }
+
+    broadcastCatalogUpdate('store-download-toggle', '');
+    return res.json({
+      ok: true,
+      storeDownloadsEnabled: nextEnabled,
+    });
+  } catch {
+    return res.status(500).json({ ok: false, error: 'Failed to toggle global store downloads.' });
   }
 });
 
@@ -3282,7 +3329,12 @@ app.get('/api/admin/events', requireAdmin, (req, res) => {
 app.get('/api/admin/mods', requireAdmin, async (_req, res) => {
   try {
     const { merged, analytics } = await getMergedMods(null, true);
-    return res.json({ ok: true, mods: merged, summary: buildSummary(merged, analytics) });
+    return res.json({
+      ok: true,
+      storeDownloadsEnabled: analytics.storeDownloadsEnabled !== false,
+      mods: merged,
+      summary: buildSummary(merged, analytics),
+    });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to load admin mods.' });
   }

@@ -54,8 +54,11 @@
     isSaving: false,
   };
   let editGdItems = [];
+  let editGdFolderName = 'DarkRedVault';
+  let editGdIsCached = true;
   let editGdPickerOpen = false;
   let editGdLoading = false;
+  let storeDownloadsEnabled = true;
   let uploadCanceled = false;
   let isGoogleDriveConnected = false;
   let googleDriveInfo = null;
@@ -482,13 +485,35 @@
       actions.appendChild(copyBtn);
 
       const dlEnabled = m.downloadEnabled !== false;
-      const dlToggleBtn = document.createElement('button');
-      dlToggleBtn.type = 'button';
-      dlToggleBtn.className = 'btn btn-ghost btn-dl-state ' + (dlEnabled ? 'is-on' : 'is-off');
-      dlToggleBtn.textContent = dlEnabled ? 'DL ON' : 'DL OFF';
-      dlToggleBtn.title = dlEnabled ? 'Click to turn Download button OFF' : 'Click to turn Download button ON';
-      dlToggleBtn.addEventListener('click', () => void toggleModDownload(m, dlToggleBtn));
-      actions.appendChild(dlToggleBtn);
+      const rowToggleLbl = document.createElement('label');
+      rowToggleLbl.className = 'row-dl-switch ' + (dlEnabled ? 'is-on' : 'is-off') + (storeDownloadsEnabled ? '' : ' is-global-off');
+      rowToggleLbl.title = !storeDownloadsEnabled
+        ? 'Store Downloads is OFF globally (click to save this release setting)'
+        : (dlEnabled ? 'Toggle Download OFF for this release' : 'Toggle Download ON for this release');
+
+      const rowToggleInput = document.createElement('input');
+      rowToggleInput.type = 'checkbox';
+      rowToggleInput.checked = dlEnabled;
+      rowToggleInput.setAttribute('role', 'switch');
+      rowToggleInput.setAttribute('aria-label', 'Toggle download for ' + (m.title || m.originalName || m.id));
+      rowToggleInput.addEventListener('change', () => {
+        void toggleModDownload(m, rowToggleInput, rowToggleLbl);
+      });
+
+      const trackSpan = document.createElement('span');
+      trackSpan.className = 'dl-switch-track';
+      const thumbSpan = document.createElement('span');
+      thumbSpan.className = 'dl-switch-thumb';
+      trackSpan.appendChild(thumbSpan);
+
+      const stateSpan = document.createElement('span');
+      stateSpan.className = 'dl-switch-label mono';
+      stateSpan.textContent = dlEnabled ? 'ON' : 'OFF';
+
+      rowToggleLbl.appendChild(rowToggleInput);
+      rowToggleLbl.appendChild(trackSpan);
+      rowToggleLbl.appendChild(stateSpan);
+      actions.appendChild(rowToggleLbl);
 
       const editBtn = document.createElement('button');
       editBtn.type = 'button';
@@ -766,12 +791,20 @@
         renderGoogleDriveStatus(statsData.googleDrive || null);
         renderDatabaseStatus(statsData.database || null);
         renderBandwidthStatus(statsData.bandwidth || null);
+        if (typeof statsData.storeDownloadsEnabled === 'boolean') {
+          storeDownloadsEnabled = statsData.storeDownloadsEnabled;
+          renderStoreDownloadsMasterUi();
+        }
         if (statsData.googleDrive && statsData.googleDrive.available) {
           void preloadGoogleSignInSdk().catch(() => {});
         }
       }
 
       if (modsRes.ok && modsData.ok) {
+        if (typeof modsData.storeDownloadsEnabled === 'boolean') {
+          storeDownloadsEnabled = modsData.storeDownloadsEnabled;
+          renderStoreDownloadsMasterUi();
+        }
         adminMods = Array.isArray(modsData.mods) ? modsData.mods : [];
         renderModsTable();
       }
@@ -780,10 +813,64 @@
     }
   }
 
-  async function toggleModDownload(mod, btnEl) {
+  function renderStoreDownloadsMasterUi() {
+    const chk = document.getElementById('store-downloads-toggle');
+    const lbl = document.getElementById('store-dl-master-lbl');
+    const hint = document.getElementById('store-dl-master-hint');
+    const enabled = storeDownloadsEnabled !== false;
+    if (chk) chk.checked = enabled;
+    if (lbl) lbl.textContent = enabled ? 'ON' : 'OFF';
+    if (hint) {
+      hint.textContent = enabled ? 'All Enabled' : 'Paused Globally';
+      hint.className = 'store-dl-master-hint mono' + (enabled ? '' : ' is-off');
+    }
+  }
+
+  async function toggleGlobalStoreDownloads(nextEnabled) {
+    const chk = document.getElementById('store-downloads-toggle');
+    const prev = storeDownloadsEnabled;
+    if (chk) chk.disabled = true;
+    try {
+      const res = await fetch('/api/admin/store/download-toggle', {
+        method: 'PATCH',
+        credentials: 'same-origin',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ storeDownloadsEnabled: Boolean(nextEnabled) }),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        storeDownloadsEnabled = prev;
+        renderStoreDownloadsMasterUi();
+        showToast(data.error || 'Could not update Store Downloads toggle.', 'err');
+        return;
+      }
+      storeDownloadsEnabled = data.storeDownloadsEnabled !== false;
+      renderStoreDownloadsMasterUi();
+      renderModsTable();
+      showToast(
+        storeDownloadsEnabled
+          ? 'Store Downloads turned ON globally.'
+          : 'Store Downloads turned OFF globally.',
+        'ok'
+      );
+    } catch {
+      storeDownloadsEnabled = prev;
+      renderStoreDownloadsMasterUi();
+      showToast('Network error updating Store Downloads toggle.', 'err');
+    } finally {
+      if (chk) chk.disabled = false;
+    }
+  }
+
+  async function toggleModDownload(mod, inputEl, labelEl) {
     if (!mod || !mod.id) return;
-    const nextEnabled = mod.downloadEnabled === false;
-    if (btnEl) btnEl.disabled = true;
+    const prevEnabled = mod.downloadEnabled !== false;
+    const nextEnabled = inputEl ? Boolean(inputEl.checked) : !prevEnabled;
+    if (inputEl) inputEl.disabled = true;
     try {
       const res = await fetch('/api/admin/mods/' + encodeURIComponent(mod.id) + '/download-toggle', {
         method: 'PATCH',
@@ -797,18 +884,25 @@
       }
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.ok) {
+        if (inputEl) inputEl.checked = prevEnabled;
         showToast(data.error || 'Could not update download button.', 'err');
         return;
       }
       const saved = data.downloadEnabled !== false;
       const idx = adminMods.findIndex((x) => x.id === mod.id);
       if (idx !== -1) adminMods[idx] = { ...adminMods[idx], downloadEnabled: saved };
+      if (labelEl) {
+        labelEl.className = 'row-dl-switch ' + (saved ? 'is-on' : 'is-off') + (storeDownloadsEnabled ? '' : ' is-global-off');
+        const txt = labelEl.querySelector('.dl-switch-label');
+        if (txt) txt.textContent = saved ? 'ON' : 'OFF';
+      }
       renderModsTable();
       showToast(saved ? 'Download button turned ON.' : 'Download button turned OFF.', 'ok');
     } catch {
+      if (inputEl) inputEl.checked = prevEnabled;
       showToast('Network error updating download button.', 'err');
     } finally {
-      if (btnEl) btnEl.disabled = false;
+      if (inputEl) inputEl.disabled = false;
     }
   }
 
@@ -2504,27 +2598,34 @@
   }
 
   function updateAutoSyncStatusUi(overrideText) {
-    const toggle = document.getElementById('gd-autosync-toggle');
-    const statusEl = document.getElementById('gd-autosync-status');
-    if (toggle) toggle.checked = gdAutoSyncEnabled;
-    if (!statusEl) return;
+    const togglePairs = [
+      [document.getElementById('gd-autosync-toggle'), document.getElementById('gd-autosync-status')],
+      [document.getElementById('edit-gd-autosync-toggle'), document.getElementById('edit-gd-autosync-status')],
+    ];
+    const timeLabel = formatSyncTimestamp(gdLastSyncedAtIso);
+    let text = '';
+    let cls = 'gd-autosync-status mono';
 
     if (overrideText) {
-      statusEl.textContent = overrideText;
-      statusEl.className = 'gd-autosync-status mono is-live';
-      return;
+      text = overrideText;
+      cls += ' is-live';
+    } else if (!gdAutoSyncEnabled) {
+      text = 'Paused' + (timeLabel ? ' · Last ' + timeLabel : '');
+      cls += ' is-off';
+    } else if (googleDriveAccessToken) {
+      text = 'Live · Auto every 30s' + (timeLabel ? ' · Synced ' + timeLabel : '');
+      cls += ' is-live';
+    } else {
+      text = 'Waiting for 1-tap Sync Live' + (timeLabel ? ' · Saved ' + timeLabel : '');
+      cls += ' is-wait';
     }
 
-    const timeLabel = formatSyncTimestamp(gdLastSyncedAtIso);
-    if (!gdAutoSyncEnabled) {
-      statusEl.textContent = 'Paused' + (timeLabel ? ' · Last ' + timeLabel : '');
-      statusEl.className = 'gd-autosync-status mono is-off';
-    } else if (googleDriveAccessToken) {
-      statusEl.textContent = 'Live · Auto every 30s' + (timeLabel ? ' · Synced ' + timeLabel : '');
-      statusEl.className = 'gd-autosync-status mono is-live';
-    } else {
-      statusEl.textContent = 'Waiting for 1-tap Sync Live' + (timeLabel ? ' · Saved ' + timeLabel : '');
-      statusEl.className = 'gd-autosync-status mono is-wait';
+    for (const [toggle, statusEl] of togglePairs) {
+      if (toggle) toggle.checked = gdAutoSyncEnabled;
+      if (statusEl) {
+        statusEl.textContent = text;
+        statusEl.className = cls;
+      }
     }
   }
 
@@ -2912,6 +3013,8 @@
         return;
       }
       showToast('Deleted "' + item.name + '" from Google Drive.', 'ok');
+      editGdItems = editGdItems.filter((x) => String(x.driveFileId || '') !== String(item.driveFileId || ''));
+      if (editGdPickerOpen) renderEditGdPickerList();
       await loadGoogleDriveBrowseFiles({ userTriggered: false });
     } catch {
       setBanner('gd-browse-banner', 'Network error deleting Google Drive file.', 'err');
@@ -3164,8 +3267,32 @@
   function renderEditGdPickerList() {
     const listEl = document.getElementById('edit-gd-list');
     const statusEl = document.getElementById('edit-gd-status');
+    const folderEl = document.getElementById('edit-gd-folder');
+    const noticeEl = document.getElementById('edit-gd-notice');
     const searchEl = document.getElementById('edit-gd-search');
     if (!listEl) return;
+
+    if (folderEl && editGdFolderName) {
+      folderEl.textContent = editGdFolderName;
+    }
+    updateAutoSyncStatusUi();
+
+    if (noticeEl) {
+      const showCachedNote = editGdIsCached || !googleDriveAccessToken;
+      if (showCachedNote && editGdItems.length > 0) {
+        const syncedLabel = formatSyncTimestamp(gdLastSyncedAtIso);
+        noticeEl.textContent =
+          'Showing saved file list' +
+          (syncedLabel ? ' (synced ' + syncedLabel + ')' : '') +
+          '. Tap Sync Live once to activate live sync and Drive delete.';
+        noticeEl.className = 'banner banner-warn edit-gd-notice is-visible';
+        noticeEl.hidden = false;
+      } else {
+        noticeEl.textContent = '';
+        noticeEl.className = 'banner banner-warn edit-gd-notice';
+        noticeEl.hidden = true;
+      }
+    }
 
     const q = searchEl ? searchEl.value.trim().toLowerCase() : '';
     const attachedIds = getAttachedDriveIdsInEditState();
@@ -3175,14 +3302,14 @@
     });
 
     if (statusEl) {
-      statusEl.textContent = 'Google Drive Files (' + filtered.length + (editGdItems.length !== filtered.length ? '/' + editGdItems.length : '') + ')';
+      statusEl.textContent = filtered.length + (editGdItems.length !== filtered.length ? '/' + editGdItems.length : '') + ' files';
     }
 
     listEl.replaceChildren();
     if (editGdLoading && editGdItems.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'edit-gd-empty';
-      empty.textContent = 'Loading Google Drive files...';
+      empty.textContent = 'Loading Google Drive Vault...';
       listEl.appendChild(empty);
       return;
     }
@@ -3198,7 +3325,7 @@
 
     for (const item of filtered) {
       const row = document.createElement('div');
-      row.className = 'edit-gd-row';
+      row.className = 'edit-gd-row is-vault-full';
 
       const meta = document.createElement('div');
       meta.className = 'edit-gd-meta';
@@ -3206,29 +3333,112 @@
       nameEl.className = 'edit-gd-name mono';
       nameEl.textContent = String(item.name || item.driveFileId || 'file');
       nameEl.title = nameEl.textContent;
+
+      const isAttached = attachedIds.has(String(item.driveFileId || ''));
+      const subParts = [formatBytes(Number(item.sizeBytes) || 0)];
+      if (isAttached) {
+        subParts.push('Attached to this release');
+      } else if (item.isPublished) {
+        subParts.push('Published in Store');
+      } else {
+        subParts.push('Direct Drive Upload · Not Public');
+      }
       const subEl = document.createElement('div');
       subEl.className = 'edit-gd-sub mono tabular';
-      subEl.textContent = formatBytes(Number(item.sizeBytes) || 0) + (item.isPublished ? ' · In Store' : ' · Unlisted');
+      subEl.textContent = subParts.join(' · ');
+
       meta.appendChild(nameEl);
       meta.appendChild(subEl);
 
-      const isAttached = attachedIds.has(String(item.driveFileId || ''));
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = isAttached ? 'btn btn-ghost' : 'btn btn-secondary';
-      btn.style.minHeight = '32px';
-      btn.style.padding = '4px 10px';
-      btn.style.fontSize = '12px';
-      btn.style.flexShrink = '0';
-      btn.textContent = isAttached ? 'Attached' : '+ Attach';
-      btn.disabled = isAttached || editState.isSaving;
-      if (!isAttached) {
-        btn.addEventListener('click', () => void attachDriveFileToEditMod(item, btn));
+      const actionRow = document.createElement('div');
+      actionRow.className = 'edit-gd-actions';
+
+      const viewUrl = isSafeDriveViewUrl(item.webViewLink, item.driveFileId);
+      if (viewUrl) {
+        const openLink = document.createElement('a');
+        openLink.className = 'btn btn-ghost edit-gd-open-link';
+        openLink.href = viewUrl;
+        openLink.target = '_blank';
+        openLink.rel = 'noopener noreferrer';
+        openLink.textContent = 'Open in Drive';
+        actionRow.appendChild(openLink);
       }
 
+      const attachBtn = document.createElement('button');
+      attachBtn.type = 'button';
+      attachBtn.className = isAttached ? 'btn btn-ghost' : 'btn btn-primary';
+      attachBtn.style.minHeight = '32px';
+      attachBtn.style.padding = '4px 10px';
+      attachBtn.style.fontSize = '12px';
+      attachBtn.textContent = isAttached ? 'Attached' : '+ Attach';
+      attachBtn.disabled = isAttached || editState.isSaving;
+      if (!isAttached) {
+        attachBtn.addEventListener('click', () => void attachDriveFileToEditMod(item, attachBtn));
+      }
+      actionRow.appendChild(attachBtn);
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn btn-danger';
+      delBtn.style.minHeight = '32px';
+      delBtn.style.padding = '4px 10px';
+      delBtn.style.fontSize = '12px';
+      delBtn.textContent = 'Delete';
+      delBtn.disabled = editState.isSaving;
+      delBtn.addEventListener('click', () => void deleteGoogleDriveFileFromEditPicker(item, delBtn));
+      actionRow.appendChild(delBtn);
+
       row.appendChild(meta);
-      row.appendChild(btn);
+      row.appendChild(actionRow);
       listEl.appendChild(row);
+    }
+  }
+
+  async function deleteGoogleDriveFileFromEditPicker(item, btnEl) {
+    if (!googleDriveAccessToken) {
+      setBanner('edit-banner', 'Tap Sync Live first to authorize deleting files from Google Drive.', 'warn');
+      return;
+    }
+    const confirmed = await openGdConfirmDialog({
+      title: 'Delete File from Google Drive',
+      description:
+        'Permanently delete "' + item.name + '" (' + formatBytes(item.sizeBytes) + ') from your Google Drive vault folder? This cannot be undone.',
+      confirmText: 'Delete from Drive',
+      showDriveCheckbox: false,
+    });
+    if (!confirmed || !confirmed.confirmed) return;
+
+    if (btnEl) btnEl.disabled = true;
+    try {
+      const res = await fetch('/api/google-drive/files/' + encodeURIComponent(item.driveFileId), {
+        method: 'DELETE',
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        if (data && data.needsGoogleReauth) {
+          googleDriveAccessToken = '';
+          renderGoogleDriveStatus(googleDriveInfo);
+          updateAutoSyncStatusUi();
+          setBanner('edit-banner', data.error || 'Tap Sync Live first to authorize deleting files from Google Drive.', 'warn');
+          if (btnEl) btnEl.disabled = false;
+          return;
+        }
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      if (!res.ok || !data.ok) {
+        setBanner('edit-banner', data.error || 'Could not delete Google Drive file.', 'err');
+        if (btnEl) btnEl.disabled = false;
+        return;
+      }
+      editGdItems = editGdItems.filter((x) => String(x.driveFileId || '') !== String(item.driveFileId || ''));
+      renderEditGdPickerList();
+      showToast('Deleted "' + item.name + '" from Google Drive.', 'ok');
+    } catch {
+      setBanner('edit-banner', 'Network error deleting Google Drive file.', 'err');
+      if (btnEl) btnEl.disabled = false;
     }
   }
 
@@ -3258,6 +3468,7 @@
         if (data && data.needsGoogleReauth) {
           googleDriveAccessToken = '';
           renderGoogleDriveStatus(googleDriveInfo);
+          updateAutoSyncStatusUi();
           setBanner('edit-banner', data.error || 'Tap Sync Live to refresh Google Drive files.', 'warn');
           return;
         }
@@ -3269,9 +3480,11 @@
         return;
       }
       editGdItems = Array.isArray(data.items) ? data.items : [];
+      if (data.folderName) editGdFolderName = String(data.folderName);
+      editGdIsCached = data.source === 'cache' || Boolean(data.needsGoogleSync);
       if (data.syncedAt) gdLastSyncedAtIso = String(data.syncedAt);
       if (refreshBtn) {
-        refreshBtn.textContent = (data.source === 'cache' || !googleDriveAccessToken) ? 'Sync Live' : 'Refresh';
+        refreshBtn.textContent = (editGdIsCached || !googleDriveAccessToken) ? 'Sync Live' : 'Refresh';
       }
     } catch {
       setBanner('edit-banner', 'Network error loading Google Drive files.', 'err');
@@ -3715,6 +3928,23 @@
       panel.hidden = !editGdPickerOpen;
       if (editGdPickerOpen) {
         void loadEditGdPickerFiles({ userTriggered: false });
+      }
+    });
+  }
+  const storeDownloadsToggleEl = document.getElementById('store-downloads-toggle');
+  if (storeDownloadsToggleEl) {
+    storeDownloadsToggleEl.addEventListener('change', (e) => {
+      void toggleGlobalStoreDownloads(Boolean(e.target && e.target.checked));
+    });
+  }
+  const editGdAutoSyncToggleEl = document.getElementById('edit-gd-autosync-toggle');
+  if (editGdAutoSyncToggleEl) {
+    editGdAutoSyncToggleEl.checked = gdAutoSyncEnabled;
+    editGdAutoSyncToggleEl.addEventListener('change', (e) => {
+      const enabled = Boolean(e.target && e.target.checked);
+      writeAutoSyncPreference(enabled);
+      if (enabled) {
+        void runGoogleDriveAutoSync('toggle', true);
       }
     });
   }
