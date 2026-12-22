@@ -3636,6 +3636,7 @@
     protocol: 'openai',
     activeModel: 'auto',
     models: [],
+    systemInstructions: '',
     hasApiKey: false,
     apiKeyPreview: '',
   };
@@ -3644,6 +3645,11 @@
   let aiDraftAuthHeader = 'bearer';
   let aiFetchedModels = [];
   let aiPickerSelectedIds = new Set();
+  const SAMPLE_SYSTEM_INSTRUCTIONS =
+    'You are the helpful Store Assistant for DarkRed MediaFire Vault.\n' +
+    'Reply naturally in the user\'s language (Khmer or English).\n' +
+    'Keep answers concise, friendly, and accurate for mobile visitors.\n' +
+    'Only share real releases and /share/... links from our Store catalog.';
 
   function formatContextWindowLabel(tokens) {
     const n = Number(tokens) || 0;
@@ -3682,6 +3688,21 @@
       statusEl.className = 'db-state is-warn';
       if (openBtn) openBtn.textContent = 'Add Provider';
       if (quickTestBtn) quickTestBtn.hidden = true;
+    }
+
+    syncAiSystemInstructionsUi();
+  }
+
+  function syncAiSystemInstructionsUi() {
+    const inp = document.getElementById('ai-sys-instructions');
+    const countEl = document.getElementById('ai-sys-count');
+    if (!inp) return;
+    const savedText = typeof aiProviderState.systemInstructions === 'string' ? aiProviderState.systemInstructions : '';
+    if (document.activeElement !== inp) {
+      inp.value = savedText;
+    }
+    if (countEl) {
+      countEl.textContent = inp.value.length + ' / 4000';
     }
   }
 
@@ -3743,10 +3764,10 @@
     const currentHost = String(window.location.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
     const currentPort = window.location.port || (window.location.protocol === 'https:' ? '443' : '80');
     if (currentHost && host === currentHost && port === currentPort) {
-      return 'Do not enter this Store website URL (' + host + ':' + port + ') as the ' + fieldLabel + '. Enter http://localhost:3001 or your FreeLLMAPI gateway domain.';
+      return 'Do not enter this Store website URL (' + host + ':' + port + ') as the ' + fieldLabel + '. Enter your FreeLLMAPI gateway domain.';
     }
     if ((host === 'localhost' || host === '127.0.0.1') && (port === '80' || port === '443')) {
-      return 'Include the FreeLLMAPI port on localhost (for example http://localhost:3001).';
+      return 'Include the FreeLLMAPI port on localhost or use your public gateway domain.';
     }
     if (
       host === '0.0.0.0' ||
@@ -3808,7 +3829,9 @@
       info.className = 'ai-saved-model-info';
       const nameDiv = document.createElement('div');
       nameDiv.className = 'ai-saved-model-name';
-      nameDiv.textContent = m.name || m.id;
+      nameDiv.textContent = m.id === 'auto' && (!m.name || m.name === 'auto')
+        ? 'auto (FreeLLMAPI Auto Router)'
+        : (m.name || m.id);
       const idDiv = document.createElement('div');
       idDiv.className = 'ai-saved-model-id mono';
       const ctxLbl = formatContextWindowLabel(m.contextWindow);
@@ -3876,14 +3899,14 @@
       ? 'Edit ' + (p.name || 'Provider')
       : 'Add provider';
     document.getElementById('ai-prov-name').value = p.name || 'Freellmapi';
-    document.getElementById('ai-prov-base-url').value = p.baseUrl || 'http://localhost:3001';
-    document.getElementById('ai-prov-models-url').value = p.modelsUrl || p.resolvedModelsUrl || 'http://localhost:3001/v1/models';
+    document.getElementById('ai-prov-base-url').value = p.baseUrl || 'https://key-instant-curriculum-mostly.trycloudflare.com';
+    document.getElementById('ai-prov-models-url').value = p.modelsUrl || p.resolvedModelsUrl || 'https://key-instant-curriculum-mostly.trycloudflare.com/v1/models';
     document.getElementById('ai-prov-protocol').value = p.protocol === 'anthropic' ? 'anthropic' : 'openai';
     const keyInput = document.getElementById('ai-prov-api-key');
     keyInput.value = '';
     keyInput.placeholder = p.hasApiKey
       ? 'Saved (' + (p.apiKeyPreview || '••••') + ') — leave blank to keep'
-      : 'Optional for localhost (or freellmapi-...)';
+      : 'freellmapi-... (or leave blank if keyless)';
     document.getElementById('ai-prov-key-hint').textContent = p.hasApiKey
       ? 'A key is already saved on the server (' + (p.apiKeyPreview || '••••') + '). Enter a new one only to replace it.'
       : 'Stored securely in Cloud MongoDB on the server — never exposed to visitors.';
@@ -4327,6 +4350,69 @@
       renderAiDraftModelsList();
       closeAiModelsPickerModal();
       showToast('Updated model list (' + aiDraftModels.length + ' selected). Click Save to apply.', 'ok');
+    });
+  }
+
+  async function saveAiSystemInstructions(nextText) {
+    const saveBtn = document.getElementById('ai-sys-save-btn');
+    const inp = document.getElementById('ai-sys-instructions');
+    const val = typeof nextText === 'string' ? nextText : (inp ? inp.value : '');
+    setBanner('ai-sys-banner', '', '');
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const res = await fetch('/api/admin/ai-provider/instructions', {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ systemInstructions: val }),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const parsed = await readApiJsonOrError(res, 'Could not save system instructions.');
+      const data = parsed.data;
+      if (!res.ok || !data || !data.ok || !data.provider) {
+        setBanner('ai-sys-banner', parsed.error || 'Could not save system instructions.', 'err');
+        return;
+      }
+      aiProviderState = data.provider;
+      if (inp) inp.value = aiProviderState.systemInstructions || '';
+      syncAiSystemInstructionsUi();
+      showToast(aiProviderState.systemInstructions ? 'System instructions saved!' : 'Reset to default Store instructions.', 'ok');
+    } catch {
+      setBanner('ai-sys-banner', 'Network error saving system instructions.', 'err');
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  }
+
+  const aiSysInput = document.getElementById('ai-sys-instructions');
+  if (aiSysInput) {
+    aiSysInput.addEventListener('input', () => {
+      const countEl = document.getElementById('ai-sys-count');
+      if (countEl) countEl.textContent = aiSysInput.value.length + ' / 4000';
+    });
+  }
+  const aiSysSaveBtn = document.getElementById('ai-sys-save-btn');
+  if (aiSysSaveBtn) {
+    aiSysSaveBtn.addEventListener('click', () => void saveAiSystemInstructions());
+  }
+  const aiSysTemplateBtn = document.getElementById('ai-sys-template-btn');
+  if (aiSysTemplateBtn) {
+    aiSysTemplateBtn.addEventListener('click', () => {
+      if (aiSysInput) {
+        aiSysInput.value = SAMPLE_SYSTEM_INSTRUCTIONS;
+        const countEl = document.getElementById('ai-sys-count');
+        if (countEl) countEl.textContent = aiSysInput.value.length + ' / 4000';
+      }
+    });
+  }
+  const aiSysClearBtn = document.getElementById('ai-sys-clear-btn');
+  if (aiSysClearBtn) {
+    aiSysClearBtn.addEventListener('click', () => {
+      if (aiSysInput) aiSysInput.value = '';
+      void saveAiSystemInstructions('');
     });
   }
 

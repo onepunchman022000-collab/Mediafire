@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=20261226" />
+  <link rel="stylesheet" href="/styles.css?v=20261228" />
 </head>
 <body>
   <header id="admin-topbar" class="topbar" hidden>
@@ -264,9 +264,28 @@
       <div class="ai-prov-summary">
         <div class="ai-prov-summary-meta">
           <div id="ai-prov-summary-name" class="ai-prov-summary-name">No provider configured</div>
-          <div id="ai-prov-summary-detail" class="ai-prov-summary-detail mono">Click Add Provider to connect FreeLLMAPI, fetch models, and enable Store chat.</div>
+          <div id="ai-prov-summary-detail" class="ai-prov-summary-detail mono">Click Add Provider to connect FreeLLMAPI with API key &amp; auto model, and enable Store chat.</div>
         </div>
         <div id="ai-prov-summary-status" class="db-state is-warn" style="margin:0;">Status: Checking...</div>
+      </div>
+
+      <div class="ai-sys-box">
+        <div class="ai-sys-head">
+          <div>
+            <label class="field-label" for="ai-sys-instructions" style="margin-bottom:2px;">System Instructions</label>
+            <p class="photo-hint">Customize how the Store AI Assistant behaves, replies, and speaks (Khmer/English). Live Store catalog is always included automatically.</p>
+          </div>
+          <span id="ai-sys-count" class="crop-dims mono tabular">0 / 4000</span>
+        </div>
+        <textarea id="ai-sys-instructions" class="input ai-sys-textarea" rows="4" maxlength="4000" placeholder="Example: Reply clearly in Khmer and English. Greet visitors warmly, explain APK/XAPK installation steps simply, and recommend the top downloads from our Store."></textarea>
+        <div id="ai-sys-banner" class="banner" role="alert"></div>
+        <div class="ai-sys-footer">
+          <div class="ai-sys-actions">
+            <button type="button" id="ai-sys-template-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;">Use Sample</button>
+            <button type="button" id="ai-sys-clear-btn" class="btn btn-ghost" style="min-height:36px;padding:6px 12px;">Reset Default</button>
+          </div>
+          <button type="button" id="ai-sys-save-btn" class="btn btn-primary" style="min-height:36px;padding:6px 14px;">Save Instructions</button>
+        </div>
       </div>
     </section>
 
@@ -547,8 +566,8 @@
 
           <div class="field">
             <label class="field-label" for="ai-prov-base-url">Base URL</label>
-            <input id="ai-prov-base-url" class="input mono" type="url" maxlength="400" placeholder="http://localhost:3001 or https://llm.yourdomain.dpdns.org" required />
-            <span id="ai-prov-endpoint-hint" class="photo-hint mono">Calls &lt;base URL&gt;/v1/chat/completions — use http://localhost:3001 or your FreeLLMAPI domain, not this Store URL.</span>
+            <input id="ai-prov-base-url" class="input mono" type="url" maxlength="400" placeholder="https://key-instant-curriculum-mostly.trycloudflare.com" required />
+            <span id="ai-prov-endpoint-hint" class="photo-hint mono">Calls &lt;base URL&gt;/v1/chat/completions — use your FreeLLMAPI gateway domain, not this Store URL.</span>
           </div>
 
           <div class="field">
@@ -560,8 +579,8 @@
           </div>
 
           <div class="field">
-            <label class="field-label" for="ai-prov-api-key">API key (optional for localhost)</label>
-            <input id="ai-prov-api-key" class="input mono" type="password" maxlength="512" autocomplete="off" placeholder="Optional for localhost (or freellmapi-...)" />
+            <label class="field-label" for="ai-prov-api-key">API key (optional if keyless)</label>
+            <input id="ai-prov-api-key" class="input mono" type="password" maxlength="512" autocomplete="off" placeholder="freellmapi-..." />
             <span id="ai-prov-key-hint" class="photo-hint">Stored securely in Cloud MongoDB on the server — never exposed to visitors.</span>
           </div>
 
@@ -649,6 +668,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/cropper.js"></script>
-  <script src="/admin.js?v=20261226"></script>
+  <script src="/admin.js?v=20261228"></script>
 </body>
 </html>
