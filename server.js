@@ -1592,6 +1592,220 @@ function buildGoogleDriveThumbnailUrl(driveFileId) {
   return `https://drive.google.com/thumbnail?id=${encodeURIComponent(cleanId)}&sz=w1200`;
 }
 
+const GD_DIRECT_URL_CACHE_TTL_MS = 10 * 60 * 1000;
+const GD_DIRECT_URL_CACHE_MAX = 200;
+const gdDirectUrlCache = new Map();
+
+function decodeHtmlAttr(val) {
+  return String(val || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>');
+}
+
+function extractGoogleDriveConfirmUrl(html, baseUrl, driveFileId) {
+  const text = String(html || '');
+  const cleanId = String(driveFileId || '').trim();
+  if (!text || !isValidGoogleDriveFileId(cleanId)) return '';
+
+  const formMatch =
+    text.match(/<form[^>]*id=["']download-form["'][^>]*>([\s\S]*?)<\/form>/i) ||
+    text.match(/<form[^>]*action=["'][^"']*\/download[^"']*["'][^>]*>([\s\S]*?)<\/form>/i);
+
+  let actionRaw = 'https://drive.usercontent.google.com/download';
+  const params = new URLSearchParams();
+  let foundUuid = '';
+
+  if (formMatch) {
+    const formTag = formMatch[0].match(/<form[^>]*>/i)?.[0] || '';
+    const actionMatch = formTag.match(/\baction=["']([^"']+)["']/i);
+    if (actionMatch && actionMatch[1]) {
+      actionRaw = decodeHtmlAttr(actionMatch[1]);
+    }
+    const inner = formMatch[1] || '';
+    const inputRegex = /<input\b[^>]*>/gi;
+    let m;
+    while ((m = inputRegex.exec(inner)) !== null) {
+      const tag = m[0];
+      const nameMatch = tag.match(/\bname=["']([^"']+)["']/i);
+      const valMatch = tag.match(/\bvalue=["']([^"']*)["']/i);
+      if (!nameMatch) continue;
+      const k = decodeHtmlAttr(nameMatch[1]).trim();
+      const v = valMatch ? decodeHtmlAttr(valMatch[1]).trim() : '';
+      if (!k || k.length > 48 || v.length > 256) continue;
+      if (['id', 'export', 'confirm', 'uuid', 'at', 'authuser'].includes(k)) {
+        params.set(k, v);
+        if (k === 'uuid' && v) foundUuid = v;
+      }
+    }
+  }
+
+  if (!foundUuid) {
+    const uuidFallback =
+      text.match(/name=["']uuid["'][^>]*value=["']([a-zA-Z0-9._-]{8,200})["']/i) ||
+      text.match(/value=["']([a-zA-Z0-9._-]{8,200})["'][^>]*name=["']uuid["']/i) ||
+      text.match(/[?&;]uuid=([a-zA-Z0-9._-]{8,200})/i);
+    if (uuidFallback && uuidFallback[1]) {
+      foundUuid = uuidFallback[1];
+      params.set('uuid', foundUuid);
+    }
+  }
+
+  if (!foundUuid) return '';
+  if (!params.get('id')) params.set('id', cleanId);
+  if (!params.get('export')) params.set('export', 'download');
+  if (!params.get('confirm')) params.set('confirm', 't');
+
+  let target;
+  try {
+    target = new URL(actionRaw, baseUrl || 'https://drive.usercontent.google.com/download');
+  } catch {
+    return '';
+  }
+  const host = target.hostname.toLowerCase();
+  if (target.protocol !== 'https:' || (host !== 'drive.usercontent.google.com' && host !== 'drive.google.com')) {
+    return '';
+  }
+  target.search = params.toString();
+  return target.toString();
+}
+
+function getCachedGoogleDriveDirectUrl(driveFileId) {
+  const entry = gdDirectUrlCache.get(driveFileId);
+  if (!entry) return '';
+  if (Date.now() > entry.expiresAt) {
+    gdDirectUrlCache.delete(driveFileId);
+    return '';
+  }
+  return entry.url;
+}
+
+function setCachedGoogleDriveDirectUrl(driveFileId, url) {
+  if (!driveFileId || !url) return;
+  if (gdDirectUrlCache.size >= GD_DIRECT_URL_CACHE_MAX) {
+    const firstKey = gdDirectUrlCache.keys().next().value;
+    if (firstKey) gdDirectUrlCache.delete(firstKey);
+  }
+  gdDirectUrlCache.set(driveFileId, {
+    url,
+    expiresAt: Date.now() + GD_DIRECT_URL_CACHE_TTL_MS,
+  });
+}
+
+async function resolveGoogleDriveDirectDownloadUrl(driveFileId) {
+  const cleanId = String(driveFileId || '').trim();
+  const baseUrl = buildGoogleDriveDirectDownloadUrl(cleanId);
+  if (!baseUrl) return '';
+
+  const cached = getCachedGoogleDriveDirectUrl(cleanId);
+  if (cached) return cached;
+
+  const dedicatedDriveApiKey = String(process.env.GOOGLE_DRIVE_API_KEY || '').trim();
+  if (dedicatedDriveApiKey) {
+    const apiUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanId)}?alt=media&key=${encodeURIComponent(dedicatedDriveApiKey)}`;
+    setCachedGoogleDriveDirectUrl(cleanId, apiUrl);
+    return apiUrl;
+  }
+
+  let currentUrl = baseUrl;
+  try {
+    for (let hop = 0; hop < 3; hop += 1) {
+      const safeUrl = await validateGoogleDriveUrl(currentUrl);
+      const parsed = new URL(safeUrl);
+
+      const probe = await new Promise((resolve) => {
+        let settled = false;
+        const done = (out) => {
+          if (settled) return;
+          settled = true;
+          resolve(out);
+        };
+        const req = https.request(
+          {
+            protocol: 'https:',
+            hostname: parsed.hostname,
+            port: parsed.port || 443,
+            path: parsed.pathname + parsed.search,
+            method: 'GET',
+            headers: {
+              Accept: 'text/html,*/*;q=0.8',
+              'User-Agent': 'Mozilla/5.0',
+            },
+            timeout: 5000,
+          },
+          (upRes) => {
+            const code = upRes.statusCode || 0;
+            const loc = upRes.headers.location;
+            if ([301, 302, 303, 307, 308].includes(code) && loc) {
+              upRes.destroy();
+              try {
+                done({ redirect: new URL(loc, safeUrl).toString() });
+              } catch {
+                done({ fallback: true });
+              }
+              return;
+            }
+            const ctype = String(upRes.headers['content-type'] || '').toLowerCase();
+            if (!ctype.includes('text/html')) {
+              // Binary download ready immediately — destroy socket right away (0 APK bytes sent through Render)
+              upRes.destroy();
+              done({ direct: safeUrl });
+              return;
+            }
+            let total = 0;
+            const chunks = [];
+            upRes.on('data', (chunk) => {
+              total += chunk.length;
+              if (total <= 65536) {
+                chunks.push(chunk);
+              } else {
+                upRes.destroy();
+                done({ html: Buffer.concat(chunks).toString('utf8') });
+              }
+            });
+            upRes.on('end', () => done({ html: Buffer.concat(chunks).toString('utf8') }));
+            upRes.on('error', () => done({ fallback: true }));
+          }
+        );
+        req.on('timeout', () => {
+          req.destroy();
+          done({ fallback: true });
+        });
+        req.on('error', () => done({ fallback: true }));
+        req.end();
+      });
+
+      if (probe.redirect) {
+        currentUrl = probe.redirect;
+        continue;
+      }
+      if (probe.direct) {
+        const directHost = new URL(probe.direct).hostname.toLowerCase();
+        const finalUrl =
+          directHost === 'drive.usercontent.google.com' || directHost === 'drive.google.com'
+            ? probe.direct
+            : baseUrl;
+        setCachedGoogleDriveDirectUrl(cleanId, finalUrl);
+        return finalUrl;
+      }
+      if (probe.html) {
+        const bypassUrl = extractGoogleDriveConfirmUrl(probe.html, safeUrl, cleanId);
+        if (bypassUrl) {
+          setCachedGoogleDriveDirectUrl(cleanId, bypassUrl);
+          return bypassUrl;
+        }
+      }
+      break;
+    }
+  } catch {
+    // Fall back safely to default direct download URL
+  }
+
+  return baseUrl;
+}
+
 async function streamGoogleDriveDownloadToClient(
   req,
   res,
@@ -2529,7 +2743,7 @@ async function handleDownloadRequest(req, res) {
       }
 
       if (chosenFile.storage === 'GOOGLE_DRIVE' || chosenFile.driveFileId) {
-        const directUrl = buildGoogleDriveDirectDownloadUrl(chosenFile.driveFileId);
+        const directUrl = await resolveGoogleDriveDirectDownloadUrl(chosenFile.driveFileId);
         if (!directUrl) return res.status(400).send('Invalid Google Drive file ID.');
         recordReleaseDownload(modId, deviceTokens);
         res.setHeader('Cache-Control', 'no-store');
@@ -2570,7 +2784,7 @@ async function handleDownloadRequest(req, res) {
     }
 
     if (targetAtt && (targetAtt.storage === 'GOOGLE_DRIVE' || targetAtt.driveFileId)) {
-      const directUrl = buildGoogleDriveDirectDownloadUrl(targetAtt.driveFileId);
+      const directUrl = await resolveGoogleDriveDirectDownloadUrl(targetAtt.driveFileId);
       if (!directUrl) return res.status(400).send('Invalid Google Drive file ID.');
       recordReleaseDownload(modId, deviceTokens);
       res.setHeader('Cache-Control', 'no-store');
