@@ -3760,10 +3760,12 @@
   }
 
   const DEFAULT_LOCAL_FREELLMAPI_URL = 'http://localhost:3001';
-  let aiGatewayState = { gateway: null, upstreams: [] };
+  let aiGatewayState = { gateway: null, upstreams: [], allModels: [] };
   const aiExpandedModelKeyIds = new Set();
   const aiModelFilterByKeyId = new Map();
   let aiAutoOpenedFirstKey = false;
+  let aiAllModelsStatusFilter = 'all';
+  let aiAllModelsSearch = '';
   const GW_DEFAULT_MODELS = {
     'claude-code-freellmapi': 'claude-sonnet-4-5',
     freellmapi: 'auto',
@@ -4376,6 +4378,7 @@
       }
       aiProviderState = data.provider;
       renderAiProviderSummary();
+      renderAllModelsStatusCatalog();
       closeAiProviderModal();
       showToast('AI provider saved! Store AI Assistant is now connected.', 'ok');
     } catch {
@@ -4413,6 +4416,7 @@
         }
         aiProviderState = parsed.data.provider;
         renderAiProviderSummary();
+        renderAllModelsStatusCatalog();
         showToast('Switched to built-in http://localhost:3001 with all Claude Code models!', 'ok');
       } catch {
         showToast('Network error switching to http://localhost:3001.', 'err');
@@ -4767,6 +4771,137 @@
     }
   }
 
+  function applyGatewayResponseState(data) {
+    if (!data || typeof data !== 'object') return;
+    aiGatewayState = {
+      gateway: data.gateway || aiGatewayState.gateway,
+      upstreams: Array.isArray(data.upstreams) ? data.upstreams : aiGatewayState.upstreams,
+      allModels: Array.isArray(data.allModels) ? data.allModels : aiGatewayState.allModels,
+    };
+    if (aiGatewayState.gateway) {
+      aiProviderState.builtInGateway = aiGatewayState.gateway;
+    }
+  }
+
+  function createModelStatusTag(online, reasonText) {
+    const tag = document.createElement('span');
+    tag.className = 'ai-model-status-tag ' + (online ? 'is-online' : 'is-offline');
+    tag.textContent = online ? 'Online' : 'Offline';
+    if (reasonText) {
+      tag.title = reasonText;
+    }
+    return tag;
+  }
+
+  function renderAllModelsStatusCatalog() {
+    const listEl = document.getElementById('ai-gw-all-models-list');
+    const countsEl = document.getElementById('ai-gw-all-models-counts');
+    if (!listEl) return;
+
+    const allRows = Array.isArray(aiGatewayState.allModels) ? aiGatewayState.allModels : [];
+    const activeStoreModel = String((aiProviderState && aiProviderState.activeModel) || '').trim();
+    const normalizedRows = allRows.map((row) => ({
+      ...row,
+      isStoreActive: activeStoreModel ? row.id === activeStoreModel : Boolean(row.isStoreActive),
+    }));
+
+    const onlineCount = normalizedRows.filter((r) => Boolean(r.online)).length;
+    const offlineCount = Math.max(0, normalizedRows.length - onlineCount);
+    if (countsEl) {
+      countsEl.textContent = normalizedRows.length + ' Total · ' + onlineCount + ' Online · ' + offlineCount + ' Offline';
+    }
+
+    const q = String(aiAllModelsSearch || '').trim().toLowerCase();
+    const filtered = normalizedRows.filter((r) => {
+      if (aiAllModelsStatusFilter === 'online' && !r.online) return false;
+      if (aiAllModelsStatusFilter === 'offline' && r.online) return false;
+      if (!q) return true;
+      return (
+        String(r.id || '').toLowerCase().includes(q) ||
+        String(r.name || '').toLowerCase().includes(q) ||
+        String(r.upstreamLabel || '').toLowerCase().includes(q) ||
+        String(r.statusReason || '').toLowerCase().includes(q)
+      );
+    });
+
+    listEl.replaceChildren();
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'photo-hint';
+      empty.style.padding = '10px 2px';
+      empty.textContent = normalizedRows.length === 0
+        ? 'No models loaded yet. Add an API key below or click Check Online / Offline.'
+        : 'No models match this status filter or search query.';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    for (const m of filtered) {
+      const item = document.createElement('div');
+      item.className = 'ai-gw-model-item' + (m.isStoreActive ? ' is-active' : '');
+
+      const meta = document.createElement('div');
+      meta.className = 'ai-gw-model-meta';
+
+      const nameRow = document.createElement('div');
+      nameRow.className = 'ai-gw-model-name-row';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'ai-gw-model-name';
+      nameEl.textContent = m.name && m.name !== m.id ? m.name : m.id;
+
+      nameRow.appendChild(createModelStatusTag(Boolean(m.online), m.statusReason || ''));
+      nameRow.appendChild(nameEl);
+
+      const idEl = document.createElement('div');
+      idEl.className = 'ai-gw-model-id mono tabular';
+      const parts = [m.id];
+      if (m.upstreamLabel) parts.push(m.upstreamLabel);
+      const ctxLbl = formatContextWindowLabel(m.contextWindow);
+      if (ctxLbl) parts.push(ctxLbl);
+      if (m.statusReason) parts.push(m.statusReason);
+      if (m.isStoreActive) parts.push('Store Active');
+      idEl.textContent = parts.join(' · ');
+
+      meta.appendChild(nameRow);
+      meta.appendChild(idEl);
+
+      const actions = document.createElement('div');
+      actions.className = 'ai-gw-model-actions';
+
+      const testBtn = document.createElement('button');
+      testBtn.type = 'button';
+      testBtn.className = 'btn btn-ghost';
+      testBtn.style.minHeight = '30px';
+      testBtn.style.padding = '4px 9px';
+      testBtn.style.fontSize = '12px';
+      testBtn.textContent = 'Test';
+      testBtn.addEventListener('click', () => void testGatewayUpstream(m.upstreamId || 'builtin-router', testBtn, m.id));
+      actions.appendChild(testBtn);
+
+      const useBtn = document.createElement('button');
+      useBtn.type = 'button';
+      useBtn.className = m.isStoreActive ? 'btn btn-primary' : 'btn btn-secondary';
+      useBtn.style.minHeight = '30px';
+      useBtn.style.padding = '4px 10px';
+      useBtn.style.fontSize = '12px';
+      useBtn.textContent = m.isStoreActive ? 'Active' : 'Use';
+      useBtn.disabled = m.isStoreActive;
+      useBtn.addEventListener('click', () => {
+        void activateModelFromUpstream(
+          { id: m.upstreamId || 'builtin-router', source: m.source || 'builtin' },
+          m.id,
+          useBtn
+        );
+      });
+      actions.appendChild(useBtn);
+
+      item.appendChild(meta);
+      item.appendChild(actions);
+      listEl.appendChild(item);
+    }
+  }
+
   async function activateModelFromUpstream(upstream, modelId, btn) {
     if (!modelId) return;
     if (btn) btn.disabled = true;
@@ -4791,7 +4926,8 @@
       if (data.provider) {
         aiProviderState = data.provider;
       }
-      if (upstream && upstream.source !== 'env') {
+      applyGatewayResponseState(data);
+      if (upstream && upstream.source !== 'env' && upstream.source !== 'builtin' && upstream.id && upstream.id !== 'builtin-router') {
         const patchRes = await fetch('/api/admin/freellmapi/upstreams/' + encodeURIComponent(upstream.id), {
           method: 'PATCH',
           credentials: 'same-origin',
@@ -4800,13 +4936,11 @@
         });
         const patchData = await patchRes.json().catch(() => null);
         if (patchRes.ok && patchData && patchData.ok) {
-          aiGatewayState = {
-            gateway: patchData.gateway || aiGatewayState.gateway,
-            upstreams: Array.isArray(patchData.upstreams) ? patchData.upstreams : aiGatewayState.upstreams,
-          };
+          applyGatewayResponseState(patchData);
         }
       }
       renderGatewayUpstreams();
+      renderAllModelsStatusCatalog();
       renderAiProviderSummary();
       showToast('Active Store AI model set to ' + modelId, 'ok');
     } catch {
@@ -4824,9 +4958,10 @@
       : models;
 
     if (countEl) {
+      const onlineCount = models.filter((m) => m.online !== false).length;
       countEl.textContent = q
-        ? 'Showing ' + filtered.length + ' of ' + models.length + ' models'
-        : models.length + ' model(s)';
+        ? 'Showing ' + filtered.length + ' of ' + models.length + ' models (' + onlineCount + ' Online)'
+        : models.length + ' model(s) · ' + onlineCount + ' Online';
     }
 
     listEl.replaceChildren();
@@ -4845,27 +4980,48 @@
     for (const m of filtered) {
       const isStoreActive = m.id === activeStoreModel;
       const isKeyDefault = m.id === u.defaultModel;
+      const isOnline = m.online !== undefined ? Boolean(m.online) : Boolean(u.online !== false);
       const item = document.createElement('div');
       item.className = 'ai-gw-model-item' + (isStoreActive ? ' is-active' : '');
 
       const meta = document.createElement('div');
       meta.className = 'ai-gw-model-meta';
 
-      const nameEl = document.createElement('div');
+      const nameRow = document.createElement('div');
+      nameRow.className = 'ai-gw-model-name-row';
+
+      const nameEl = document.createElement('span');
       nameEl.className = 'ai-gw-model-name';
       nameEl.textContent = m.name && m.name !== m.id ? m.name : m.id;
+
+      nameRow.appendChild(createModelStatusTag(isOnline, m.statusReason || ''));
+      nameRow.appendChild(nameEl);
 
       const idEl = document.createElement('div');
       idEl.className = 'ai-gw-model-id mono tabular';
       const idParts = [m.id];
       const ctxLbl = formatContextWindowLabel(m.contextWindow);
       if (ctxLbl) idParts.push(ctxLbl);
+      if (m.statusReason) idParts.push(m.statusReason);
       if (isKeyDefault) idParts.push('Key Default');
       if (isStoreActive) idParts.push('Store Active');
       idEl.textContent = idParts.join(' · ');
 
-      meta.appendChild(nameEl);
+      meta.appendChild(nameRow);
       meta.appendChild(idEl);
+
+      const actions = document.createElement('div');
+      actions.className = 'ai-gw-model-actions';
+
+      const testBtn = document.createElement('button');
+      testBtn.type = 'button';
+      testBtn.className = 'btn btn-ghost';
+      testBtn.style.minHeight = '30px';
+      testBtn.style.padding = '4px 9px';
+      testBtn.style.fontSize = '12px';
+      testBtn.textContent = 'Test';
+      testBtn.addEventListener('click', () => void testGatewayUpstream(u.id, testBtn, m.id));
+      actions.appendChild(testBtn);
 
       const useBtn = document.createElement('button');
       useBtn.type = 'button';
@@ -4876,9 +5032,10 @@
       useBtn.textContent = isStoreActive ? 'Active' : 'Use Model';
       useBtn.disabled = isStoreActive;
       useBtn.addEventListener('click', () => void activateModelFromUpstream(u, m.id, useBtn));
+      actions.appendChild(useBtn);
 
       item.appendChild(meta);
-      item.appendChild(useBtn);
+      item.appendChild(actions);
       listEl.appendChild(item);
     }
   }
@@ -4899,8 +5056,9 @@
         badgeEl.textContent = 'Running · Add Key Below';
         badgeEl.className = 'db-state is-warn';
       } else {
-        badgeEl.textContent = 'Running · ' + gw.activeUpstreams + ' Active Key(s)';
-        badgeEl.className = 'db-state is-ok';
+        const onlineKeys = Number(gw.onlineUpstreams) || 0;
+        badgeEl.textContent = 'Running · ' + onlineKeys + '/' + gw.activeUpstreams + ' Online';
+        badgeEl.className = onlineKeys > 0 ? 'db-state is-ok' : 'db-state is-warn';
       }
     }
 
@@ -4923,6 +5081,7 @@
     for (const u of list) {
       const modelCount = Number(u.modelCount) || (Array.isArray(u.models) ? u.models.length : 0);
       const isExpanded = aiExpandedModelKeyIds.has(u.id);
+      const isOnline = u.online !== undefined ? Boolean(u.online) : (u.enabled !== false && !u.coolingDown);
 
       const row = document.createElement('div');
       row.className = 'ai-gw-row' + (u.enabled === false ? ' is-disabled' : '');
@@ -4933,9 +5092,15 @@
       const info = document.createElement('div');
       info.className = 'ai-gw-row-info';
 
-      const nameEl = document.createElement('div');
+      const nameRow = document.createElement('div');
+      nameRow.className = 'ai-gw-model-name-row';
+
+      const nameEl = document.createElement('span');
       nameEl.className = 'ai-gw-row-name';
       nameEl.textContent = (u.label || u.type) + ' · ' + (u.defaultModel || 'auto');
+
+      nameRow.appendChild(createModelStatusTag(isOnline, u.statusReason || ''));
+      nameRow.appendChild(nameEl);
 
       const metaParts = [];
       if (u.keyPreview) metaParts.push('Key ' + u.keyPreview);
@@ -4945,14 +5110,15 @@
       }
       metaParts.push(modelCount + ' models');
       if (u.baseUrl) metaParts.push(u.baseUrl);
-      if (u.coolingDown) metaParts.push('Cooldown ' + u.cooldownRemainingSec + 's');
-      else metaParts.push(u.enabled === false ? 'Paused' : 'Ready');
+      if (u.statusReason) metaParts.push(u.statusReason);
+      else if (u.coolingDown) metaParts.push('Cooldown ' + u.cooldownRemainingSec + 's');
+      else metaParts.push(u.enabled === false ? 'Paused' : 'Online');
 
       const metaEl = document.createElement('div');
       metaEl.className = 'ai-gw-row-meta mono tabular';
       metaEl.textContent = metaParts.join(' · ');
 
-      info.appendChild(nameEl);
+      info.appendChild(nameRow);
       info.appendChild(metaEl);
 
       const actions = document.createElement('div');
@@ -5083,13 +5249,10 @@
         setBanner('ai-gw-banner', parsed.error || 'Could not fetch models for this key.', 'err');
         return;
       }
-      aiGatewayState = {
-        gateway: data.gateway || aiGatewayState.gateway,
-        upstreams: Array.isArray(data.upstreams) ? data.upstreams : aiGatewayState.upstreams,
-      };
-      if (aiGatewayState.gateway) aiProviderState.builtInGateway = aiGatewayState.gateway;
+      applyGatewayResponseState(data);
       aiExpandedModelKeyIds.add(id);
       renderGatewayUpstreams();
+      renderAllModelsStatusCatalog();
       renderAiProviderSummary();
       if (!res.ok || !data.ok) {
         const msg = data.error || parsed.error || 'Live model lookup returned an error.';
@@ -5124,17 +5287,46 @@
         setBanner('ai-gw-banner', parsed.error || 'Could not refresh models.', 'err');
         return;
       }
-      aiGatewayState = {
-        gateway: data.gateway || aiGatewayState.gateway,
-        upstreams: Array.isArray(data.upstreams) ? data.upstreams : [],
-      };
-      if (aiGatewayState.gateway) aiProviderState.builtInGateway = aiGatewayState.gateway;
+      applyGatewayResponseState(data);
       for (const u of aiGatewayState.upstreams) aiExpandedModelKeyIds.add(u.id);
       renderGatewayUpstreams();
+      renderAllModelsStatusCatalog();
       renderAiProviderSummary();
       showToast('Refreshed models for all API keys!', 'ok');
     } catch {
       setBanner('ai-gw-banner', 'Network error refreshing models.', 'err');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function checkAllModelsOnlineOffline(btn) {
+    if (btn) btn.disabled = true;
+    setBanner('ai-gw-banner', '', '');
+    try {
+      const res = await fetch('/api/admin/freellmapi/models/check', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const parsed = await readApiJsonOrError(res, 'Could not check model statuses.');
+      const data = parsed.data;
+      if (!res.ok || !data || !data.ok) {
+        setBanner('ai-gw-banner', parsed.error || 'Could not check model statuses.', 'err');
+        return;
+      }
+      applyGatewayResponseState(data);
+      renderGatewayUpstreams();
+      renderAllModelsStatusCatalog();
+      renderAiProviderSummary();
+      const s = data.summary || {};
+      showToast('Checked: ' + (Number(s.online) || 0) + ' Online · ' + (Number(s.offline) || 0) + ' Offline', 'ok');
+    } catch {
+      setBanner('ai-gw-banner', 'Network error checking Online/Offline status.', 'err');
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -5150,14 +5342,9 @@
       if (res.status === 401) return;
       const data = await res.json().catch(() => null);
       if (res.ok && data && data.ok) {
-        aiGatewayState = {
-          gateway: data.gateway || null,
-          upstreams: Array.isArray(data.upstreams) ? data.upstreams : [],
-        };
-        if (aiGatewayState.gateway) {
-          aiProviderState.builtInGateway = aiGatewayState.gateway;
-        }
+        applyGatewayResponseState(data);
         renderGatewayUpstreams();
+        renderAllModelsStatusCatalog();
         renderAiProviderSummary();
       }
     } catch {
@@ -5218,13 +5405,10 @@
       }
       if (keyEl) keyEl.value = '';
       if (customUrlEl) customUrlEl.value = '';
-      aiGatewayState = {
-        gateway: data.gateway || aiGatewayState.gateway,
-        upstreams: Array.isArray(data.upstreams) ? data.upstreams : [],
-      };
-      if (aiGatewayState.gateway) aiProviderState.builtInGateway = aiGatewayState.gateway;
+      applyGatewayResponseState(data);
       if (data.addedId) aiExpandedModelKeyIds.add(data.addedId);
       renderGatewayUpstreams();
+      renderAllModelsStatusCatalog();
       renderAiProviderSummary();
       if (data.modelsWarning) {
         setBanner('ai-gw-banner', 'Key saved, model lookup note: ' + data.modelsWarning, 'err');
@@ -5257,12 +5441,9 @@
         setBanner('ai-gw-banner', parsed.error || 'Could not update upstream key.', 'err');
         return;
       }
-      aiGatewayState = {
-        gateway: data.gateway || aiGatewayState.gateway,
-        upstreams: Array.isArray(data.upstreams) ? data.upstreams : [],
-      };
-      if (aiGatewayState.gateway) aiProviderState.builtInGateway = aiGatewayState.gateway;
+      applyGatewayResponseState(data);
       renderGatewayUpstreams();
+      renderAllModelsStatusCatalog();
       renderAiProviderSummary();
     } finally {
       if (btn) btn.disabled = false;
@@ -5290,12 +5471,9 @@
       }
       aiExpandedModelKeyIds.delete(id);
       aiModelFilterByKeyId.delete(id);
-      aiGatewayState = {
-        gateway: data.gateway || aiGatewayState.gateway,
-        upstreams: Array.isArray(data.upstreams) ? data.upstreams : [],
-      };
-      if (aiGatewayState.gateway) aiProviderState.builtInGateway = aiGatewayState.gateway;
+      applyGatewayResponseState(data);
       renderGatewayUpstreams();
+      renderAllModelsStatusCatalog();
       renderAiProviderSummary();
       showToast('Upstream key removed.', 'ok');
     } finally {
@@ -5303,14 +5481,15 @@
     }
   }
 
-  async function testGatewayUpstream(id, btn) {
+  async function testGatewayUpstream(id, btn, modelId) {
     if (btn) btn.disabled = true;
     setBanner('ai-gw-banner', '', '');
     try {
       const res = await fetch('/api/admin/freellmapi/upstreams/' + encodeURIComponent(id) + '/test', {
         method: 'POST',
         credentials: 'same-origin',
-        headers: authHeaders(),
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(modelId ? { modelId } : {}),
       });
       if (res.status === 401) {
         forceLockout('Your admin session expired.');
@@ -5318,20 +5497,54 @@
       }
       const parsed = await readApiJsonOrError(res, 'Upstream test failed.');
       const data = parsed.data;
+      if (data) {
+        applyGatewayResponseState(data);
+        renderGatewayUpstreams();
+        renderAllModelsStatusCatalog();
+        renderAiProviderSummary();
+      }
       if (!res.ok || !data || !data.ok) {
         const msg = parsed.error || 'Upstream test failed.';
         setBanner('ai-gw-banner', msg, 'err');
         showToast(msg, 'err');
         return;
       }
-      const okMsg = 'Upstream OK (' + data.latencyMs + ' ms) · ' + (data.model || '') + ': ' + (data.reply || 'OK');
+      const okMsg = 'Online (' + data.latencyMs + ' ms) · ' + (data.model || modelId || '') + ': ' + (data.reply || 'OK');
       setBanner('ai-gw-banner', okMsg, 'ok');
-      showToast('Upstream key verified (' + data.latencyMs + ' ms)!', 'ok');
+      showToast((data.model || 'Model') + ' Online (' + data.latencyMs + ' ms)!', 'ok');
     } catch {
       setBanner('ai-gw-banner', 'Network error testing upstream key.', 'err');
     } finally {
       if (btn) btn.disabled = false;
     }
+  }
+
+  const allModelsTabs = document.getElementById('ai-gw-all-models-tabs');
+  if (allModelsTabs) {
+    allModelsTabs.addEventListener('click', (e) => {
+      const tabBtn = e.target && e.target.closest ? e.target.closest('[data-model-status-filter]') : null;
+      if (!tabBtn) return;
+      aiAllModelsStatusFilter = tabBtn.getAttribute('data-model-status-filter') || 'all';
+      for (const el of allModelsTabs.querySelectorAll('[data-model-status-filter]')) {
+        const active = el === tabBtn;
+        el.classList.toggle('is-active', active);
+        el.setAttribute('aria-selected', active ? 'true' : 'false');
+      }
+      renderAllModelsStatusCatalog();
+    });
+  }
+
+  const allModelsSearchInp = document.getElementById('ai-gw-all-models-search');
+  if (allModelsSearchInp) {
+    allModelsSearchInp.addEventListener('input', () => {
+      aiAllModelsSearch = allModelsSearchInp.value;
+      renderAllModelsStatusCatalog();
+    });
+  }
+
+  const gwCheckStatusBtn = document.getElementById('ai-gw-check-status-btn');
+  if (gwCheckStatusBtn) {
+    gwCheckStatusBtn.addEventListener('click', () => void checkAllModelsOnlineOffline(gwCheckStatusBtn));
   }
 
   const gwTypeEl = document.getElementById('ai-gw-type');

@@ -3692,13 +3692,23 @@ app.get('/api/chat/status', async (req, res) => {
     const gwStatus = localFreeLlmApiGateway.getStatus();
     const hasBuiltInFallback = Boolean(FREELLMAPI_LOCAL_ENABLED && localFreeLlmApiGateway.hasActiveUpstreams());
     const configured = Boolean((cfg.configured && cfg.chatUrl) || hasBuiltInFallback);
+    const activeModelOnline = Boolean(
+      configured &&
+      ((gwStatus.onlineUpstreams || 0) > 0 || (cfg.configured && cfg.chatUrl && !isBuiltInLocalGatewayUrl(cfg.baseUrl)))
+    );
     const driveCtx = buildGoogleDriveAssistantContext();
     return res.json({
       ok: true,
       configured,
       activeModel: configured ? (cfg.activeModel || 'auto') : '',
+      activeModelOnline,
       builtInGatewayRunning: Boolean(gwStatus.running || FREELLMAPI_LOCAL_ENABLED),
       activeUpstreams: gwStatus.activeUpstreams,
+      modelsSummary: {
+        total: Number(gwStatus.modelCount) || 0,
+        online: Number(gwStatus.onlineModels) || 0,
+        offline: Number(gwStatus.offlineModels) || 0,
+      },
       storageMode: 'GOOGLE_DRIVE',
       googleDriveConnected: driveCtx.connected,
       googleDriveFolder: driveCtx.folderName,
@@ -4234,13 +4244,19 @@ function buildGatewayStatusWithKeyInfo() {
 }
 
 // Built-in FreeLLMAPI (http://localhost:3001) Multi-Provider Upstream Pool Management
-app.get('/api/admin/freellmapi/upstreams', requireAdmin, async (_req, res) => {
+function buildAllModelsForReq(req) {
+  const cfg = getEffectiveAiProviderConfig(req);
+  return localFreeLlmApiGateway.buildAllModelsStatusCatalog(cfg.activeModel || 'auto');
+}
+
+app.get('/api/admin/freellmapi/upstreams', requireAdmin, async (req, res) => {
   await hydrateCloudState(false);
   return res.json({
     ok: true,
     gateway: buildGatewayStatusWithKeyInfo(),
     providersMeta: GATEWAY_PROVIDERS,
     upstreams: localFreeLlmApiGateway.getPublicPoolSnapshot(),
+    allModels: buildAllModelsForReq(req),
   });
 });
 
@@ -4317,6 +4333,7 @@ app.put('/api/admin/ai-provider/active-model', requireAdmin, async (req, res) =>
       ok: true,
       activeModel: modelId,
       provider: maskAiProviderConfig(getEffectiveAiProviderConfig(req)),
+      allModels: buildAllModelsForReq(req),
     });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to update active model.' });
@@ -4380,6 +4397,7 @@ app.post('/api/admin/freellmapi/upstreams', requireAdmin, async (req, res) => {
       modelsWarning: entry.modelsError || '',
       gateway: buildGatewayStatusWithKeyInfo(),
       upstreams: localFreeLlmApiGateway.getPublicPoolSnapshot(),
+      allModels: buildAllModelsForReq(req),
     });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to save upstream API key.' });
@@ -4420,6 +4438,7 @@ app.patch('/api/admin/freellmapi/upstreams/:id', requireAdmin, async (req, res) 
       ok: true,
       gateway: buildGatewayStatusWithKeyInfo(),
       upstreams: localFreeLlmApiGateway.getPublicPoolSnapshot(),
+      allModels: buildAllModelsForReq(req),
     });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to update upstream provider.' });
@@ -4446,6 +4465,7 @@ app.delete('/api/admin/freellmapi/upstreams/:id', requireAdmin, async (req, res)
       ok: true,
       gateway: buildGatewayStatusWithKeyInfo(),
       upstreams: localFreeLlmApiGateway.getPublicPoolSnapshot(),
+      allModels: buildAllModelsForReq(req),
     });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to delete upstream provider.' });
@@ -4479,13 +4499,14 @@ app.post('/api/admin/freellmapi/upstreams/:id/models', requireAdmin, async (req,
       error: refreshed.error || '',
       gateway: buildGatewayStatusWithKeyInfo(),
       upstreams: localFreeLlmApiGateway.getPublicPoolSnapshot(),
+      allModels: buildAllModelsForReq(req),
     });
   } catch {
     return res.status(502).json({ ok: false, error: 'Unable to fetch models for this API key.' });
   }
 });
 
-app.post('/api/admin/freellmapi/models/refresh', requireAdmin, async (_req, res) => {
+app.post('/api/admin/freellmapi/models/refresh', requireAdmin, async (req, res) => {
   try {
     await hydrateCloudState(false);
     const currentSnapshot = localFreeLlmApiGateway.getPublicPoolSnapshot();
@@ -4510,9 +4531,52 @@ app.post('/api/admin/freellmapi/models/refresh', requireAdmin, async (_req, res)
       ok: true,
       gateway: buildGatewayStatusWithKeyInfo(),
       upstreams: localFreeLlmApiGateway.getPublicPoolSnapshot(),
+      allModels: buildAllModelsForReq(req),
     });
   } catch {
     return res.status(502).json({ ok: false, error: 'Unable to refresh models across API keys.' });
+  }
+});
+
+app.post('/api/admin/freellmapi/models/check', requireAdmin, async (req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const currentSnapshot = localFreeLlmApiGateway.getPublicPoolSnapshot();
+    await Promise.all(
+      currentSnapshot.map(async (item) => {
+        const refreshed = await localFreeLlmApiGateway.refreshModelsForUpstreamId(item.id);
+        if (item.enabled !== false) {
+          await localFreeLlmApiGateway.testUpstreamById(item.id, item.defaultModel || '').catch(() => null);
+        }
+        const idx = localGatewayUpstreamsState.findIndex((u) => u.id === item.id);
+        if (idx !== -1) {
+          const updated = [...localGatewayUpstreamsState];
+          updated[idx] = {
+            ...updated[idx],
+            models: refreshed.models || updated[idx].models || [],
+            modelsFetchedAt: refreshed.fetchedAt || new Date().toISOString(),
+            modelsError: refreshed.ok ? '' : (refreshed.error || ''),
+          };
+          localGatewayUpstreamsState = updated;
+        }
+      })
+    );
+    await persistCloudAuthNow();
+    const allModels = buildAllModelsForReq(req);
+    const online = allModels.filter((m) => m.online).length;
+    return res.json({
+      ok: true,
+      gateway: buildGatewayStatusWithKeyInfo(),
+      upstreams: localFreeLlmApiGateway.getPublicPoolSnapshot(),
+      allModels,
+      summary: {
+        total: allModels.length,
+        online,
+        offline: Math.max(0, allModels.length - online),
+      },
+    });
+  } catch {
+    return res.status(502).json({ ok: false, error: 'Unable to check Online/Offline status across models.' });
   }
 });
 
@@ -4520,19 +4584,29 @@ app.post('/api/admin/freellmapi/upstreams/:id/test', requireAdmin, async (req, r
   try {
     await hydrateCloudState(false);
     const id = String(req.params.id || '').trim();
-    const result = await localFreeLlmApiGateway.testUpstreamById(id);
+    const specificModel = req.body && typeof req.body.modelId === 'string'
+      ? sanitizeChatText(req.body.modelId, 140)
+      : '';
+    const result = await localFreeLlmApiGateway.testUpstreamById(id, specificModel);
+    const allModels = buildAllModelsForReq(req);
     if (!result.ok) {
       return res.status(result.status === 404 ? 404 : 502).json({
         ok: false,
         latencyMs: result.latencyMs || 0,
         error: result.error || 'Upstream test failed.',
+        gateway: buildGatewayStatusWithKeyInfo(),
+        upstreams: localFreeLlmApiGateway.getPublicPoolSnapshot(),
+        allModels,
       });
     }
     return res.json({
       ok: true,
-      model: result.model || '',
+      model: result.model || specificModel || '',
       latencyMs: result.latencyMs || 0,
       reply: sanitizeChatText(result.text || 'OK', 120),
+      gateway: buildGatewayStatusWithKeyInfo(),
+      upstreams: localFreeLlmApiGateway.getPublicPoolSnapshot(),
+      allModels,
     });
   } catch {
     return res.status(502).json({ ok: false, error: 'Unable to test upstream key.' });

@@ -1,6 +1,7 @@
 (function () {
   const STORAGE_KEY = 'mf_store_chat_history_v1';
   const LANG_STORAGE_KEY = 'mf_store_chat_lang_v1';
+  const CALLOUT_DISMISS_KEY = 'mf_store_chat_callout_dismissed_v1';
   const MAX_STORED_MESSAGES = 60;
   const MAX_SEND_MESSAGES = 20;
   const MAX_INPUT_CHARS = 8000;
@@ -28,6 +29,9 @@
       retry: 'Retry',
       placeholder: 'Ask in any language (Khmer, English...)...',
       welcomeTitle: 'Hi! How can I help you?',
+      calloutHi: 'Hi! How can I help you?',
+      calloutSub: "I'm Ai Assistant DarkRed Mediafire Store",
+      authorLabel: 'Ai Assistant · DarkRed Mediafire Store',
       welcomeStore: 'Ask about Mods, APKs, XAPKs, ZIPs, LUA scripts, file sizes, or installation help in any language.',
       welcomeMod: 'Ask anything about "{mod}", file size, download steps, or other Store releases in any language.',
       langMenuTitle: 'Change All Language',
@@ -63,6 +67,9 @@
       retry: 'សាកល្បងម្ដងទៀត',
       placeholder: 'សួរជាភាសាខ្មែរ...',
       welcomeTitle: 'សួស្តី! តើខ្ញុំអាចជួយអ្វីបានខ្លះ?',
+      calloutHi: 'Hi! How can I help you?',
+      calloutSub: "I'm Ai Assistant DarkRed Mediafire Store",
+      authorLabel: 'Ai Assistant · DarkRed Mediafire Store',
       welcomeStore: 'សួរអំពី Mods, APK, XAPK, ZIP, ស្គ្រីប LUA, ទំហំឯកសារ ឬរបៀបដំឡើង។',
       welcomeMod: 'សួរអ្វីក៏បានអំពី "{mod}", ទំហំឯកសារ, របៀបទាញយក ឬកម្មវិធីផ្សេងៗក្នុង Store។',
       langMenuTitle: 'ប្តូរភាសាទាំងអស់ (Change All Language)',
@@ -98,6 +105,9 @@
       retry: 'Retry',
       placeholder: 'Ask a question in English...',
       welcomeTitle: 'Hi! How can I help you?',
+      calloutHi: 'Hi! How can I help you?',
+      calloutSub: "I'm Ai Assistant DarkRed Mediafire Store",
+      authorLabel: 'Ai Assistant · DarkRed Mediafire Store',
       welcomeStore: 'Ask about Mods, APKs, XAPKs, ZIPs, LUA scripts, file sizes, or installation help.',
       welcomeMod: 'Ask anything about "{mod}", file size, download steps, or other Store releases.',
       langMenuTitle: 'Change All Language',
@@ -638,10 +648,17 @@
   let isExpanded = false;
   let isLangMenuOpen = false;
   let lastFailedText = '';
+  let isCalloutDismissed = false;
+  try {
+    isCalloutDismissed = window.sessionStorage.getItem(CALLOUT_DISMISS_KEY) === '1';
+  } catch {
+    isCalloutDismissed = false;
+  }
   let assistantStatus = {
     loaded: false,
     configured: true,
     activeModel: '',
+    activeModelOnline: true,
   };
 
   function loadHistory() {
@@ -1025,6 +1042,35 @@
   panel.appendChild(errorBar);
   panel.appendChild(form);
 
+  // Floating greeting callout emerging above the launcher button
+  const callout = document.createElement('div');
+  callout.id = 'ai-chat-callout';
+  callout.className = 'ai-chat-callout';
+  callout.setAttribute('role', 'region');
+  callout.setAttribute('aria-label', 'Store AI Assistant greeting');
+
+  const calloutBtn = document.createElement('button');
+  calloutBtn.type = 'button';
+  calloutBtn.className = 'ai-chat-callout-btn';
+
+  const calloutHi = document.createElement('div');
+  calloutHi.className = 'ai-chat-callout-hi';
+
+  const calloutSub = document.createElement('div');
+  calloutSub.className = 'ai-chat-callout-sub';
+
+  calloutBtn.appendChild(calloutHi);
+  calloutBtn.appendChild(calloutSub);
+
+  const calloutClose = document.createElement('button');
+  calloutClose.type = 'button';
+  calloutClose.className = 'ai-chat-callout-close';
+  calloutClose.setAttribute('aria-label', 'Dismiss greeting');
+  calloutClose.textContent = '×';
+
+  callout.appendChild(calloutBtn);
+  callout.appendChild(calloutClose);
+
   // Launcher button
   const launcher = document.createElement('button');
   launcher.type = 'button';
@@ -1050,8 +1096,13 @@
 
   root.appendChild(backdrop);
   root.appendChild(panel);
+  root.appendChild(callout);
   root.appendChild(launcher);
   document.body.appendChild(root);
+
+  function syncCalloutVisibility() {
+    callout.hidden = isOpen || isCalloutDismissed;
+  }
 
   function syncSubtitle() {
     const pack = getLangPack(currentLang);
@@ -1061,11 +1112,12 @@
       return;
     }
     if (!assistantStatus.configured) {
-      subEl.textContent = 'Add AI provider in Admin Panel to chat';
+      subEl.textContent = 'Offline · Add AI provider in Admin Panel';
       return;
     }
     if (assistantStatus.activeModel) {
-      subEl.textContent = base + ' · ' + assistantStatus.activeModel;
+      const stateLabel = assistantStatus.activeModelOnline ? 'Online' : 'Offline';
+      subEl.textContent = base + ' · ' + assistantStatus.activeModel + ' · ' + stateLabel;
       return;
     }
     subEl.textContent = base;
@@ -1112,6 +1164,8 @@
     const pack = getLangPack(currentLang);
     titleEl.textContent = pack.title;
     launcherLabel.textContent = pack.launcher;
+    calloutHi.textContent = pack.calloutHi || 'Hi! How can I help you?';
+    calloutSub.textContent = pack.calloutSub || "I'm Ai Assistant DarkRed Mediafire Store";
     langBtnLabel.textContent = pack.short;
     langBtn.classList.toggle('is-active', currentLang !== 'auto');
     clearBtn.textContent = pack.clear;
@@ -1123,6 +1177,7 @@
     langMenuTitle.textContent = pack.langMenuTitle;
     langSearch.placeholder = pack.langSearchPlaceholder;
     panel.dir = currentLang === 'ar' ? 'rtl' : 'ltr';
+    syncCalloutVisibility();
     syncSubtitle();
     renderLanguageOptions();
     renderMessages();
@@ -1155,6 +1210,7 @@
           loaded: true,
           configured: Boolean(data.configured),
           activeModel: typeof data.activeModel === 'string' ? data.activeModel : '',
+          activeModelOnline: typeof data.activeModelOnline === 'boolean' ? data.activeModelOnline : Boolean(data.configured),
         };
         if (Number(data.maxInputChars) > 0) {
           inputEl.maxLength = Number(data.maxInputChars);
@@ -1262,6 +1318,14 @@
 
       const bubble = document.createElement('div');
       bubble.className = 'ai-msg-bubble';
+
+      if (msg.role === 'assistant') {
+        const author = document.createElement('div');
+        author.className = 'ai-msg-author';
+        author.textContent = pack.authorLabel || 'Ai Assistant · DarkRed Mediafire Store';
+        bubble.appendChild(author);
+      }
+
       bubble.appendChild(buildMessageBody(msg.content));
 
       if (msg.role === 'assistant') {
@@ -1314,6 +1378,7 @@
     backdrop.hidden = !isOpen;
     launcher.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
     root.classList.toggle('is-open', isOpen);
+    syncCalloutVisibility();
     if (!isOpen) {
       setLangMenuOpen(false);
     }
@@ -1444,6 +1509,17 @@
     expandBtn.textContent = isExpanded ? pack.compact : pack.expand;
     expandBtn.setAttribute('aria-label', isExpanded ? pack.compact : pack.expand);
     scrollToBottom();
+  });
+
+  calloutBtn.addEventListener('click', () => setOpen(true));
+  calloutClose.addEventListener('click', () => {
+    isCalloutDismissed = true;
+    try {
+      window.sessionStorage.setItem(CALLOUT_DISMISS_KEY, '1');
+    } catch {
+      // Ignore storage errors
+    }
+    syncCalloutVisibility();
   });
 
   launcher.addEventListener('click', () => setOpen(!isOpen));
