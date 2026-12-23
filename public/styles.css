@@ -2572,6 +2572,129 @@ button, input, select, textarea {
   padding: 0;
 }
 
+.ai-chat-lang-btn {
+  gap: 5px;
+  padding: 6px 9px;
+}
+
+.ai-chat-lang-btn.is-active {
+  color: var(--text);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.ai-chat-lang-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-elevated);
+  max-height: 290px;
+  flex-shrink: 0;
+}
+
+.ai-chat-lang-menu[hidden] {
+  display: none;
+}
+
+.ai-chat-lang-menu-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ai-chat-lang-menu-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.ai-chat-lang-close {
+  border: 1px solid var(--border);
+  background: var(--surface-input);
+  color: var(--text-muted);
+  border-radius: 6px;
+  width: 26px;
+  height: 26px;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.ai-chat-lang-close:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.ai-chat-lang-search {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface-input);
+  color: var(--text);
+  font-family: var(--font-chat);
+  font-size: 13px;
+}
+
+.ai-chat-lang-search:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.ai-chat-lang-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.ai-chat-lang-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 9px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface-input);
+  color: var(--text);
+  font-family: var(--font-chat);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms var(--ease), background-color 140ms var(--ease);
+}
+
+.ai-chat-lang-option:hover {
+  border-color: var(--border-strong);
+  background: var(--surface);
+}
+
+.ai-chat-lang-option.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 700;
+}
+
+.ai-chat-lang-opt-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-chat-lang-opt-code {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
 .ai-chat-messages {
   flex: 1 1 auto;
   overflow-y: auto;

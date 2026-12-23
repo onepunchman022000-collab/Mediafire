@@ -30,9 +30,9 @@ services:
       - key: CLOUDFLARE_DOWNLOAD_WORKER_URL
         sync: false
       - key: FREELLMAPI_BASE_URL
-        value: "https://key-instant-curriculum-mostly.trycloudflare.com"
+        value: "https://darkred-mediafire-gic8.onrender.com"
       - key: FREELLMAPI_MODELS_URL
-        value: "https://key-instant-curriculum-mostly.trycloudflare.com/v1/models"
+        value: "https://darkred-mediafire-gic8.onrender.com/v1/models"
       - key: FREELLMAPI_API_KEY
         sync: false
       - key: FREELLMAPI_MODEL

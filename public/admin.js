@@ -3742,6 +3742,8 @@
     }
   }
 
+  const DEFAULT_RENDER_FREELLMAPI_URL = 'https://darkred-mediafire-gic8.onrender.com';
+
   function syncAiProtocolHint() {
     const protoEl = document.getElementById('ai-prov-protocol');
     const hint = document.getElementById('ai-prov-endpoint-hint');
@@ -3749,7 +3751,7 @@
     const isAnthropic = protoEl && protoEl.value === 'anthropic';
     hint.textContent = (isAnthropic
       ? 'Calls <base URL>/v1/messages'
-      : 'Calls <base URL>/v1/chat/completions') + ' — enter your FreeLLMAPI gateway domain, not this Store URL.';
+      : 'Calls <base URL>/v1/chat/completions') + ' — Render URL: ' + DEFAULT_RENDER_FREELLMAPI_URL;
   }
 
   function validateClientProviderUrl(rawUrl, fieldLabel) {
@@ -3904,8 +3906,8 @@
       ? 'Edit ' + (p.name || 'Provider')
       : 'Add provider';
     document.getElementById('ai-prov-name').value = p.name || 'Freellmapi';
-    document.getElementById('ai-prov-base-url').value = p.baseUrl || 'https://key-instant-curriculum-mostly.trycloudflare.com';
-    document.getElementById('ai-prov-models-url').value = p.modelsUrl || p.resolvedModelsUrl || 'https://key-instant-curriculum-mostly.trycloudflare.com/v1/models';
+    document.getElementById('ai-prov-base-url').value = p.baseUrl || DEFAULT_RENDER_FREELLMAPI_URL;
+    document.getElementById('ai-prov-models-url').value = p.modelsUrl || p.resolvedModelsUrl || (DEFAULT_RENDER_FREELLMAPI_URL + '/v1/models');
     document.getElementById('ai-prov-protocol').value = p.protocol === 'anthropic' ? 'anthropic' : 'openai';
     const keyInput = document.getElementById('ai-prov-api-key');
     keyInput.value = '';
@@ -4258,6 +4260,17 @@
   if (aiCloseBtn) aiCloseBtn.addEventListener('click', closeAiProviderModal);
   const aiCancelBtn = document.getElementById('ai-prov-cancel-btn');
   if (aiCancelBtn) aiCancelBtn.addEventListener('click', closeAiProviderModal);
+  const aiRenderPresetBtn = document.getElementById('ai-prov-render-preset-btn');
+  if (aiRenderPresetBtn) {
+    aiRenderPresetBtn.addEventListener('click', () => {
+      const baseInp = document.getElementById('ai-prov-base-url');
+      const modelsInp = document.getElementById('ai-prov-models-url');
+      if (baseInp) baseInp.value = DEFAULT_RENDER_FREELLMAPI_URL;
+      if (modelsInp) modelsInp.value = DEFAULT_RENDER_FREELLMAPI_URL + '/v1/models';
+      setBanner('ai-prov-banner', '', '');
+      showToast('Filled Render FreeLLMAPI URL.', 'ok');
+    });
+  }
   const aiForm = document.getElementById('ai-prov-form');
   if (aiForm) aiForm.addEventListener('submit', saveAiProviderForm);
   const aiProtoEl = document.getElementById('ai-prov-protocol');

@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=20261229" />
+  <link rel="stylesheet" href="/styles.css?v=20261230" />
 </head>
 <body>
   <header id="admin-topbar" class="topbar" hidden>
@@ -547,7 +547,7 @@
       <div class="modal-head">
         <div>
           <h2 id="ai-provider-modal-title" class="panel-title">Add provider</h2>
-          <p class="mod-cell-file">Connect your FreeLLMAPI gateway domain and choose models for the Store AI Assistant.</p>
+          <p class="mod-cell-file">Connect your Render FreeLLMAPI gateway (https://darkred-mediafire-gic8.onrender.com) and choose models for the Store AI Assistant.</p>
         </div>
         <button type="button" id="ai-prov-close-btn" class="btn btn-ghost" style="min-height:36px;padding:6px 12px;">Close</button>
       </div>
@@ -565,9 +565,12 @@
           </div>
 
           <div class="field">
-            <label class="field-label" for="ai-prov-base-url">Base URL</label>
-            <input id="ai-prov-base-url" class="input mono" type="url" maxlength="400" placeholder="https://key-instant-curriculum-mostly.trycloudflare.com" required />
-            <span id="ai-prov-endpoint-hint" class="photo-hint mono">Calls &lt;base URL&gt;/v1/chat/completions — use your FreeLLMAPI gateway domain, not this Store URL.</span>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+              <label class="field-label" for="ai-prov-base-url" style="margin:0;">Base URL</label>
+              <button type="button" id="ai-prov-render-preset-btn" class="ai-models-link-btn">Use Render URL</button>
+            </div>
+            <input id="ai-prov-base-url" class="input mono" type="url" maxlength="400" placeholder="https://darkred-mediafire-gic8.onrender.com" required />
+            <span id="ai-prov-endpoint-hint" class="photo-hint mono">Calls &lt;base URL&gt;/v1/chat/completions — Render URL: https://darkred-mediafire-gic8.onrender.com</span>
           </div>
 
           <div class="field">
@@ -668,6 +671,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/cropper.js"></script>
-  <script src="/admin.js?v=20261229"></script>
+  <script src="/admin.js?v=20261230"></script>
 </body>
 </html>

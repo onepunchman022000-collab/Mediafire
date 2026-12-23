@@ -50,8 +50,33 @@ const CHAT_WINDOW_MS = 60 * 1000;
 const MAX_CHAT_REQUESTS_PER_WINDOW = 20;
 const MAX_CHAT_HISTORY_MESSAGES = 24;
 const MAX_CHAT_MESSAGE_CHARS = 8000;
-const CHAT_TIMEOUT_MS = 45 * 1000;
+const CHAT_TIMEOUT_MS = 60 * 1000;
 const chatRateBuckets = new Map();
+
+const ASSISTANT_LANGUAGES = {
+  auto: { code: 'auto', label: 'Auto (All Languages)', promptName: '' },
+  km: { code: 'km', label: 'ភាសាខ្មែរ (Khmer)', promptName: 'Khmer (ភាសាខ្មែរ)' },
+  en: { code: 'en', label: 'English', promptName: 'English' },
+  th: { code: 'th', label: 'ภาษาไทย (Thai)', promptName: 'Thai (ภาษาไทย)' },
+  vi: { code: 'vi', label: 'Tiếng Việt (Vietnamese)', promptName: 'Vietnamese (Tiếng Việt)' },
+  zh: { code: 'zh', label: '中文 (Chinese)', promptName: 'Chinese (中文)' },
+  ja: { code: 'ja', label: '日本語 (Japanese)', promptName: 'Japanese (日本語)' },
+  ko: { code: 'ko', label: '한국어 (Korean)', promptName: 'Korean (한국어)' },
+  id: { code: 'id', label: 'Bahasa Indonesia', promptName: 'Indonesian (Bahasa Indonesia)' },
+  ms: { code: 'ms', label: 'Bahasa Melayu', promptName: 'Malay (Bahasa Melayu)' },
+  fr: { code: 'fr', label: 'Français (French)', promptName: 'French (Français)' },
+  es: { code: 'es', label: 'Español (Spanish)', promptName: 'Spanish (Español)' },
+  de: { code: 'de', label: 'Deutsch (German)', promptName: 'German (Deutsch)' },
+  ru: { code: 'ru', label: 'Русский (Russian)', promptName: 'Russian (Русский)' },
+  ar: { code: 'ar', label: 'العربية (Arabic)', promptName: 'Arabic (العربية)' },
+  hi: { code: 'hi', label: 'हिन्दी (Hindi)', promptName: 'Hindi (हिन्दी)' },
+  pt: { code: 'pt', label: 'Português (Portuguese)', promptName: 'Portuguese (Português)' },
+};
+
+function normalizeAssistantLanguage(rawLang) {
+  const code = String(rawLang || 'auto').trim().toLowerCase().slice(0, 12);
+  return Object.prototype.hasOwnProperty.call(ASSISTANT_LANGUAGES, code) ? code : 'auto';
+}
 
 function resolveMongoDbName(uri, explicitName) {
   if (explicitName) return explicitName.slice(0, 64);
@@ -2795,7 +2820,7 @@ function checkProviderUrlSafety(rawUrl, req, fieldLabel = 'Base URL') {
   if (selfHostPorts.has(`${host}:${port}`)) {
     return {
       ok: false,
-      error: `Do not enter this Store server URL (${host}:${port}) as the ${fieldLabel}. Enter your FreeLLMAPI gateway domain instead (for example https://llm.yourdomain.dpdns.org).`,
+      error: `Do not enter this Store server URL (${host}:${port}) as the ${fieldLabel}. Enter your FreeLLMAPI Render URL instead (for example https://darkred-mediafire-gic8.onrender.com).`,
     };
   }
   if (isPrivateOrLocalHostname(host)) {
@@ -3142,10 +3167,10 @@ function describeUpstreamFetchError(err, fallbackMsg, targetUrl = '') {
       isLocalTarget = isLoopbackLocalhost(u.hostname);
     } catch {}
     if (isLocalTarget && (process.env.RENDER || process.env.RENDER_EXTERNAL_HOSTNAME)) {
-      return `Connection refused at ${originLabel || 'localhost'} on the Render cloud server. Render cannot reach localhost on your phone directly — run the Store locally on the same device as FreeLLMAPI, or expose it with Cloudflare Tunnel (cloudflared tunnel --url ${originLabel || 'http://localhost:3001'}) and paste that HTTPS URL.`;
+      return `Connection refused at ${originLabel || 'localhost'} on Render. Use your Render FreeLLMAPI URL (https://darkred-mediafire-gic8.onrender.com) in Admin Panel instead of localhost.`;
     }
     if (isLocalTarget) {
-      return `Connection refused at ${originLabel || 'localhost'}. Make sure FreeLLMAPI is running on that port.`;
+      return `Connection refused at ${originLabel || 'localhost'}. Make sure FreeLLMAPI is running on that port, or use https://darkred-mediafire-gic8.onrender.com.`;
     }
     return 'Connection refused by the AI gateway. Make sure FreeLLMAPI is running.';
   }
@@ -3258,12 +3283,14 @@ async function callAiProviderChat({ chatUrl, apiKey, authHeader, protocol, model
   };
 }
 
-function buildStoreAssistantSystemPrompt(mods, contextModId, customInstructions = '') {
+function buildStoreAssistantSystemPrompt(mods, contextModId, customInstructions = '', preferredLanguage = 'auto') {
   const list = Array.isArray(mods) ? mods : [];
   const totalMods = list.length;
   const catalogLimit = 120;
   const focused = contextModId ? list.find((m) => m && m.id === contextModId) : null;
   const cleanCustom = sanitizeUnlimitedText(customInstructions);
+  const langCode = normalizeAssistantLanguage(preferredLanguage);
+  const langInfo = ASSISTANT_LANGUAGES[langCode] || ASSISTANT_LANGUAGES.auto;
   const totalLoves = list.reduce((sum, m) => sum + (Number(m && m.loveCount) || 0), 0);
   const totalDownloads = list.reduce((sum, m) => sum + (Number(m && m.downloadCount) || 0), 0);
   const topCatalog = list.slice(0, catalogLimit).map((m, idx) => {
@@ -3304,9 +3331,11 @@ function buildStoreAssistantSystemPrompt(mods, contextModId, customInstructions 
     ? `ADMIN SYSTEM INSTRUCTIONS (Follow these instructions carefully):\n${cleanCustom}`
     : '';
 
-  const languageRule = cleanCustom
-    ? 'LANGUAGE & STYLE RULE: Follow the Admin System Instructions above first. If no language is specified there, reply clearly in the user\'s language (English or Khmer).'
-    : 'LANGUAGE RULE (IMPORTANT): Reply clearly and helpfully in the user\'s language (English or Khmer).';
+  const languageRule = langInfo.promptName
+    ? `USER SELECTED LANGUAGE (PRIORITY): The visitor selected "${langInfo.promptName}" in the Assistant Language Switcher. Reply completely, naturally, and clearly in ${langInfo.promptName} (keep release titles, filenames, and /share/... links exact).`
+    : cleanCustom
+      ? 'LANGUAGE & STYLE RULE: Follow the Admin System Instructions above first. If no language is specified there, reply clearly in whichever language the user writes in.'
+      : 'LANGUAGE RULE (IMPORTANT): Reply clearly and helpfully in whichever language the user writes in (Khmer, English, or any other language).';
 
   return [
     `You are the upgraded Store AI Assistant for ${SITE_NAME}.`,
@@ -3395,9 +3424,10 @@ app.post('/api/chat', async (req, res) => {
     }
 
     const contextModId = sanitizeChatText(body.contextModId || '', 160);
+    const preferredLanguage = normalizeAssistantLanguage(body.language);
     const deviceTokens = getDeviceTokens(req, res, false);
     const { merged } = await getMergedMods(deviceTokens, false);
-    const systemPrompt = buildStoreAssistantSystemPrompt(merged, contextModId, cfg.systemInstructions);
+    const systemPrompt = buildStoreAssistantSystemPrompt(merged, contextModId, cfg.systemInstructions, preferredLanguage);
 
     const result = await callAiProviderChat({
       chatUrl: cfg.chatUrl,
@@ -3565,7 +3595,7 @@ app.post('/api/admin/ai-provider/models', requireAdmin, async (req, res) => {
     const apiKey = String(body.apiKey || '').trim() || existing.apiKey || '';
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 18000);
+    const timeoutId = setTimeout(() => controller.abort(), 45000);
     let upstreamRes;
     let rawText = '';
     try {
@@ -3651,7 +3681,7 @@ app.post('/api/admin/ai-provider/test', requireAdmin, async (req, res) => {
       systemPrompt: 'You are testing connectivity. Reply briefly with "OK".',
       messages: [{ role: 'user', content: 'Say OK.' }],
       maxTokens: 256,
-      timeoutMs: 20000,
+      timeoutMs: 45000,
     });
 
     if (!result.ok) {
@@ -3986,7 +4016,7 @@ app.get('/share/:id', async (req, res) => {
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+Khmer:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=20261229" />
+  <link rel="stylesheet" href="/styles.css?v=20261230" />
 </head>
 <body class="share-body" data-context-mod-id="${escapeHtml(mod.id)}" data-context-mod-title="${escapeHtml(mod.title)}">
   <main class="share-shell">
@@ -4035,7 +4065,7 @@ app.get('/share/:id', async (req, res) => {
     </article>
   </main>
   <script src="/share.js"></script>
-  <script src="/assistant.js?v=20261229"></script>
+  <script src="/assistant.js?v=20261230"></script>
 </body>
 </html>`);
   } catch {
