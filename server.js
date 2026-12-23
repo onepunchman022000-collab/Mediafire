@@ -62,7 +62,7 @@ const CHAT_WINDOW_MS = 60 * 1000;
 const MAX_CHAT_REQUESTS_PER_WINDOW = 20;
 const MAX_CHAT_HISTORY_MESSAGES = 24;
 const MAX_CHAT_MESSAGE_CHARS = 8000;
-const CHAT_TIMEOUT_MS = 60 * 1000;
+const CHAT_TIMEOUT_MS = 24 * 1000;
 const chatRateBuckets = new Map();
 
 const ASSISTANT_LANGUAGES = {
@@ -2749,6 +2749,10 @@ app.get('/admin/', (_req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'admin.html'));
 });
 
+if (FREELLMAPI_LOCAL_ENABLED) {
+  app.use('/v1', localFreeLlmApiGateway.publicV1AuthMiddleware, localFreeLlmApiGateway.v1Router);
+}
+
 app.use(
   express.static(path.join(__dirname, 'public'), {
     extensions: ['html'],
@@ -2865,6 +2869,7 @@ function getRequestHostPorts(req) {
   }
   hostPorts.add(`localhost:${selfPortStr}`);
   hostPorts.add(`127.0.0.1:${selfPortStr}`);
+  hostPorts.add(`0.0.0.0:${selfPortStr}`);
   return hostPorts;
 }
 
@@ -3483,11 +3488,13 @@ app.get('/api/chat/status', async (req, res) => {
     await hydrateCloudState(false);
     const cfg = getEffectiveAiProviderConfig(req);
     const gwStatus = localFreeLlmApiGateway.getStatus();
+    const hasBuiltInFallback = Boolean(FREELLMAPI_LOCAL_ENABLED && localFreeLlmApiGateway.hasActiveUpstreams());
+    const configured = Boolean((cfg.configured && cfg.chatUrl) || hasBuiltInFallback);
     return res.json({
       ok: true,
-      configured: Boolean(cfg.configured && cfg.chatUrl),
-      activeModel: cfg.configured && cfg.chatUrl ? (cfg.activeModel || 'auto') : '',
-      builtInGatewayRunning: gwStatus.running,
+      configured,
+      activeModel: configured ? (cfg.activeModel || 'auto') : '',
+      builtInGatewayRunning: Boolean(gwStatus.running || FREELLMAPI_LOCAL_ENABLED),
       activeUpstreams: gwStatus.activeUpstreams,
       storeName: SITE_NAME,
       maxInputChars: MAX_CHAT_MESSAGE_CHARS,
@@ -3517,7 +3524,16 @@ app.post('/api/chat', async (req, res) => {
 
     await hydrateCloudState(false);
     const cfg = getEffectiveAiProviderConfig(req);
-    if (!cfg.configured || !cfg.chatUrl) {
+    const canFallbackToBuiltIn = Boolean(FREELLMAPI_LOCAL_ENABLED && localFreeLlmApiGateway.hasActiveUpstreams());
+    const isBuiltIn = Boolean(
+      FREELLMAPI_LOCAL_ENABLED &&
+      (isBuiltInLocalGatewayUrl(cfg.baseUrl) ||
+        isBuiltInLocalGatewayUrl(cfg.chatUrl) ||
+        isSelfStoreUrl(cfg.baseUrl, req) ||
+        isSelfStoreUrl(cfg.chatUrl, req))
+    );
+
+    if (!isBuiltIn && (!cfg.configured || !cfg.chatUrl) && !canFallbackToBuiltIn) {
       return res.status(503).json({
         ok: false,
         code: 'NOT_CONFIGURED',
@@ -3550,17 +3566,68 @@ app.post('/api/chat', async (req, res) => {
     const { merged } = await getMergedMods(deviceTokens, false);
     const systemPrompt = buildStoreAssistantSystemPrompt(merged, contextModId, cfg.systemInstructions, preferredLanguage);
 
-    const result = await callAiProviderChat({
-      chatUrl: cfg.chatUrl,
-      apiKey: cfg.apiKey,
-      authHeader: cfg.authHeader,
-      protocol: cfg.protocol,
-      model: cfg.activeModel || 'auto',
-      systemPrompt,
-      messages: cleanMessages,
-      maxTokens: 1800,
-      timeoutMs: CHAT_TIMEOUT_MS,
-    });
+    const runBuiltInInProcess = async (requestedModel) => {
+      const gwRes = await localFreeLlmApiGateway.executeCompletion({
+        model: requestedModel || 'auto',
+        systemText: systemPrompt,
+        messages: cleanMessages,
+        maxTokens: 1800,
+        temperature: 0.4,
+      });
+      if (!gwRes.ok) {
+        return {
+          ok: false,
+          status: gwRes.status === 503 ? 503 : 502,
+          error: gwRes.error || 'Built-in FreeLLMAPI failed to respond.',
+        };
+      }
+      return {
+        ok: true,
+        reply: gwRes.text,
+        model: gwRes.model || requestedModel || 'auto',
+      };
+    };
+
+    let result;
+    if (isBuiltIn || !cfg.chatUrl) {
+      result = await runBuiltInInProcess(cfg.activeModel || 'auto');
+    } else {
+      try {
+        result = await callAiProviderChat({
+          chatUrl: cfg.chatUrl,
+          apiKey: cfg.apiKey,
+          authHeader: cfg.authHeader,
+          protocol: cfg.protocol,
+          model: cfg.activeModel || 'auto',
+          systemPrompt,
+          messages: cleanMessages,
+          maxTokens: 1800,
+          timeoutMs: CHAT_TIMEOUT_MS,
+        });
+      } catch (fetchErr) {
+        result = {
+          ok: false,
+          status: 502,
+          error: describeUpstreamFetchError(
+            fetchErr,
+            'Unable to reach the AI provider gateway right now.',
+            cfg.chatUrl
+          ),
+        };
+      }
+
+      if (!result.ok && canFallbackToBuiltIn && (!result.status || result.status >= 500 || result.status === 404)) {
+        const fallbackRes = await runBuiltInInProcess('auto');
+        if (fallbackRes.ok) {
+          result = fallbackRes;
+        } else if (fallbackRes.error) {
+          result = {
+            ...fallbackRes,
+            error: `${result.error} (Built-in fallback: ${fallbackRes.error})`,
+          };
+        }
+      }
+    }
 
     if (!result.ok) {
       return res.status(result.status === 503 ? 503 : 502).json({
@@ -3711,6 +3778,19 @@ app.post('/api/admin/ai-provider/models', requireAdmin, async (req, res) => {
       return res.status(400).json({ ok: false, error: 'Enter a valid Base URL or Models URL first.' });
     }
 
+    if (
+      FREELLMAPI_LOCAL_ENABLED &&
+      (isBuiltInLocalGatewayUrl(resolvedModelsUrl) || isBuiltInLocalGatewayUrl(baseUrl))
+    ) {
+      const models = extractProviderModelsList(localFreeLlmApiGateway.buildModelsCatalog());
+      return res.json({
+        ok: true,
+        modelsUrl: resolvedModelsUrl,
+        count: models.length,
+        models,
+      });
+    }
+
     const authHeader = normalizeProviderAuthHeader(body.authHeader || existing.authHeader);
     const protocol = normalizeProviderProtocol(body.protocol || existing.protocol, baseUrl);
     const apiKey = String(body.apiKey || '').trim() || existing.apiKey || '';
@@ -3794,6 +3874,34 @@ app.post('/api/admin/ai-provider/test', requireAdmin, async (req, res) => {
       return res.status(400).json({ ok: false, error: 'Enter a valid http:// or https:// Base URL first.' });
     }
 
+    if (
+      FREELLMAPI_LOCAL_ENABLED &&
+      (isBuiltInLocalGatewayUrl(baseUrl) || isBuiltInLocalGatewayUrl(chatUrl))
+    ) {
+      const startedAt = Date.now();
+      const gwRes = await localFreeLlmApiGateway.executeCompletion({
+        model,
+        systemText: 'You are testing connectivity. Reply briefly with "OK".',
+        messages: [{ role: 'user', content: 'Say OK.' }],
+        maxTokens: 256,
+        temperature: 0.2,
+      });
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      if (!gwRes.ok) {
+        return res.status(gwRes.status === 503 ? 503 : 502).json({
+          ok: false,
+          latencyMs,
+          error: gwRes.error,
+        });
+      }
+      return res.json({
+        ok: true,
+        model: gwRes.model || model,
+        latencyMs,
+        reply: sanitizeChatText(gwRes.text, 120),
+      });
+    }
+
     const result = await callAiProviderChat({
       chatUrl,
       apiKey,
@@ -3803,7 +3911,7 @@ app.post('/api/admin/ai-provider/test', requireAdmin, async (req, res) => {
       systemPrompt: 'You are testing connectivity. Reply briefly with "OK".',
       messages: [{ role: 'user', content: 'Say OK.' }],
       maxTokens: 256,
-      timeoutMs: 45000,
+      timeoutMs: 24000,
     });
 
     if (!result.ok) {

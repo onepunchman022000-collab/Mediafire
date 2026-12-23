@@ -6,13 +6,14 @@ export const GATEWAY_PROVIDERS = {
   gemini: {
     type: 'gemini',
     label: 'Google Gemini',
-    defaultModel: 'gemini-helium',
+    defaultModel: 'gemini-2.5-flash',
     envVars: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
     models: [
-      { id: 'gemini-helium', name: 'Gemini Helium (Fast & Balanced)', ownedBy: 'google', contextWindow: 1000000 },
+      { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash (Recommended)', ownedBy: 'google', contextWindow: 1000000 },
+      { id: 'gemini-2.5-flash-lite', name: 'Gemini 2.5 Flash Lite', ownedBy: 'google', contextWindow: 1000000 },
+      { id: 'gemini-2.0-flash', name: 'Gemini 2.0 Flash', ownedBy: 'google', contextWindow: 1000000 },
+      { id: 'gemini-helium', name: 'Gemini Helium', ownedBy: 'google', contextWindow: 1000000 },
       { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', ownedBy: 'google', contextWindow: 1000000 },
-      { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite', ownedBy: 'google', contextWindow: 1000000 },
-      { id: 'gemini-4-neon', name: 'Gemini 4 Neon', ownedBy: 'google', contextWindow: 1000000 },
     ],
   },
   groq: {
@@ -486,16 +487,16 @@ export async function fetchModelsForUpstream(upstream, timeoutMs = 15000) {
   }
 }
 
-async function callGeminiUpstream(upstream, { model, systemText, messages, timeoutMs }) {
+async function callGeminiUpstream(upstream, { model, systemText, messages, maxTokens, temperature, timeoutMs }) {
   const ai = new GoogleGenAI({
     apiKey: upstream.apiKey,
     apiVersion: 'v1beta',
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
-  const targetModel =
+  const requested =
     model && model !== 'auto' && model !== 'claude-sonnet-4-5' && !model.includes('/')
       ? model
-      : upstream.defaultModel || 'gemini-helium';
+      : upstream.defaultModel || 'gemini-2.5-flash';
 
   const userMessages = Array.isArray(messages) ? messages : [];
   let promptInput = '';
@@ -507,37 +508,92 @@ async function callGeminiUpstream(upstream, { model, systemText, messages, timeo
   } else {
     promptInput = extractTextFromMessages(userMessages);
   }
+  const cleanPrompt = promptInput || 'Hello';
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const interaction = await Promise.race([
-      ai.interactions.create({
-        model: targetModel,
-        input: promptInput || 'Hello',
-        ...(systemText ? { system_instruction: systemText } : {}),
-        store: false,
-      }),
-      new Promise((_, reject) => {
-        controller.signal.addEventListener('abort', () => {
-          const err = new Error('Gemini request timed out');
-          err.name = 'AbortError';
-          reject(err);
-        });
-      }),
-    ]);
-    const text = String(interaction && interaction.output_text ? interaction.output_text : '').trim();
-    if (!text) {
-      return { ok: false, status: 502, error: 'Gemini returned an empty reply.' };
-    }
-    return { ok: true, text, model: targetModel };
-  } catch (err) {
-    const status = Number(err && (err.status || err.statusCode)) || 502;
-    const msg = sanitizeStr((err && err.message) || 'Gemini upstream request failed.', 220);
-    return { ok: false, status, error: msg };
-  } finally {
-    clearTimeout(timer);
+  const candidates = [];
+  for (const m of [requested, upstream.defaultModel, 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-helium']) {
+    const clean = String(m || '').trim();
+    if (clean && !candidates.includes(clean)) candidates.push(clean);
   }
+
+  let lastStatus = 502;
+  let lastError = '';
+  const startedAt = Date.now();
+  const budgetMs = Math.max(5000, Number(timeoutMs) || 15000);
+
+  for (const candidateModel of candidates) {
+    const remaining = budgetMs - (Date.now() - startedAt);
+    if (remaining < 2000) break;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.min(remaining, 12000));
+    try {
+      const isCustomAlias = /^gemini-(helium|4-)/i.test(candidateModel);
+      if (!isCustomAlias && ai.models && typeof ai.models.generateContent === 'function') {
+        const res = await ai.models.generateContent({
+          model: candidateModel,
+          contents: cleanPrompt,
+          config: {
+            abortSignal: controller.signal,
+            ...(systemText ? { systemInstruction: systemText } : {}),
+            ...(Number(maxTokens) > 0 ? { maxOutputTokens: Math.min(8192, Number(maxTokens)) } : {}),
+            ...(typeof temperature === 'number' ? { temperature } : {}),
+          },
+        });
+        const text = String(res && res.text ? res.text : '').trim();
+        if (text) return { ok: true, text, model: candidateModel };
+      }
+
+      if (isCustomAlias && ai.interactions && typeof ai.interactions.create === 'function') {
+        const interaction = await Promise.race([
+          ai.interactions.create({
+            model: candidateModel,
+            input: cleanPrompt,
+            ...(systemText ? { system_instruction: systemText } : {}),
+            store: false,
+          }),
+          new Promise((_, reject) => {
+            controller.signal.addEventListener('abort', () => {
+              const err = new Error('Gemini request timed out');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          }),
+        ]);
+        const text = String(interaction && interaction.output_text ? interaction.output_text : '').trim();
+        if (text) return { ok: true, text, model: candidateModel };
+      }
+
+      if (!lastError) {
+        lastStatus = 502;
+        lastError = `Gemini (${candidateModel}) returned an empty reply.`;
+      }
+    } catch (err) {
+      const errStatus = Number(err && (err.status || err.statusCode)) || 502;
+      let rawMsg = String((err && err.message) || 'Gemini upstream request failed.');
+      if (rawMsg.trim().startsWith('{')) {
+        try {
+          const parsedErr = JSON.parse(rawMsg);
+          if (parsedErr && parsedErr.error && parsedErr.error.message) {
+            rawMsg = parsedErr.error.message;
+          }
+        } catch {}
+      }
+      const cleanErr = sanitizeStr(rawMsg, 220);
+      const isOpaqueHttpMeta = /"httpMeta"\s*:/.test(cleanErr);
+      if (!lastError || !isOpaqueHttpMeta) {
+        lastStatus = errStatus;
+        lastError = cleanErr;
+      }
+      if (errStatus === 401 || errStatus === 403 || errStatus === 429) {
+        return { ok: false, status: errStatus, error: cleanErr };
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return { ok: false, status: lastStatus, error: lastError || 'Gemini upstream request failed.' };
 }
 
 async function callAnthropicUpstream(upstream, { model, systemText, messages, maxTokens, temperature, timeoutMs }) {
@@ -849,7 +905,11 @@ export function createBuiltInFreeLlmApiGateway({
     }
 
     const errors = [];
+    const totalStarted = Date.now();
+    const totalBudgetMs = 22000;
     for (let i = 0; i < ordered.length; i += 1) {
+      const remainingMs = totalBudgetMs - (Date.now() - totalStarted);
+      if (remainingMs < 2500) break;
       const upstream = ordered[i];
       const useModel = i === 0 ? model : 'auto';
       const result = await invokeSingleUpstream(upstream, {
@@ -858,7 +918,7 @@ export function createBuiltInFreeLlmApiGateway({
         messages,
         maxTokens: maxTokens || 1800,
         temperature,
-        timeoutMs: 40000,
+        timeoutMs: Math.min(14000, remainingMs),
       });
       if (result.ok) {
         return result;
@@ -873,19 +933,29 @@ export function createBuiltInFreeLlmApiGateway({
     };
   }
 
-  function isTokenAuthorized(req) {
+  function isLoopbackRemote(req) {
+    const ip = String(req && (req.ip || (req.socket && req.socket.remoteAddress)) || '').toLowerCase();
+    return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+  }
+
+  function isTokenAuthorized(req, { requireTokenWhenRemote = false } = {}) {
     const explicitGatewayToken = String(process.env.FREELLMAPI_GATEWAY_TOKEN || '').trim();
     const accepted = new Set((typeof getAcceptedTokens === 'function' ? getAcceptedTokens() : []).filter(Boolean));
     if (explicitGatewayToken) accepted.add(explicitGatewayToken);
-    // If explicit gateway token isn't configured, local loopback requests work seamlessly with or without Bearer token
-    if (!explicitGatewayToken && accepted.size === 0) return true;
 
-    const authHeader = String(req.headers.authorization || '').trim();
+    const authHeader = String((req && req.headers && req.headers.authorization) || '').trim();
     const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
-    const xApiKey = String(req.headers['x-api-key'] || '').trim();
+    const xApiKey = String((req && req.headers && req.headers['x-api-key']) || '').trim();
     const presented = bearer || xApiKey;
 
-    if (!explicitGatewayToken && !presented) return true;
+    if (requireTokenWhenRemote && !isLoopbackRemote(req)) {
+      if (accepted.size === 0 || !presented) return false;
+    } else {
+      // If explicit gateway token isn't configured, local loopback requests work seamlessly with or without Bearer token
+      if (!explicitGatewayToken && accepted.size === 0) return true;
+      if (!explicitGatewayToken && !presented) return true;
+    }
+
     for (const candidate of accepted) {
       const a = Buffer.from(presented, 'utf8');
       const b = Buffer.from(candidate, 'utf8');
@@ -896,32 +966,15 @@ export function createBuiltInFreeLlmApiGateway({
     return false;
   }
 
-  const gwApp = express();
-  gwApp.use(express.json({ limit: '4mb' }));
+  const v1Router = express.Router();
+  v1Router.use(express.json({ limit: '4mb' }));
 
-  gwApp.get('/health', (_req, res) => {
-    const pool = getCombinedPool().filter((u) => u.enabled !== false);
-    res.json({
-      ok: true,
-      service: 'freellmapi-builtin',
-      port,
-      activeUpstreams: pool.length,
-    });
-  });
-
-  gwApp.use('/v1', (req, res, next) => {
-    if (!isTokenAuthorized(req)) {
-      return res.status(401).json({ error: { message: 'Invalid FreeLLMAPI gateway key.' } });
-    }
-    return next();
-  });
-
-  gwApp.get('/v1/models', (_req, res) => {
+  v1Router.get('/models', (_req, res) => {
     const models = buildModelsCatalog();
     return res.json({ object: 'list', data: models });
   });
 
-  gwApp.post('/v1/chat/completions', async (req, res) => {
+  v1Router.post('/chat/completions', async (req, res) => {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const requestedModel = sanitizeStr(body.model || 'auto', 140) || 'auto';
     const rawMsgs = Array.isArray(body.messages) ? body.messages : [];
@@ -972,7 +1025,7 @@ export function createBuiltInFreeLlmApiGateway({
     });
   });
 
-  gwApp.post('/v1/messages', async (req, res) => {
+  v1Router.post('/messages', async (req, res) => {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const requestedModel = sanitizeStr(body.model || 'auto', 140) || 'auto';
     const systemText = typeof body.system === 'string'
@@ -1018,7 +1071,7 @@ export function createBuiltInFreeLlmApiGateway({
     });
   });
 
-  gwApp.post('/v1/responses', async (req, res) => {
+  v1Router.post('/responses', async (req, res) => {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const requestedModel = sanitizeStr(body.model || 'auto', 140) || 'auto';
     const systemText = sanitizeStr(body.instructions || '', 16000);
@@ -1063,6 +1116,30 @@ export function createBuiltInFreeLlmApiGateway({
       ],
     });
   });
+
+  const gwApp = express();
+  gwApp.get('/health', (_req, res) => {
+    const pool = getCombinedPool().filter((u) => u.enabled !== false);
+    res.json({
+      ok: true,
+      service: 'freellmapi-builtin',
+      port,
+      activeUpstreams: pool.length,
+    });
+  });
+  gwApp.use('/v1', (req, res, next) => {
+    if (!isTokenAuthorized(req, { requireTokenWhenRemote: false })) {
+      return res.status(401).json({ error: { message: 'Invalid FreeLLMAPI gateway key.' } });
+    }
+    return next();
+  }, v1Router);
+
+  function publicV1AuthMiddleware(req, res, next) {
+    if (!isTokenAuthorized(req, { requireTokenWhenRemote: true })) {
+      return res.status(401).json({ error: { message: 'Valid FreeLLMAPI Universal Key required.' } });
+    }
+    return next();
+  }
 
   function start() {
     if (httpServer) return Promise.resolve(true);
@@ -1146,6 +1223,10 @@ export function createBuiltInFreeLlmApiGateway({
     };
   }
 
+  function hasActiveUpstreams() {
+    return getCombinedPool().some((u) => u.enabled !== false);
+  }
+
   return {
     start,
     close,
@@ -1153,5 +1234,10 @@ export function createBuiltInFreeLlmApiGateway({
     getPublicPoolSnapshot,
     testUpstreamById,
     refreshModelsForUpstreamId,
+    executeCompletion,
+    buildModelsCatalog,
+    hasActiveUpstreams,
+    v1Router,
+    publicV1AuthMiddleware,
   };
 }
