@@ -80,6 +80,16 @@ export const GATEWAY_PROVIDERS = {
     envVars: [],
     models: [],
   },
+  freellmapi: {
+    type: 'freellmapi',
+    label: 'FreeLLMAPI',
+    baseUrl: '',
+    defaultModel: 'auto',
+    envVars: ['FREELLMAPI_UPSTREAM_API_KEY'],
+    models: [
+      { id: 'auto', name: 'auto (FreeLLMAPI Auto Router)', ownedBy: 'freellmapi', contextWindow: 128000 },
+    ],
+  },
 };
 
 function sanitizeStr(val, maxLen = 200) {
@@ -139,6 +149,34 @@ export function isValidPublicUpstreamUrl(rawUrl) {
   return parsed.toString();
 }
 
+export function sanitizeGatewayModelsList(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    let id = '';
+    let name = '';
+    let ownedBy = '';
+    let contextWindow = 0;
+    if (typeof item === 'string') {
+      id = sanitizeStr(item, 140);
+    } else if (item && typeof item === 'object') {
+      id = sanitizeStr(item.id || item.model || item.name || '', 140);
+      name = sanitizeStr(item.name || item.display_name || item.displayName || item.label || '', 140);
+      ownedBy = sanitizeStr(item.ownedBy || item.owned_by || item.provider || '', 80);
+      const rawCtx = Number(item.contextWindow || item.context_window || item.context_length || item.inputTokenLimit || item.max_tokens || 0);
+      if (Number.isFinite(rawCtx) && rawCtx > 0 && rawCtx <= 10000000) {
+        contextWindow = Math.round(rawCtx);
+      }
+    }
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, name: name || id, ownedBy, contextWindow });
+    if (out.length >= 400) break;
+  }
+  return out;
+}
+
 export function normalizeGatewayUpstreamEntry(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const rawType = String(raw.type || '').trim().toLowerCase();
@@ -147,13 +185,14 @@ export function normalizeGatewayUpstreamEntry(raw) {
   const apiKey = String(raw.apiKey || '').trim().slice(0, 512);
   if (!apiKey) return null;
   let customUrl = '';
-  if (rawType === 'custom-openai') {
+  if (rawType === 'custom-openai' || rawType === 'freellmapi') {
     customUrl = isValidPublicUpstreamUrl(raw.baseUrl || '');
     if (!customUrl) return null;
   }
   const id = sanitizeStr(raw.id || '', 64) || `up_${crypto.randomBytes(6).toString('hex')}`;
   const label = sanitizeStr(raw.label || meta.label, 80) || meta.label;
   const defaultModel = sanitizeStr(raw.defaultModel || meta.defaultModel, 140) || meta.defaultModel;
+  const models = sanitizeGatewayModelsList(raw.models);
   return {
     id,
     type: rawType,
@@ -164,6 +203,9 @@ export function normalizeGatewayUpstreamEntry(raw) {
     enabled: raw.enabled !== false,
     priority: Number.isFinite(Number(raw.priority)) ? Number(raw.priority) : 100,
     source: 'admin',
+    models,
+    modelsFetchedAt: sanitizeStr(raw.modelsFetchedAt || '', 48),
+    modelsError: sanitizeStr(raw.modelsError || '', 220),
     updatedAt: sanitizeStr(raw.updatedAt || '', 48) || new Date().toISOString(),
   };
 }
@@ -236,10 +278,176 @@ function normalizeOpenAiMessages(messages, systemText) {
   return out;
 }
 
+function deriveModelsUrlFromChatUrl(chatUrl) {
+  const input = String(chatUrl || '').trim();
+  if (!input) return '';
+  try {
+    const parsed = new URL(input);
+    let cleanPath = String(parsed.pathname || '').replace(/\/+$/, '');
+    cleanPath = cleanPath.replace(/\/(chat\/completions|messages|responses)$/i, '');
+    if (!cleanPath) cleanPath = '/v1/models';
+    else if (/\/models$/i.test(cleanPath)) {
+      // already /models
+    } else if (/\/v1$/i.test(cleanPath)) {
+      cleanPath += '/models';
+    } else {
+      cleanPath += '/v1/models';
+    }
+    parsed.pathname = cleanPath;
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+export async function fetchModelsForUpstream(upstream, timeoutMs = 15000) {
+  if (!upstream || !upstream.apiKey) {
+    return { ok: false, error: 'Missing upstream API key.', models: [] };
+  }
+  const type = String(upstream.type || '').toLowerCase();
+  const meta = GATEWAY_PROVIDERS[type] || {};
+  const fallbackModels = sanitizeGatewayModelsList(meta.models || []);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    if (type === 'gemini') {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(upstream.apiKey)}&pageSize=100`;
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      const raw = await res.text();
+      let parsed = null;
+      try { parsed = raw ? JSON.parse(raw) : null; } catch {}
+      if (!res.ok) {
+        const msg = (parsed && parsed.error && parsed.error.message) || `Gemini HTTP ${res.status}`;
+        return { ok: false, error: sanitizeStr(msg, 220), models: fallbackModels };
+      }
+      const list = Array.isArray(parsed && parsed.models) ? parsed.models : [];
+      const dynamic = list
+        .map((m) => {
+          const cleanId = sanitizeStr(String(m.name || '').replace(/^models\//i, ''), 140);
+          return {
+            id: cleanId,
+            name: sanitizeStr(m.displayName || cleanId, 140) || cleanId,
+            ownedBy: 'google',
+            contextWindow: Number(m.inputTokenLimit) || 0,
+          };
+        })
+        .filter((m) => m.id);
+      const merged = sanitizeGatewayModelsList([...dynamic, ...fallbackModels]);
+      return { ok: true, models: merged, fetchedAt: new Date().toISOString(), error: '' };
+    }
+
+    if (type === 'anthropic') {
+      const res = await fetch('https://api.anthropic.com/v1/models', {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'x-api-key': upstream.apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        signal: controller.signal,
+      });
+      const raw = await res.text();
+      let parsed = null;
+      try { parsed = raw ? JSON.parse(raw) : null; } catch {}
+      if (!res.ok) {
+        const msg = (parsed && parsed.error && parsed.error.message) || `Anthropic HTTP ${res.status}`;
+        return { ok: false, error: sanitizeStr(msg, 220), models: fallbackModels };
+      }
+      const list = Array.isArray(parsed && parsed.data) ? parsed.data : [];
+      const dynamic = sanitizeGatewayModelsList(list.map((m) => ({
+        id: m.id,
+        name: m.display_name || m.id,
+        ownedBy: 'anthropic',
+        contextWindow: 200000,
+      })));
+      return {
+        ok: true,
+        models: dynamic.length > 0 ? dynamic : fallbackModels,
+        fetchedAt: new Date().toISOString(),
+        error: '',
+      };
+    }
+
+    const rawTargetUrl = upstream.baseUrl || meta.baseUrl || '';
+    if (type === 'custom-openai' || type === 'freellmapi') {
+      const checked = isValidPublicUpstreamUrl(rawTargetUrl);
+      if (!checked) {
+        return { ok: false, error: 'Custom or FreeLLMAPI Base URL must use public HTTPS.', models: fallbackModels };
+      }
+    }
+    const modelsUrl = deriveModelsUrlFromChatUrl(rawTargetUrl);
+    if (!modelsUrl || !modelsUrl.startsWith('https://')) {
+      return { ok: false, error: 'Cannot determine HTTPS /v1/models URL.', models: fallbackModels };
+    }
+    const headers = {
+      Accept: 'application/json',
+      Authorization: `Bearer ${upstream.apiKey}`,
+    };
+    if (type === 'openrouter') {
+      headers['X-Title'] = 'DarkRed MediaFire Vault';
+    }
+    const res = await fetch(modelsUrl, {
+      method: 'GET',
+      headers,
+      redirect: 'error',
+      signal: controller.signal,
+    });
+    const raw = await res.text();
+    let parsed = null;
+    try { parsed = raw ? JSON.parse(raw) : null; } catch {}
+    if (!res.ok) {
+      const msg =
+        (parsed && parsed.error && (parsed.error.message || (typeof parsed.error === 'string' ? parsed.error : ''))) ||
+        (parsed && parsed.message) ||
+        `${meta.label || type} HTTP ${res.status}`;
+      return { ok: false, error: sanitizeStr(msg, 220), models: fallbackModels };
+    }
+    const rawArr = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed && parsed.data)
+        ? parsed.data
+        : Array.isArray(parsed && parsed.models)
+          ? parsed.models
+          : [];
+    const dynamic = sanitizeGatewayModelsList(rawArr.map((m) => ({
+      id: typeof m === 'string' ? m : (m.id || m.model || m.name),
+      name: typeof m === 'string' ? m : (m.name || m.display_name || m.id),
+      ownedBy: typeof m === 'string' ? type : (m.owned_by || m.ownedBy || type),
+      contextWindow: typeof m === 'object' && m ? (m.context_length || m.context_window || m.contextWindow || 0) : 0,
+    })));
+    dynamic.sort((a, b) => {
+      if (a.id === 'auto') return -1;
+      if (b.id === 'auto') return 1;
+      return String(a.id).localeCompare(String(b.id));
+    });
+    return {
+      ok: true,
+      models: dynamic.length > 0 ? dynamic : fallbackModels,
+      fetchedAt: new Date().toISOString(),
+      error: '',
+    };
+  } catch (err) {
+    const msg = err && err.name === 'AbortError'
+      ? 'Timed out fetching models list.'
+      : sanitizeStr((err && err.message) || 'Failed to fetch models.', 220);
+    return { ok: false, error: msg, models: fallbackModels };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function callGeminiUpstream(upstream, { model, systemText, messages, timeoutMs }) {
   const ai = new GoogleGenAI({
     apiKey: upstream.apiKey,
-    httpOptions: { apiVersion: 'v1beta', headers: { 'User-Agent': 'aistudio-build' } },
+    apiVersion: 'v1beta',
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
   const targetModel =
     model && model !== 'auto' && model !== 'claude-sonnet-4-5' && !model.includes('/')
@@ -358,12 +566,20 @@ async function callOpenAiCompatibleUpstream(upstream, { model, systemText, messa
   if (upstream.type === 'openrouter') {
     headers['X-Title'] = 'DarkRed MediaFire Vault';
   }
+  const targetBaseUrl =
+    upstream.type === 'custom-openai' || upstream.type === 'freellmapi'
+      ? isValidPublicUpstreamUrl(upstream.baseUrl)
+      : String(upstream.baseUrl || '');
+  if (!targetBaseUrl || !targetBaseUrl.startsWith('https://')) {
+    return { ok: false, status: 400, error: `${upstream.label} requires a valid public HTTPS URL.` };
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(upstream.baseUrl, {
+    const res = await fetch(targetBaseUrl, {
       method: 'POST',
       headers,
+      redirect: 'error',
       body: JSON.stringify({
         model: targetModel,
         messages: normalizeOpenAiMessages(messages, systemText),
@@ -405,6 +621,34 @@ export function createBuiltInFreeLlmApiGateway({
   let listening = false;
   let lastBindError = '';
 
+  const envModelsCache = new Map();
+
+  function getUpstreamModelsWithFallback(u) {
+    const meta = GATEWAY_PROVIDERS[u.type] || {};
+    const fallback = sanitizeGatewayModelsList(meta.models || []);
+    if (u.source === 'env') {
+      const cached = envModelsCache.get(u.id);
+      if (cached && Array.isArray(cached.models) && cached.models.length > 0) {
+        return {
+          models: cached.models,
+          modelsFetchedAt: cached.fetchedAt || '',
+          modelsError: cached.error || '',
+        };
+      }
+      return {
+        models: fallback,
+        modelsFetchedAt: '',
+        modelsError: cached ? cached.error || '' : '',
+      };
+    }
+    const saved = sanitizeGatewayModelsList(u.models);
+    return {
+      models: saved.length > 0 ? saved : fallback,
+      modelsFetchedAt: u.modelsFetchedAt || '',
+      modelsError: u.modelsError || '',
+    };
+  }
+
   function getCombinedPool() {
     const adminList = Array.isArray(getAdminUpstreams()) ? getAdminUpstreams() : [];
     const envList = getEnvUpstreams();
@@ -416,18 +660,23 @@ export function createBuiltInFreeLlmApiGateway({
     return getCombinedPool().map((u) => {
       const cooldownUntil = cooldownMap.get(u.id) || 0;
       const coolingDown = cooldownUntil > now;
+      const modelInfo = getUpstreamModelsWithFallback(u);
       return {
         id: u.id,
         type: u.type,
         label: u.label,
         source: u.source,
         envVar: u.envVar || '',
-        baseUrl: u.type === 'custom-openai' ? u.baseUrl : '',
+        baseUrl: (u.type === 'custom-openai' || u.type === 'freellmapi') ? u.baseUrl : '',
         defaultModel: u.defaultModel,
         enabled: u.enabled !== false,
         coolingDown,
         cooldownRemainingSec: coolingDown ? Math.ceil((cooldownUntil - now) / 1000) : 0,
         keyPreview: maskSecret(u.apiKey),
+        modelCount: modelInfo.models.length,
+        models: modelInfo.models,
+        modelsFetchedAt: modelInfo.modelsFetchedAt,
+        modelsError: modelInfo.modelsError,
         updatedAt: u.updatedAt || '',
       };
     });
@@ -464,18 +713,17 @@ export function createBuiltInFreeLlmApiGateway({
           context_window: 128000,
         });
       }
-      if (meta && Array.isArray(meta.models)) {
-        for (const m of meta.models) {
-          if (!seen.has(m.id)) {
-            seen.add(m.id);
-            out.push({
-              id: m.id,
-              object: 'model',
-              name: m.name || m.id,
-              owned_by: m.ownedBy || u.type,
-              context_window: m.contextWindow || 128000,
-            });
-          }
+      const modelInfo = getUpstreamModelsWithFallback(u);
+      for (const m of modelInfo.models) {
+        if (!seen.has(m.id)) {
+          seen.add(m.id);
+          out.push({
+            id: m.id,
+            object: 'model',
+            name: m.name || m.id,
+            owned_by: m.ownedBy || u.type,
+            context_window: m.contextWindow || 128000,
+          });
         }
       }
     }
@@ -492,14 +740,15 @@ export function createBuiltInFreeLlmApiGateway({
     const lower = String(requestedModel).toLowerCase();
     const score = (u) => {
       if (String(u.defaultModel || '').toLowerCase() === lower) return 0;
-      const meta = GATEWAY_PROVIDERS[u.type];
-      if (meta && Array.isArray(meta.models) && meta.models.some((m) => m.id.toLowerCase() === lower)) return 1;
+      const modelInfo = getUpstreamModelsWithFallback(u);
+      if (modelInfo.models.some((m) => m.id.toLowerCase() === lower)) return 1;
       if (u.type === 'gemini' && lower.startsWith('gemini')) return 1;
       if (u.type === 'anthropic' && lower.startsWith('claude')) return 1;
       if (u.type === 'openai' && (lower.startsWith('gpt-') || lower.startsWith('o1') || lower.startsWith('o3'))) return 1;
       if (u.type === 'mistral' && lower.includes('mistral')) return 1;
       if (u.type === 'openrouter' && lower.includes('/')) return 1;
       if (u.type === 'groq' && (lower.includes('llama') || lower.includes('mixtral') || lower.includes('qwen'))) return 1;
+      if (u.type === 'freellmapi') return 1;
       return 2;
     };
     return [...candidates].sort((a, b) => score(a) - score(b));
@@ -676,6 +925,52 @@ export function createBuiltInFreeLlmApiGateway({
     });
   });
 
+  gwApp.post('/v1/responses', async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const requestedModel = sanitizeStr(body.model || 'auto', 140) || 'auto';
+    const systemText = sanitizeStr(body.instructions || '', 16000);
+    let messages = [];
+    if (typeof body.input === 'string' && body.input.trim()) {
+      messages = [{ role: 'user', content: body.input.trim() }];
+    } else if (Array.isArray(body.input)) {
+      messages = body.input
+        .filter((m) => m && typeof m === 'object')
+        .map((m) => ({
+          role: m.role === 'assistant' ? 'assistant' : 'user',
+          content: typeof m.content === 'string'
+            ? m.content
+            : Array.isArray(m.content)
+              ? m.content.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('\n')
+              : '',
+        }))
+        .filter((m) => m.content.trim());
+    }
+    const result = await executeCompletion({
+      model: requestedModel,
+      systemText,
+      messages,
+      maxTokens: Number(body.max_output_tokens || body.max_tokens) || 1800,
+      temperature: typeof body.temperature === 'number' ? body.temperature : 0.4,
+    });
+    if (!result.ok) {
+      return res.status(result.status || 502).json({ error: { message: result.error } });
+    }
+    return res.json({
+      id: `resp_${crypto.randomBytes(8).toString('hex')}`,
+      object: 'response',
+      status: 'completed',
+      model: result.model || requestedModel,
+      output_text: result.text,
+      output: [
+        {
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: result.text }],
+        },
+      ],
+    });
+  });
+
   function start() {
     if (httpServer) return Promise.resolve(true);
     return new Promise((resolve) => {
@@ -734,11 +1029,36 @@ export function createBuiltInFreeLlmApiGateway({
     });
   }
 
+  async function refreshModelsForUpstreamId(upstreamId) {
+    const target = getCombinedPool().find((u) => u.id === upstreamId);
+    if (!target) {
+      return { ok: false, status: 404, error: 'Upstream provider not found.' };
+    }
+    const fetched = await fetchModelsForUpstream(target);
+    if (target.source === 'env') {
+      envModelsCache.set(target.id, {
+        models: fetched.models || [],
+        fetchedAt: fetched.fetchedAt || new Date().toISOString(),
+        error: fetched.ok ? '' : (fetched.error || ''),
+      });
+    }
+    return {
+      ok: fetched.ok,
+      status: fetched.ok ? 200 : 502,
+      upstreamId: target.id,
+      source: target.source,
+      models: fetched.models || [],
+      fetchedAt: fetched.fetchedAt || '',
+      error: fetched.error || '',
+    };
+  }
+
   return {
     start,
     close,
     getStatus,
     getPublicPoolSnapshot,
     testUpstreamById,
+    refreshModelsForUpstreamId,
   };
 }

@@ -12,6 +12,8 @@ import { MongoClient } from 'mongodb';
 import {
   GATEWAY_PROVIDERS,
   createBuiltInFreeLlmApiGateway,
+  fetchModelsForUpstream,
+  maskSecret,
   normalizeGatewayUpstreamEntry,
 } from './freellmapi-gateway.js';
 
@@ -443,7 +445,26 @@ let adminSessionsState = [];
 let googleDriveConfigState = null;
 let aiProviderConfigState = null;
 let localGatewayUpstreamsState = [];
+let localGatewayKeyState = '';
 let activeStorageProvider = 'GOOGLE_DRIVE';
+
+function getEffectiveGatewayKey() {
+  return (
+    String(localGatewayKeyState || '').trim() ||
+    FREELLMAPI_API_KEY ||
+    (aiProviderConfigState && typeof aiProviderConfigState.apiKey === 'string' ? aiProviderConfigState.apiKey.trim() : '') ||
+    ''
+  );
+}
+
+function maskGatewayKeyDetailed(key) {
+  const raw = String(key || '').trim();
+  if (!raw) return '';
+  if (/^freellmapi-/i.test(raw) && raw.length > 16) {
+    return raw.slice(0, 13) + '••••' + raw.slice(-4);
+  }
+  return maskSecret(raw);
+}
 
 function sanitizeLocalGatewayUpstreamsList(list) {
   if (!Array.isArray(list)) return [];
@@ -464,6 +485,7 @@ const localFreeLlmApiGateway = createBuiltInFreeLlmApiGateway({
   getAdminUpstreams: () => localGatewayUpstreamsState,
   getAcceptedTokens: () => {
     const tokens = [];
+    if (localGatewayKeyState) tokens.push(localGatewayKeyState);
     if (FREELLMAPI_API_KEY) tokens.push(FREELLMAPI_API_KEY);
     if (aiProviderConfigState && typeof aiProviderConfigState.apiKey === 'string' && aiProviderConfigState.apiKey.trim()) {
       tokens.push(aiProviderConfigState.apiKey.trim());
@@ -582,6 +604,9 @@ function ensureLocalBackupLoaded() {
     }
     if (localGatewayUpstreamsState.length === 0 && Array.isArray(authDoc.localGatewayUpstreams)) {
       localGatewayUpstreamsState = sanitizeLocalGatewayUpstreamsList(authDoc.localGatewayUpstreams);
+    }
+    if (!localGatewayKeyState && typeof authDoc.localGatewayKey === 'string' && authDoc.localGatewayKey.trim()) {
+      localGatewayKeyState = authDoc.localGatewayKey.trim().slice(0, 512);
     }
   }
 }
@@ -915,6 +940,9 @@ async function hydrateCloudState(force = false) {
         if (Array.isArray(authDoc.localGatewayUpstreams)) {
           localGatewayUpstreamsState = sanitizeLocalGatewayUpstreamsList(authDoc.localGatewayUpstreams);
         }
+        if (typeof authDoc.localGatewayKey === 'string' && authDoc.localGatewayKey.trim()) {
+          localGatewayKeyState = authDoc.localGatewayKey.trim().slice(0, 512);
+        }
       } else {
         authNeedsSeed = true;
       }
@@ -984,6 +1012,7 @@ function buildCloudAuthSnapshot() {
     googleDriveConfig: googleDriveConfigState,
     aiProviderConfig: aiProviderConfigState,
     localGatewayUpstreams: localGatewayUpstreamsState,
+    localGatewayKey: localGatewayKeyState,
     activeStorageProvider: 'GOOGLE_DRIVE',
     updatedAt: new Date().toISOString(),
   };
@@ -3057,7 +3086,7 @@ function getEffectiveAiProviderConfig(req = null) {
     const modelsUrl = recoveredSelf || (rawSavedModels && FREELLMAPI_LOCAL_ENABLED && isSelfStoreUrl(rawSavedModels, req))
       ? FREELLMAPI_LOCAL_MODELS_URL
       : rawSavedModels || (isBuiltInLocalGatewayUrl(baseUrl) ? FREELLMAPI_LOCAL_MODELS_URL : '');
-    const apiKey = String(saved.apiKey || '').trim() || FREELLMAPI_API_KEY;
+    const apiKey = String(saved.apiKey || '').trim() || (isBuiltInLocalGatewayUrl(baseUrl) ? getEffectiveGatewayKey() : FREELLMAPI_API_KEY);
     const protocol = normalizeProviderProtocol(saved.protocol, baseUrl);
     const authHeader = normalizeProviderAuthHeader(saved.authHeader);
     const chatUrl = resolveFreeLlmApiChatUrl(baseUrl, protocol);
@@ -3099,7 +3128,7 @@ function getEffectiveAiProviderConfig(req = null) {
     modelsUrl: envModelsUrl,
     authHeader: envAuthHeader,
     protocol: envProtocol,
-    apiKey: FREELLMAPI_API_KEY,
+    apiKey: usingBuiltIn ? getEffectiveGatewayKey() : FREELLMAPI_API_KEY,
     activeModel: defaultModelId,
     models: envChatUrl ? [{ id: defaultModelId, name: defaultModelId === 'auto' ? 'auto (Built-In FreeLLMAPI Smart Router)' : defaultModelId, ownedBy: usingBuiltIn ? 'freellmapi-local' : '', contextWindow: 128000 }] : [],
     systemInstructions: customInstructions,
@@ -3127,7 +3156,7 @@ function maskAiProviderConfig(cfg) {
     hasApiKey: Boolean(cfg.apiKey),
     apiKeyPreview: maskApiKeyPreview(cfg.apiKey),
     recoveredFromSelfUrl: Boolean(cfg.recoveredFromSelfUrl),
-    builtInGateway: localFreeLlmApiGateway.getStatus(),
+    builtInGateway: buildGatewayStatusWithKeyInfo(),
     updatedAt: cfg.updatedAt || '',
   };
 }
@@ -3797,15 +3826,105 @@ app.post('/api/admin/ai-provider/test', requireAdmin, async (req, res) => {
   }
 });
 
+function buildGatewayStatusWithKeyInfo() {
+  const gwKey = getEffectiveGatewayKey();
+  return {
+    ...localFreeLlmApiGateway.getStatus(),
+    v1BaseUrl: `${FREELLMAPI_LOCAL_URL}/v1`,
+    hasGatewayKey: Boolean(gwKey),
+    gatewayKeyPreview: maskGatewayKeyDetailed(gwKey),
+    gatewayKeySource: localGatewayKeyState ? 'admin' : (FREELLMAPI_API_KEY ? 'env' : (gwKey ? 'provider' : 'open')),
+  };
+}
+
 // Built-in FreeLLMAPI (http://localhost:3001) Multi-Provider Upstream Pool Management
 app.get('/api/admin/freellmapi/upstreams', requireAdmin, async (_req, res) => {
   await hydrateCloudState(false);
   return res.json({
     ok: true,
-    gateway: localFreeLlmApiGateway.getStatus(),
+    gateway: buildGatewayStatusWithKeyInfo(),
     providersMeta: GATEWAY_PROVIDERS,
     upstreams: localFreeLlmApiGateway.getPublicPoolSnapshot(),
   });
+});
+
+app.put('/api/admin/freellmapi/gateway-key', requireAdmin, async (req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const action = String(body.action || '').trim().toLowerCase();
+    let generatedKey = '';
+    if (action === 'regenerate') {
+      generatedKey = 'freellmapi-' + crypto.randomBytes(24).toString('hex');
+      localGatewayKeyState = generatedKey;
+    } else if (action === 'clear') {
+      localGatewayKeyState = '';
+    } else {
+      const incoming = String(body.apiKey || '').trim().slice(0, 512);
+      if (!incoming) {
+        return res.status(400).json({ ok: false, error: 'Enter a FreeLLMAPI API Key (e.g. freellmapi-...) or click Regenerate.' });
+      }
+      localGatewayKeyState = incoming;
+    }
+
+    const effectiveKey = getEffectiveGatewayKey();
+    if (aiProviderConfigState && typeof aiProviderConfigState === 'object') {
+      if (!aiProviderConfigState.baseUrl || isBuiltInLocalGatewayUrl(aiProviderConfigState.baseUrl)) {
+        aiProviderConfigState = {
+          ...aiProviderConfigState,
+          apiKey: localGatewayKeyState || FREELLMAPI_API_KEY || '',
+          updatedAt: new Date().toISOString(),
+        };
+      }
+    }
+
+    await persistCloudAuthNow();
+    return res.json({
+      ok: true,
+      generatedKey,
+      gateway: buildGatewayStatusWithKeyInfo(),
+      provider: maskAiProviderConfig(getEffectiveAiProviderConfig(req)),
+    });
+  } catch {
+    return res.status(500).json({ ok: false, error: 'Failed to save FreeLLMAPI gateway key.' });
+  }
+});
+
+app.put('/api/admin/ai-provider/active-model', requireAdmin, async (req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const modelId = sanitizeChatText(body.modelId || '', 140);
+    if (!modelId) {
+      return res.status(400).json({ ok: false, error: 'Select a valid model ID.' });
+    }
+    const cur = getEffectiveAiProviderConfig(req);
+    const existing = aiProviderConfigState && typeof aiProviderConfigState === 'object' ? aiProviderConfigState : {};
+    const baseModels = Array.isArray(existing.models) && existing.models.length > 0 ? sanitizeProviderModels(existing.models) : cur.models || [];
+    if (!baseModels.some((m) => m.id === modelId)) {
+      baseModels.unshift({ id: modelId, name: modelId, ownedBy: '', contextWindow: 0 });
+    }
+    aiProviderConfigState = {
+      name: existing.name || cur.name || 'Freellmapi',
+      baseUrl: existing.baseUrl || cur.baseUrl || FREELLMAPI_LOCAL_URL,
+      modelsUrl: existing.modelsUrl || cur.modelsUrl || FREELLMAPI_LOCAL_MODELS_URL,
+      authHeader: existing.authHeader || cur.authHeader || 'bearer',
+      protocol: existing.protocol || cur.protocol || 'openai',
+      apiKey: existing.apiKey || cur.apiKey || '',
+      activeModel: modelId,
+      models: baseModels,
+      systemInstructions: existing.systemInstructions || cur.systemInstructions || '',
+      updatedAt: new Date().toISOString(),
+    };
+    await persistCloudAuthNow();
+    return res.json({
+      ok: true,
+      activeModel: modelId,
+      provider: maskAiProviderConfig(getEffectiveAiProviderConfig(req)),
+    });
+  } catch {
+    return res.status(500).json({ ok: false, error: 'Failed to update active model.' });
+  }
 });
 
 app.post('/api/admin/freellmapi/upstreams', requireAdmin, async (req, res) => {
@@ -3820,12 +3939,14 @@ app.post('/api/admin/freellmapi/upstreams', requireAdmin, async (req, res) => {
     if (!apiKey) {
       return res.status(400).json({ ok: false, error: 'Enter the upstream provider API key.' });
     }
-    if (rawType === 'custom-openai') {
+    if (rawType === 'custom-openai' || rawType === 'freellmapi') {
       const normalizedCustom = normalizeGatewayUpstreamEntry({ ...body, type: rawType, apiKey });
       if (!normalizedCustom) {
         return res.status(400).json({
           ok: false,
-          error: 'Custom OpenAI endpoint must be a valid public https:// URL.',
+          error: rawType === 'freellmapi'
+            ? 'For an external FreeLLMAPI gateway, enter a valid public https:// Base URL (or save your localhost:3001 FreeLLMAPI key in the Universal Key box above).'
+            : 'Custom OpenAI endpoint must be a valid public https:// URL.',
         });
       }
     }
@@ -3843,11 +3964,22 @@ app.post('/api/admin/freellmapi/upstreams', requireAdmin, async (req, res) => {
     if (localGatewayUpstreamsState.length >= 40) {
       return res.status(400).json({ ok: false, error: 'Maximum of 40 upstream keys reached.' });
     }
+    const discovered = await fetchModelsForUpstream(entry).catch(() => ({ ok: false, models: [], error: 'Model lookup skipped' }));
+    entry.models = Array.isArray(discovered.models) ? discovered.models : [];
+    entry.modelsFetchedAt = discovered.fetchedAt || new Date().toISOString();
+    entry.modelsError = discovered.ok ? '' : (discovered.error || '');
+    if ((!body.defaultModel || body.defaultModel === 'auto') && entry.models.length > 0 && rawType !== 'freellmapi') {
+      const nonAuto = entry.models.find((m) => m.id && m.id !== 'auto');
+      if (nonAuto && !entry.defaultModel) entry.defaultModel = nonAuto.id;
+    }
+
     localGatewayUpstreamsState = [...localGatewayUpstreamsState, entry];
     await persistCloudAuthNow();
     return res.json({
       ok: true,
-      gateway: localFreeLlmApiGateway.getStatus(),
+      addedId: entry.id,
+      modelsWarning: entry.modelsError || '',
+      gateway: buildGatewayStatusWithKeyInfo(),
       upstreams: localFreeLlmApiGateway.getPublicPoolSnapshot(),
     });
   } catch {
@@ -3887,7 +4019,7 @@ app.patch('/api/admin/freellmapi/upstreams/:id', requireAdmin, async (req, res) 
     await persistCloudAuthNow();
     return res.json({
       ok: true,
-      gateway: localFreeLlmApiGateway.getStatus(),
+      gateway: buildGatewayStatusWithKeyInfo(),
       upstreams: localFreeLlmApiGateway.getPublicPoolSnapshot(),
     });
   } catch {
@@ -3913,11 +4045,75 @@ app.delete('/api/admin/freellmapi/upstreams/:id', requireAdmin, async (req, res)
     await persistCloudAuthNow();
     return res.json({
       ok: true,
-      gateway: localFreeLlmApiGateway.getStatus(),
+      gateway: buildGatewayStatusWithKeyInfo(),
       upstreams: localFreeLlmApiGateway.getPublicPoolSnapshot(),
     });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to delete upstream provider.' });
+  }
+});
+
+app.post('/api/admin/freellmapi/upstreams/:id/models', requireAdmin, async (req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const id = String(req.params.id || '').trim();
+    const refreshed = await localFreeLlmApiGateway.refreshModelsForUpstreamId(id);
+    if (refreshed.status === 404) {
+      return res.status(404).json({ ok: false, error: refreshed.error || 'Upstream entry not found.' });
+    }
+    const idx = localGatewayUpstreamsState.findIndex((u) => u.id === id);
+    if (idx !== -1) {
+      const updated = [...localGatewayUpstreamsState];
+      updated[idx] = {
+        ...updated[idx],
+        models: refreshed.models || [],
+        modelsFetchedAt: refreshed.fetchedAt || new Date().toISOString(),
+        modelsError: refreshed.ok ? '' : (refreshed.error || ''),
+      };
+      localGatewayUpstreamsState = updated;
+      await persistCloudAuthNow();
+    }
+    return res.json({
+      ok: refreshed.ok,
+      upstreamId: id,
+      count: (refreshed.models || []).length,
+      error: refreshed.error || '',
+      gateway: buildGatewayStatusWithKeyInfo(),
+      upstreams: localFreeLlmApiGateway.getPublicPoolSnapshot(),
+    });
+  } catch {
+    return res.status(502).json({ ok: false, error: 'Unable to fetch models for this API key.' });
+  }
+});
+
+app.post('/api/admin/freellmapi/models/refresh', requireAdmin, async (_req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const currentSnapshot = localFreeLlmApiGateway.getPublicPoolSnapshot();
+    await Promise.all(
+      currentSnapshot.map(async (item) => {
+        const refreshed = await localFreeLlmApiGateway.refreshModelsForUpstreamId(item.id);
+        const idx = localGatewayUpstreamsState.findIndex((u) => u.id === item.id);
+        if (idx !== -1) {
+          const updated = [...localGatewayUpstreamsState];
+          updated[idx] = {
+            ...updated[idx],
+            models: refreshed.models || [],
+            modelsFetchedAt: refreshed.fetchedAt || new Date().toISOString(),
+            modelsError: refreshed.ok ? '' : (refreshed.error || ''),
+          };
+          localGatewayUpstreamsState = updated;
+        }
+      })
+    );
+    await persistCloudAuthNow();
+    return res.json({
+      ok: true,
+      gateway: buildGatewayStatusWithKeyInfo(),
+      upstreams: localFreeLlmApiGateway.getPublicPoolSnapshot(),
+    });
+  } catch {
+    return res.status(502).json({ ok: false, error: 'Unable to refresh models across API keys.' });
   }
 });
 
@@ -4254,7 +4450,7 @@ app.get('/share/:id', async (req, res) => {
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+Khmer:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=20261231" />
+  <link rel="stylesheet" href="/styles.css?v=20261232" />
 </head>
 <body class="share-body" data-context-mod-id="${escapeHtml(mod.id)}" data-context-mod-title="${escapeHtml(mod.title)}">
   <main class="share-shell">
@@ -4303,7 +4499,7 @@ app.get('/share/:id', async (req, res) => {
     </article>
   </main>
   <script src="/share.js"></script>
-  <script src="/assistant.js?v=20261231"></script>
+  <script src="/assistant.js?v=20261232"></script>
 </body>
 </html>`);
   } catch {

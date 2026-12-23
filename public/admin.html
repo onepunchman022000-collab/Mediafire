@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=20261231" />
+  <link rel="stylesheet" href="/styles.css?v=20261232" />
 </head>
 <body>
   <header id="admin-topbar" class="topbar" hidden>
@@ -273,9 +273,35 @@
         <div class="ai-gw-head">
           <div>
             <h3 class="ai-gw-title">Built-in FreeLLMAPI Server <span class="mono">(http://localhost:3001)</span></h3>
-            <p class="photo-hint">Runs inside this server automatically — no Termux or Cloudflare Tunnel needed. Add Gemini, Groq, OpenRouter, or other keys below (or via Render Environment Variables); <span class="mono">auto</span> fails over on rate limits.</p>
+            <p class="photo-hint">Runs inside this server automatically — connect your FreeLLMAPI Universal Key (<span class="mono">freellmapi-...</span>) or upstream keys below and inspect every model belonging to each key.</p>
           </div>
-          <span id="ai-gw-status-badge" class="db-state is-warn" style="margin:0;">Checking...</span>
+          <div class="ai-gw-head-actions">
+            <button type="button" id="ai-gw-refresh-all-btn" class="btn btn-secondary" style="min-height:34px;padding:6px 12px;font-size:12.5px;">Refresh All Models</button>
+            <span id="ai-gw-status-badge" class="db-state is-warn" style="margin:0;">Checking...</span>
+          </div>
+        </div>
+
+        <div id="ai-gw-key-section" class="ai-gw-key-section">
+          <div class="ai-gw-key-top">
+            <div>
+              <label class="field-label" for="ai-gw-universal-key" style="margin-bottom:2px;">FreeLLMAPI Universal API Key</label>
+              <span id="ai-gw-key-status" class="photo-hint mono">Checking key status...</span>
+            </div>
+            <span class="photo-hint mono tabular">Base URL: http://localhost:3001/v1</span>
+          </div>
+          <div class="ai-gw-key-row">
+            <input id="ai-gw-universal-key" class="input mono" type="password" maxlength="512" autocomplete="off" placeholder="freellmapi-... (paste existing key or click Generate)" />
+            <button type="button" id="ai-gw-key-save-btn" class="btn btn-secondary" style="min-height:40px;padding:6px 14px;">Save Key</button>
+            <button type="button" id="ai-gw-key-gen-btn" class="btn btn-ghost" style="min-height:40px;padding:6px 12px;">Generate</button>
+          </div>
+          <div id="ai-gw-generated-wrap" class="ai-gw-generated" hidden>
+            <span class="photo-hint">New key generated (copy now — shown once):</span>
+            <div class="ai-gw-generated-row">
+              <code id="ai-gw-generated-key" class="mono ai-gw-generated-code"></code>
+              <button type="button" id="ai-gw-generated-copy-btn" class="btn btn-secondary" style="min-height:32px;padding:4px 10px;font-size:12px;">Copy</button>
+            </div>
+          </div>
+          <p class="photo-hint mono" style="margin-top:6px;">Endpoints: /v1/chat/completions · /v1/responses · /v1/messages · /v1/models</p>
         </div>
 
         <div id="ai-gw-banner" class="banner" role="alert"></div>
@@ -292,12 +318,13 @@
                 <option value="mistral">Mistral AI</option>
                 <option value="openai">OpenAI</option>
                 <option value="anthropic">Anthropic</option>
+                <option value="freellmapi">FreeLLMAPI (External URL + Key)</option>
                 <option value="custom-openai">Custom OpenAI URL</option>
               </select>
             </div>
             <div class="field" style="margin:0;">
-              <label class="field-label" for="ai-gw-api-key">Upstream API Key</label>
-              <input id="ai-gw-api-key" class="input mono" type="password" maxlength="512" autocomplete="off" placeholder="AIza... / gsk_... / sk-..." required />
+              <label class="field-label" for="ai-gw-api-key">API Key</label>
+              <input id="ai-gw-api-key" class="input mono" type="password" maxlength="512" autocomplete="off" placeholder="AIza... / gsk_... / freellmapi-..." required />
             </div>
             <div class="field" style="margin:0;">
               <label class="field-label" for="ai-gw-model">Default Model</label>
@@ -308,7 +335,7 @@
             </div>
           </div>
           <div id="ai-gw-custom-url-wrap" class="field" style="margin-top:10px;margin-bottom:0;" hidden>
-            <label class="field-label" for="ai-gw-custom-url">Custom OpenAI Endpoint URL (HTTPS)</label>
+            <label id="ai-gw-custom-url-label" class="field-label" for="ai-gw-custom-url">Endpoint Base URL (HTTPS)</label>
             <input id="ai-gw-custom-url" class="input mono" type="url" maxlength="400" placeholder="https://api.example.com/v1/chat/completions" />
           </div>
         </form>
@@ -716,6 +743,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/cropper.js"></script>
-  <script src="/admin.js?v=20261231"></script>
+  <script src="/admin.js?v=20261232"></script>
 </body>
 </html>

@@ -3757,6 +3757,9 @@
 
   const DEFAULT_LOCAL_FREELLMAPI_URL = 'http://localhost:3001';
   let aiGatewayState = { gateway: null, upstreams: [] };
+  const aiExpandedModelKeyIds = new Set();
+  const aiModelFilterByKeyId = new Map();
+  let aiAutoOpenedFirstKey = false;
   const GW_DEFAULT_MODELS = {
     gemini: 'gemini-helium',
     groq: 'llama-3.3-70b-versatile',
@@ -3764,6 +3767,7 @@
     mistral: 'mistral-small-latest',
     openai: 'gpt-4o-mini',
     anthropic: 'claude-sonnet-4-5',
+    freellmapi: 'auto',
     'custom-openai': 'auto',
   };
 
@@ -4476,11 +4480,13 @@
     });
   }
 
-  // Built-in FreeLLMAPI (http://localhost:3001) Upstream Pool Manager
+  // Built-in FreeLLMAPI (http://localhost:3001) Upstream Pool & Per-Key Models Explorer
   function syncGatewayTypeFields() {
     const typeEl = document.getElementById('ai-gw-type');
     const modelEl = document.getElementById('ai-gw-model');
     const customWrap = document.getElementById('ai-gw-custom-url-wrap');
+    const customLabel = document.getElementById('ai-gw-custom-url-label');
+    const customInp = document.getElementById('ai-gw-custom-url');
     if (!typeEl) return;
     const t = typeEl.value || 'gemini';
     if (modelEl) {
@@ -4488,7 +4494,210 @@
       modelEl.placeholder = GW_DEFAULT_MODELS[t] || 'auto';
     }
     if (customWrap) {
-      customWrap.hidden = t !== 'custom-openai';
+      const needsUrl = t === 'custom-openai' || t === 'freellmapi';
+      customWrap.hidden = !needsUrl;
+      if (customLabel) {
+        customLabel.textContent = t === 'freellmapi'
+          ? 'External FreeLLMAPI Gateway Base URL (HTTPS)'
+          : 'Custom OpenAI Endpoint URL (HTTPS)';
+      }
+      if (customInp) {
+        customInp.placeholder = t === 'freellmapi'
+          ? 'https://your-freellmapi.example.com'
+          : 'https://api.example.com/v1/chat/completions';
+      }
+    }
+  }
+
+  function renderGatewayUniversalKeyStatus() {
+    const keyStatusEl = document.getElementById('ai-gw-key-status');
+    const gw = aiGatewayState.gateway || {};
+    if (!keyStatusEl) return;
+    if (gw.hasGatewayKey) {
+      const srcLabel = gw.gatewayKeySource === 'env' ? 'Render Env' : 'Saved on server';
+      keyStatusEl.textContent = srcLabel + ' · ' + (gw.gatewayKeyPreview || '••••');
+    } else {
+      keyStatusEl.textContent = 'Open local gateway (or paste/generate a freellmapi-... key)';
+    }
+  }
+
+  async function saveGatewayUniversalKey(action) {
+    const keyInp = document.getElementById('ai-gw-universal-key');
+    const saveBtn = document.getElementById('ai-gw-key-save-btn');
+    const genBtn = document.getElementById('ai-gw-key-gen-btn');
+    const genWrap = document.getElementById('ai-gw-generated-wrap');
+    const genCode = document.getElementById('ai-gw-generated-key');
+
+    const payload = action === 'regenerate'
+      ? { action: 'regenerate' }
+      : { apiKey: keyInp ? keyInp.value.trim() : '' };
+
+    if (action !== 'regenerate' && !payload.apiKey) {
+      setBanner('ai-gw-banner', 'Enter a FreeLLMAPI API key (e.g. freellmapi-...) or click Generate.', 'err');
+      return;
+    }
+
+    setBanner('ai-gw-banner', '', '');
+    if (saveBtn) saveBtn.disabled = true;
+    if (genBtn) genBtn.disabled = true;
+    try {
+      const res = await fetch('/api/admin/freellmapi/gateway-key', {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const parsed = await readApiJsonOrError(res, 'Could not update FreeLLMAPI gateway key.');
+      const data = parsed.data;
+      if (!res.ok || !data || !data.ok) {
+        setBanner('ai-gw-banner', parsed.error || 'Could not update FreeLLMAPI gateway key.', 'err');
+        return;
+      }
+      if (keyInp) keyInp.value = '';
+      if (data.gateway) {
+        aiGatewayState.gateway = data.gateway;
+        aiProviderState.builtInGateway = data.gateway;
+      }
+      if (data.provider) {
+        aiProviderState = data.provider;
+      }
+      if (genWrap && genCode) {
+        if (data.generatedKey) {
+          genCode.textContent = data.generatedKey;
+          genWrap.hidden = false;
+        } else {
+          genWrap.hidden = true;
+          genCode.textContent = '';
+        }
+      }
+      renderGatewayUniversalKeyStatus();
+      renderAiProviderSummary();
+      showToast(data.generatedKey ? 'New FreeLLMAPI gateway key generated!' : 'FreeLLMAPI gateway key saved!', 'ok');
+    } catch {
+      setBanner('ai-gw-banner', 'Network error saving FreeLLMAPI gateway key.', 'err');
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+      if (genBtn) genBtn.disabled = false;
+    }
+  }
+
+  async function activateModelFromUpstream(upstream, modelId, btn) {
+    if (!modelId) return;
+    if (btn) btn.disabled = true;
+    setBanner('ai-gw-banner', '', '');
+    try {
+      const res = await fetch('/api/admin/ai-provider/active-model', {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ modelId }),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const parsed = await readApiJsonOrError(res, 'Could not activate model.');
+      const data = parsed.data;
+      if (!res.ok || !data || !data.ok) {
+        setBanner('ai-gw-banner', parsed.error || 'Could not activate model.', 'err');
+        return;
+      }
+      if (data.provider) {
+        aiProviderState = data.provider;
+      }
+      if (upstream && upstream.source !== 'env') {
+        const patchRes = await fetch('/api/admin/freellmapi/upstreams/' + encodeURIComponent(upstream.id), {
+          method: 'PATCH',
+          credentials: 'same-origin',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ defaultModel: modelId }),
+        });
+        const patchData = await patchRes.json().catch(() => null);
+        if (patchRes.ok && patchData && patchData.ok) {
+          aiGatewayState = {
+            gateway: patchData.gateway || aiGatewayState.gateway,
+            upstreams: Array.isArray(patchData.upstreams) ? patchData.upstreams : aiGatewayState.upstreams,
+          };
+        }
+      }
+      renderGatewayUpstreams();
+      renderAiProviderSummary();
+      showToast('Active Store AI model set to ' + modelId, 'ok');
+    } catch {
+      setBanner('ai-gw-banner', 'Network error setting active model.', 'err');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function renderGatewayModelsList(u, listEl, countEl) {
+    const models = Array.isArray(u.models) ? u.models : [];
+    const q = String(aiModelFilterByKeyId.get(u.id) || '').trim().toLowerCase();
+    const filtered = q
+      ? models.filter((m) => String(m.id || '').toLowerCase().includes(q) || String(m.name || '').toLowerCase().includes(q))
+      : models;
+
+    if (countEl) {
+      countEl.textContent = q
+        ? 'Showing ' + filtered.length + ' of ' + models.length + ' models'
+        : models.length + ' model(s)';
+    }
+
+    listEl.replaceChildren();
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'photo-hint';
+      empty.style.padding = '8px 2px';
+      empty.textContent = models.length === 0
+        ? 'No models discovered yet. Click "Refresh Models" to query this API key.'
+        : 'No models match your search.';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    const activeStoreModel = String(aiProviderState && aiProviderState.activeModel || '').trim();
+    for (const m of filtered) {
+      const isStoreActive = m.id === activeStoreModel;
+      const isKeyDefault = m.id === u.defaultModel;
+      const item = document.createElement('div');
+      item.className = 'ai-gw-model-item' + (isStoreActive ? ' is-active' : '');
+
+      const meta = document.createElement('div');
+      meta.className = 'ai-gw-model-meta';
+
+      const nameEl = document.createElement('div');
+      nameEl.className = 'ai-gw-model-name';
+      nameEl.textContent = m.name && m.name !== m.id ? m.name : m.id;
+
+      const idEl = document.createElement('div');
+      idEl.className = 'ai-gw-model-id mono tabular';
+      const idParts = [m.id];
+      const ctxLbl = formatContextWindowLabel(m.contextWindow);
+      if (ctxLbl) idParts.push(ctxLbl);
+      if (isKeyDefault) idParts.push('Key Default');
+      if (isStoreActive) idParts.push('Store Active');
+      idEl.textContent = idParts.join(' · ');
+
+      meta.appendChild(nameEl);
+      meta.appendChild(idEl);
+
+      const useBtn = document.createElement('button');
+      useBtn.type = 'button';
+      useBtn.className = isStoreActive ? 'btn btn-primary' : 'btn btn-secondary';
+      useBtn.style.minHeight = '30px';
+      useBtn.style.padding = '4px 10px';
+      useBtn.style.fontSize = '12px';
+      useBtn.textContent = isStoreActive ? 'Active' : 'Use Model';
+      useBtn.disabled = isStoreActive;
+      useBtn.addEventListener('click', () => void activateModelFromUpstream(u, m.id, useBtn));
+
+      item.appendChild(meta);
+      item.appendChild(useBtn);
+      listEl.appendChild(item);
     }
   }
 
@@ -4497,6 +4706,8 @@
     const listEl = document.getElementById('ai-gw-upstreams-list');
     const gw = aiGatewayState.gateway || {};
     const list = Array.isArray(aiGatewayState.upstreams) ? aiGatewayState.upstreams : [];
+
+    renderGatewayUniversalKeyStatus();
 
     if (badgeEl) {
       if (!gw.running) {
@@ -4517,14 +4728,25 @@
     if (list.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'photo-hint';
-      empty.textContent = 'No upstream API keys yet. Add Google Gemini, Groq, OpenRouter, or another key below (or set GEMINI_API_KEY / GROQ_API_KEY in Render Environment Variables).';
+      empty.textContent = 'No API keys added yet. Add Google Gemini, Groq, OpenRouter, FreeLLMAPI, or another key below (or set GEMINI_API_KEY / GROQ_API_KEY in Render Environment Variables) to list all available models.';
       listEl.appendChild(empty);
       return;
     }
 
+    if (!aiAutoOpenedFirstKey && list.length > 0 && aiExpandedModelKeyIds.size === 0) {
+      aiExpandedModelKeyIds.add(list[0].id);
+      aiAutoOpenedFirstKey = true;
+    }
+
     for (const u of list) {
+      const modelCount = Number(u.modelCount) || (Array.isArray(u.models) ? u.models.length : 0);
+      const isExpanded = aiExpandedModelKeyIds.has(u.id);
+
       const row = document.createElement('div');
       row.className = 'ai-gw-row' + (u.enabled === false ? ' is-disabled' : '');
+
+      const mainRow = document.createElement('div');
+      mainRow.className = 'ai-gw-row-main';
 
       const info = document.createElement('div');
       info.className = 'ai-gw-row-info';
@@ -4536,6 +4758,7 @@
       const metaParts = [];
       if (u.keyPreview) metaParts.push('Key ' + u.keyPreview);
       metaParts.push(u.source === 'env' ? 'Render Env (' + (u.envVar || 'ENV') + ')' : 'Saved in Admin');
+      metaParts.push(modelCount + ' models');
       if (u.baseUrl) metaParts.push(u.baseUrl);
       if (u.coolingDown) metaParts.push('Cooldown ' + u.cooldownRemainingSec + 's');
       else metaParts.push(u.enabled === false ? 'Paused' : 'Ready');
@@ -4549,6 +4772,30 @@
 
       const actions = document.createElement('div');
       actions.className = 'ai-gw-row-actions';
+
+      const modelsToggleBtn = document.createElement('button');
+      modelsToggleBtn.type = 'button';
+      modelsToggleBtn.className = isExpanded ? 'btn btn-primary' : 'btn btn-secondary';
+      modelsToggleBtn.style.minHeight = '32px';
+      modelsToggleBtn.style.padding = '4px 10px';
+      modelsToggleBtn.style.fontSize = '12px';
+      modelsToggleBtn.textContent = (isExpanded ? 'Hide Models (' : 'Models (') + modelCount + ')';
+      modelsToggleBtn.addEventListener('click', () => {
+        if (aiExpandedModelKeyIds.has(u.id)) aiExpandedModelKeyIds.delete(u.id);
+        else aiExpandedModelKeyIds.add(u.id);
+        renderGatewayUpstreams();
+      });
+      actions.appendChild(modelsToggleBtn);
+
+      const refreshBtn = document.createElement('button');
+      refreshBtn.type = 'button';
+      refreshBtn.className = 'btn btn-secondary';
+      refreshBtn.style.minHeight = '32px';
+      refreshBtn.style.padding = '4px 10px';
+      refreshBtn.style.fontSize = '12px';
+      refreshBtn.textContent = 'Refresh Models';
+      refreshBtn.addEventListener('click', () => void refreshModelsForKey(u.id, refreshBtn));
+      actions.appendChild(refreshBtn);
 
       const testBtn = document.createElement('button');
       testBtn.type = 'button';
@@ -4582,9 +4829,129 @@
         actions.appendChild(delBtn);
       }
 
-      row.appendChild(info);
-      row.appendChild(actions);
+      mainRow.appendChild(info);
+      mainRow.appendChild(actions);
+      row.appendChild(mainRow);
+
+      if (isExpanded) {
+        const drawer = document.createElement('div');
+        drawer.className = 'ai-gw-models-drawer';
+
+        const bar = document.createElement('div');
+        bar.className = 'ai-gw-models-bar';
+
+        const searchInp = document.createElement('input');
+        searchInp.type = 'search';
+        searchInp.className = 'input ai-gw-models-search';
+        searchInp.placeholder = 'Search models for ' + (u.label || u.type) + '...';
+        searchInp.value = aiModelFilterByKeyId.get(u.id) || '';
+
+        const countSpan = document.createElement('span');
+        countSpan.className = 'photo-hint mono tabular';
+
+        bar.appendChild(searchInp);
+        bar.appendChild(countSpan);
+        drawer.appendChild(bar);
+
+        if (u.modelsError) {
+          const warnEl = document.createElement('div');
+          warnEl.className = 'photo-hint';
+          warnEl.style.marginBottom = '6px';
+          warnEl.style.color = '#fca5a5';
+          warnEl.textContent = 'Live lookup note: ' + u.modelsError + ' (showing available defaults).';
+          drawer.appendChild(warnEl);
+        }
+
+        const modelsListEl = document.createElement('div');
+        modelsListEl.className = 'ai-gw-models-list';
+        renderGatewayModelsList(u, modelsListEl, countSpan);
+
+        searchInp.addEventListener('input', () => {
+          aiModelFilterByKeyId.set(u.id, searchInp.value);
+          renderGatewayModelsList(u, modelsListEl, countSpan);
+        });
+
+        drawer.appendChild(modelsListEl);
+        row.appendChild(drawer);
+      }
+
       listEl.appendChild(row);
+    }
+  }
+
+  async function refreshModelsForKey(id, btn) {
+    if (btn) btn.disabled = true;
+    setBanner('ai-gw-banner', '', '');
+    try {
+      const res = await fetch('/api/admin/freellmapi/upstreams/' + encodeURIComponent(id) + '/models', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const parsed = await readApiJsonOrError(res, 'Could not fetch models for this key.');
+      const data = parsed.data;
+      if (!data) {
+        setBanner('ai-gw-banner', parsed.error || 'Could not fetch models for this key.', 'err');
+        return;
+      }
+      aiGatewayState = {
+        gateway: data.gateway || aiGatewayState.gateway,
+        upstreams: Array.isArray(data.upstreams) ? data.upstreams : aiGatewayState.upstreams,
+      };
+      if (aiGatewayState.gateway) aiProviderState.builtInGateway = aiGatewayState.gateway;
+      aiExpandedModelKeyIds.add(id);
+      renderGatewayUpstreams();
+      renderAiProviderSummary();
+      if (!res.ok || !data.ok) {
+        const msg = data.error || parsed.error || 'Live model lookup returned an error.';
+        setBanner('ai-gw-banner', msg, 'err');
+        showToast(msg, 'err');
+      } else {
+        showToast('Loaded ' + data.count + ' model(s) for this API key!', 'ok');
+      }
+    } catch {
+      setBanner('ai-gw-banner', 'Network error fetching models for this key.', 'err');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function refreshAllGatewayModels(btn) {
+    if (btn) btn.disabled = true;
+    setBanner('ai-gw-banner', '', '');
+    try {
+      const res = await fetch('/api/admin/freellmapi/models/refresh', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const parsed = await readApiJsonOrError(res, 'Could not refresh models.');
+      const data = parsed.data;
+      if (!res.ok || !data || !data.ok) {
+        setBanner('ai-gw-banner', parsed.error || 'Could not refresh models.', 'err');
+        return;
+      }
+      aiGatewayState = {
+        gateway: data.gateway || aiGatewayState.gateway,
+        upstreams: Array.isArray(data.upstreams) ? data.upstreams : [],
+      };
+      if (aiGatewayState.gateway) aiProviderState.builtInGateway = aiGatewayState.gateway;
+      for (const u of aiGatewayState.upstreams) aiExpandedModelKeyIds.add(u.id);
+      renderGatewayUpstreams();
+      renderAiProviderSummary();
+      showToast('Refreshed models for all API keys!', 'ok');
+    } catch {
+      setBanner('ai-gw-banner', 'Network error refreshing models.', 'err');
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -4627,11 +4994,17 @@
     const baseUrl = customUrlEl ? customUrlEl.value.trim() : '';
 
     if (!apiKey) {
-      setBanner('ai-gw-banner', 'Enter the upstream provider API key first.', 'err');
+      setBanner('ai-gw-banner', 'Enter the API key first.', 'err');
       return;
     }
-    if (type === 'custom-openai' && !baseUrl) {
-      setBanner('ai-gw-banner', 'Enter a valid HTTPS Custom OpenAI endpoint URL.', 'err');
+    if ((type === 'custom-openai' || type === 'freellmapi') && !baseUrl) {
+      setBanner(
+        'ai-gw-banner',
+        type === 'freellmapi'
+          ? 'Enter your external FreeLLMAPI HTTPS Base URL (or save your localhost:3001 key in the FreeLLMAPI Universal Key box above).'
+          : 'Enter a valid HTTPS Custom OpenAI endpoint URL.',
+        'err'
+      );
       return;
     }
 
@@ -4648,10 +5021,10 @@
         forceLockout('Your admin session expired.');
         return;
       }
-      const parsed = await readApiJsonOrError(res, 'Could not add upstream key.');
+      const parsed = await readApiJsonOrError(res, 'Could not add API key.');
       const data = parsed.data;
       if (!res.ok || !data || !data.ok) {
-        setBanner('ai-gw-banner', parsed.error || 'Could not add upstream key.', 'err');
+        setBanner('ai-gw-banner', parsed.error || 'Could not add API key.', 'err');
         return;
       }
       if (keyEl) keyEl.value = '';
@@ -4661,11 +5034,15 @@
         upstreams: Array.isArray(data.upstreams) ? data.upstreams : [],
       };
       if (aiGatewayState.gateway) aiProviderState.builtInGateway = aiGatewayState.gateway;
+      if (data.addedId) aiExpandedModelKeyIds.add(data.addedId);
       renderGatewayUpstreams();
       renderAiProviderSummary();
-      showToast('Upstream key saved to built-in FreeLLMAPI!', 'ok');
+      if (data.modelsWarning) {
+        setBanner('ai-gw-banner', 'Key saved, model lookup note: ' + data.modelsWarning, 'err');
+      }
+      showToast('API key saved and models loaded!', 'ok');
     } catch {
-      setBanner('ai-gw-banner', 'Network error saving upstream key.', 'err');
+      setBanner('ai-gw-banner', 'Network error saving API key.', 'err');
     } finally {
       if (addBtn) addBtn.disabled = false;
     }
@@ -4722,6 +5099,8 @@
         setBanner('ai-gw-banner', parsed.error || 'Could not remove upstream key.', 'err');
         return;
       }
+      aiExpandedModelKeyIds.delete(id);
+      aiModelFilterByKeyId.delete(id);
       aiGatewayState = {
         gateway: data.gateway || aiGatewayState.gateway,
         upstreams: Array.isArray(data.upstreams) ? data.upstreams : [],
@@ -4773,6 +5152,33 @@
   }
   const gwAddForm = document.getElementById('ai-gw-add-form');
   if (gwAddForm) gwAddForm.addEventListener('submit', addGatewayUpstreamSubmit);
+
+  const gwRefreshAllBtn = document.getElementById('ai-gw-refresh-all-btn');
+  if (gwRefreshAllBtn) {
+    gwRefreshAllBtn.addEventListener('click', () => void refreshAllGatewayModels(gwRefreshAllBtn));
+  }
+  const gwKeySaveBtn = document.getElementById('ai-gw-key-save-btn');
+  if (gwKeySaveBtn) {
+    gwKeySaveBtn.addEventListener('click', () => void saveGatewayUniversalKey('save'));
+  }
+  const gwKeyGenBtn = document.getElementById('ai-gw-key-gen-btn');
+  if (gwKeyGenBtn) {
+    gwKeyGenBtn.addEventListener('click', () => void saveGatewayUniversalKey('regenerate'));
+  }
+  const gwGenCopyBtn = document.getElementById('ai-gw-generated-copy-btn');
+  if (gwGenCopyBtn) {
+    gwGenCopyBtn.addEventListener('click', async () => {
+      const codeEl = document.getElementById('ai-gw-generated-key');
+      const txt = codeEl ? codeEl.textContent.trim() : '';
+      if (!txt) return;
+      try {
+        await navigator.clipboard.writeText(txt);
+        showToast('Copied FreeLLMAPI key!', 'ok');
+      } catch {
+        showToast('Select and copy the key manually.', 'err');
+      }
+    });
+  }
 
   bootstrapAuth();
 })();
