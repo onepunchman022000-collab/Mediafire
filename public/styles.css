@@ -2467,8 +2467,8 @@ button, input, select, textarea {
   z-index: 3;
   right: 20px;
   bottom: 76px;
-  width: min(390px, calc(100vw - 32px));
-  height: min(560px, calc(100dvh - 110px));
+  width: min(410px, calc(100vw - 32px));
+  height: min(580px, calc(100dvh - 110px));
   display: flex;
   flex-direction: column;
   background: var(--surface);
@@ -2476,7 +2476,13 @@ button, input, select, textarea {
   border-radius: var(--radius-outer);
   box-shadow: 0 22px 54px rgba(0, 0, 0, 0.62);
   overflow: hidden;
+  transition: width 180ms var(--ease), height 180ms var(--ease);
   animation: aiChatEnter 180ms var(--ease);
+}
+
+.ai-chat-panel.is-expanded {
+  width: min(640px, calc(100vw - 40px));
+  height: min(760px, calc(100dvh - 104px));
 }
 
 @keyframes aiChatEnter {
@@ -2669,6 +2675,98 @@ button, input, select, textarea {
   color: #fff;
 }
 
+.ai-msg-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ai-msg-heading {
+  font-weight: 700;
+  color: var(--text);
+  margin-top: 4px;
+}
+
+.ai-msg-bullet {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding-left: 2px;
+}
+
+.ai-msg-bullet-mark {
+  color: var(--accent-text, #fca5a5);
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.ai-msg-bullet-mark.is-num {
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+
+.ai-msg-bullet-text {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ai-msg-spacer {
+  height: 5px;
+}
+
+.ai-inline-code {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.ai-msg-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.ai-msg-model {
+  font-size: 11px;
+  color: var(--text-dim);
+  margin-right: auto;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-copy-btn {
+  padding: 2px 8px;
+  min-height: 24px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-input);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color 140ms var(--ease), border-color 140ms var(--ease), background-color 140ms var(--ease);
+}
+
+.ai-copy-btn:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.ai-copy-btn.is-copied {
+  color: var(--ok-text);
+  border-color: var(--ok-border);
+  background: var(--ok-bg);
+}
+
 .ai-typing {
   display: inline-flex;
   align-items: center;
@@ -2752,7 +2850,7 @@ button, input, select, textarea {
   flex: 1 1 auto;
   min-width: 0;
   min-height: 42px;
-  max-height: 112px;
+  max-height: 140px;
   resize: none;
   padding: 10px 12px;
   border-radius: var(--radius-control);
@@ -2821,7 +2919,8 @@ button, input, select, textarea {
     background: rgba(0, 0, 0, 0.58);
   }
 
-  .ai-chat-panel {
+  .ai-chat-panel,
+  .ai-chat-panel.is-expanded {
     left: 0;
     right: 0;
     bottom: 0;
@@ -2831,6 +2930,10 @@ button, input, select, textarea {
     border-left: none;
     border-right: none;
     border-bottom: none;
+  }
+
+  .ai-chat-expand-btn {
+    display: none;
   }
 
   .ai-chat-icon-btn {
@@ -3148,9 +3251,10 @@ button, input, select, textarea {
 
 .ai-sys-textarea {
   width: 100%;
-  min-height: 96px;
+  min-height: 150px;
+  max-height: 520px;
   resize: vertical;
-  line-height: 1.5;
+  line-height: 1.55;
   font-family: var(--font-chat);
 }
 

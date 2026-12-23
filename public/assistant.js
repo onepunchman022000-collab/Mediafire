@@ -1,8 +1,8 @@
 (function () {
   const STORAGE_KEY = 'mf_store_chat_history_v1';
-  const MAX_STORED_MESSAGES = 30;
-  const MAX_SEND_MESSAGES = 12;
-  const MAX_INPUT_CHARS = 1200;
+  const MAX_STORED_MESSAGES = 60;
+  const MAX_SEND_MESSAGES = 20;
+  const MAX_INPUT_CHARS = 8000;
 
   if (document.getElementById('ai-chat-root')) return;
 
@@ -12,7 +12,13 @@
   let messages = loadHistory();
   let isOpen = false;
   let isSending = false;
+  let isExpanded = false;
   let lastFailedText = '';
+  let assistantStatus = {
+    loaded: false,
+    configured: true,
+    activeModel: '',
+  };
 
   function loadHistory() {
     try {
@@ -25,7 +31,8 @@
         .slice(-MAX_STORED_MESSAGES)
         .map((m) => ({
           role: m.role,
-          content: m.content.slice(0, 4000),
+          content: m.content.slice(0, 24000),
+          model: typeof m.model === 'string' ? m.model.slice(0, 120) : '',
           createdAt: typeof m.createdAt === 'string' ? m.createdAt : new Date().toISOString(),
         }));
     } catch {
@@ -86,14 +93,14 @@
     }
   }
 
-  function appendRichLine(container, line) {
-    const cleaned = String(line || '').replace(/\*\*(.+?)\*\*/g, '$1');
+  function appendLinkedText(container, text) {
+    const raw = String(text || '');
     const tokenRegex = /(\/share\/[a-zA-Z0-9_%-]+|https:\/\/[^\s<>]+)/g;
     let lastIndex = 0;
     let match;
-    while ((match = tokenRegex.exec(cleaned)) !== null) {
+    while ((match = tokenRegex.exec(raw)) !== null) {
       if (match.index > lastIndex) {
-        container.appendChild(document.createTextNode(cleaned.slice(lastIndex, match.index)));
+        container.appendChild(document.createTextNode(raw.slice(lastIndex, match.index)));
       }
       let rawUrl = match[0];
       let trailing = '';
@@ -119,8 +126,47 @@
       }
       lastIndex = match.index + match[0].length;
     }
-    if (lastIndex < cleaned.length) {
-      container.appendChild(document.createTextNode(cleaned.slice(lastIndex)));
+    if (lastIndex < raw.length) {
+      container.appendChild(document.createTextNode(raw.slice(lastIndex)));
+    }
+  }
+
+  function appendBoldAndLinkedText(container, text) {
+    const str = String(text || '');
+    const boldRegex = /\*\*([^*\n]+?)\*\*/g;
+    let lastIndex = 0;
+    let match;
+    while ((match = boldRegex.exec(str)) !== null) {
+      if (match.index > lastIndex) {
+        appendLinkedText(container, str.slice(lastIndex, match.index));
+      }
+      const strong = document.createElement('strong');
+      appendLinkedText(strong, match[1]);
+      container.appendChild(strong);
+      lastIndex = match.index + match[0].length;
+    }
+    if (lastIndex < str.length) {
+      appendLinkedText(container, str.slice(lastIndex));
+    }
+  }
+
+  function appendFormattedRuns(container, line) {
+    const str = String(line || '');
+    const codeRegex = /`([^`\n]+?)`/g;
+    let lastIndex = 0;
+    let match;
+    while ((match = codeRegex.exec(str)) !== null) {
+      if (match.index > lastIndex) {
+        appendBoldAndLinkedText(container, str.slice(lastIndex, match.index));
+      }
+      const codeEl = document.createElement('code');
+      codeEl.className = 'ai-inline-code';
+      codeEl.textContent = match[1];
+      container.appendChild(codeEl);
+      lastIndex = match.index + match[0].length;
+    }
+    if (lastIndex < str.length) {
+      appendBoldAndLinkedText(container, str.slice(lastIndex));
     }
   }
 
@@ -129,8 +175,50 @@
     wrap.className = 'ai-msg-text';
     const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
     for (let i = 0; i < lines.length; i += 1) {
-      if (i > 0) wrap.appendChild(document.createElement('br'));
-      appendRichLine(wrap, lines[i]);
+      const rawLine = lines[i];
+      const headingMatch = rawLine.match(/^\s{0,3}#{1,4}\s+(.+)$/);
+      const bulletMatch = rawLine.match(/^\s*[-*•]\s+(.+)$/);
+      const orderedMatch = rawLine.match(/^\s*(\d+\.)\s+(.+)$/);
+
+      if (headingMatch) {
+        const headingEl = document.createElement('div');
+        headingEl.className = 'ai-msg-heading';
+        appendFormattedRuns(headingEl, headingMatch[1]);
+        wrap.appendChild(headingEl);
+      } else if (bulletMatch) {
+        const row = document.createElement('div');
+        row.className = 'ai-msg-bullet';
+        const marker = document.createElement('span');
+        marker.className = 'ai-msg-bullet-mark';
+        marker.textContent = '•';
+        const content = document.createElement('span');
+        content.className = 'ai-msg-bullet-text';
+        appendFormattedRuns(content, bulletMatch[1]);
+        row.appendChild(marker);
+        row.appendChild(content);
+        wrap.appendChild(row);
+      } else if (orderedMatch) {
+        const row = document.createElement('div');
+        row.className = 'ai-msg-bullet';
+        const marker = document.createElement('span');
+        marker.className = 'ai-msg-bullet-mark is-num';
+        marker.textContent = orderedMatch[1];
+        const content = document.createElement('span');
+        content.className = 'ai-msg-bullet-text';
+        appendFormattedRuns(content, orderedMatch[2]);
+        row.appendChild(marker);
+        row.appendChild(content);
+        wrap.appendChild(row);
+      } else if (rawLine.trim() === '') {
+        const spacer = document.createElement('div');
+        spacer.className = 'ai-msg-spacer';
+        wrap.appendChild(spacer);
+      } else {
+        const lineEl = document.createElement('div');
+        lineEl.className = 'ai-msg-line';
+        appendFormattedRuns(lineEl, rawLine);
+        wrap.appendChild(lineEl);
+      }
     }
     return wrap;
   }
@@ -172,6 +260,13 @@
   const headerActions = document.createElement('div');
   headerActions.className = 'ai-chat-header-actions';
 
+  const expandBtn = document.createElement('button');
+  expandBtn.type = 'button';
+  expandBtn.className = 'ai-chat-icon-btn ai-chat-expand-btn';
+  expandBtn.setAttribute('aria-label', 'Expand assistant window');
+  expandBtn.title = 'Expand';
+  expandBtn.textContent = 'Expand';
+
   const clearBtn = document.createElement('button');
   clearBtn.type = 'button';
   clearBtn.className = 'ai-chat-icon-btn';
@@ -193,6 +288,7 @@
     )
   );
 
+  headerActions.appendChild(expandBtn);
   headerActions.appendChild(clearBtn);
   headerActions.appendChild(closeBtn);
   header.appendChild(titleGroup);
@@ -235,7 +331,7 @@
   inputEl.className = 'ai-chat-input';
   inputEl.rows = 1;
   inputEl.maxLength = MAX_INPUT_CHARS;
-  inputEl.placeholder = 'Ask a question about the Store...';
+  inputEl.placeholder = 'Ask in Khmer or English...';
 
   const sendBtn = document.createElement('button');
   sendBtn.type = 'submit';
@@ -290,26 +386,63 @@
   root.appendChild(launcher);
   document.body.appendChild(root);
 
+  function syncSubtitle() {
+    const base = contextModTitle ? 'Ask about ' + contextModTitle : 'Store Q&A & Download Help';
+    if (!assistantStatus.loaded) {
+      subEl.textContent = base;
+      return;
+    }
+    if (!assistantStatus.configured) {
+      subEl.textContent = 'Add AI provider in Admin Panel to chat';
+      return;
+    }
+    if (assistantStatus.activeModel) {
+      subEl.textContent = base + ' · ' + assistantStatus.activeModel;
+      return;
+    }
+    subEl.textContent = base;
+  }
+
+  async function refreshAssistantStatus() {
+    try {
+      const res = await fetch('/api/chat/status', { cache: 'no-store' });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data && data.ok) {
+        assistantStatus = {
+          loaded: true,
+          configured: Boolean(data.configured),
+          activeModel: typeof data.activeModel === 'string' ? data.activeModel : '',
+        };
+        if (Number(data.maxInputChars) > 0) {
+          inputEl.maxLength = Number(data.maxInputChars);
+        }
+        syncSubtitle();
+      }
+    } catch {
+      // Keep default subtitle silently
+    }
+  }
+
   function getSuggestions() {
     if (contextModTitle) {
       return [
         'Tell me about ' + contextModTitle,
-        'How do I install this file?',
-        'What is the file size?',
-        'Show latest releases',
+        'តើត្រូវដំឡើងឯកសារនេះដូចម្តេច? (How to install)',
+        'What is the file size & version?',
+        'Show latest releases in the Store',
       ];
     }
     return [
-      'What are the latest mods?',
-      'How do I install APK and XAPK files?',
+      'What are the latest mods & APKs?',
+      'តើត្រូវដំឡើង APK និង XAPK ដូចម្តេច?',
       'Which release has the most downloads?',
-      'APK will not install, what should I do?',
+      'APK will not install, how do I fix it?',
     ];
   }
 
   function autoResizeInput() {
     inputEl.style.height = 'auto';
-    const nextH = Math.min(Math.max(inputEl.scrollHeight, 42), 112);
+    const nextH = Math.min(Math.max(inputEl.scrollHeight, 42), 140);
     inputEl.style.height = nextH + 'px';
   }
 
@@ -334,6 +467,20 @@
     messagesEl.scrollTop = messagesEl.scrollHeight;
   }
 
+  async function copyAssistantText(text, btn) {
+    try {
+      await navigator.clipboard.writeText(text);
+      btn.textContent = 'Copied';
+      btn.classList.add('is-copied');
+      window.setTimeout(() => {
+        btn.textContent = 'Copy';
+        btn.classList.remove('is-copied');
+      }, 1600);
+    } catch {
+      showLocalToast('Copy not available on this browser.');
+    }
+  }
+
   function renderMessages() {
     messagesEl.replaceChildren();
     clearBtn.disabled = messages.length === 0 || isSending;
@@ -349,8 +496,8 @@
       const body = document.createElement('p');
       body.className = 'ai-chat-welcome-copy';
       body.textContent = contextModTitle
-        ? 'Ask anything about "' + contextModTitle + '", file size, download steps, or other Store releases.'
-        : 'Ask about Mods, APKs, XAPKs, ZIPs, LUA scripts, file sizes, or installation help.';
+        ? 'Ask anything about "' + contextModTitle + '", file size, download steps, or other Store releases in Khmer or English.'
+        : 'Ask about Mods, APKs, XAPKs, ZIPs, LUA scripts, file sizes, or installation help in Khmer or English.';
 
       const chips = document.createElement('div');
       chips.className = 'ai-chat-suggestions';
@@ -379,6 +526,29 @@
       const bubble = document.createElement('div');
       bubble.className = 'ai-msg-bubble';
       bubble.appendChild(buildMessageBody(msg.content));
+
+      if (msg.role === 'assistant') {
+        const actions = document.createElement('div');
+        actions.className = 'ai-msg-actions';
+
+        if (msg.model) {
+          const modelTag = document.createElement('span');
+          modelTag.className = 'ai-msg-model mono';
+          modelTag.textContent = msg.model;
+          actions.appendChild(modelTag);
+        }
+
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'ai-copy-btn';
+        copyBtn.textContent = 'Copy';
+        copyBtn.addEventListener('click', () => {
+          void copyAssistantText(msg.content, copyBtn);
+        });
+        actions.appendChild(copyBtn);
+        bubble.appendChild(actions);
+      }
+
       row.appendChild(bubble);
       messagesEl.appendChild(row);
     }
@@ -408,6 +578,7 @@
     launcher.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
     root.classList.toggle('is-open', isOpen);
     if (isOpen) {
+      void refreshAssistantStatus();
       renderMessages();
       autoResizeInput();
       syncSendDisabled();
@@ -422,7 +593,8 @@
 
   async function submitMessage(rawText, options) {
     const opts = options || {};
-    const text = String(rawText || '').trim().slice(0, MAX_INPUT_CHARS);
+    const limit = Number(inputEl.maxLength) > 0 ? Number(inputEl.maxLength) : MAX_INPUT_CHARS;
+    const text = String(rawText || '').trim().slice(0, limit);
     if (!text || isSending) return;
 
     setError('', '');
@@ -458,10 +630,10 @@
           contextModId: contextModId || undefined,
         }),
       });
-      const rawText = await res.text();
+      const rawBody = await res.text();
       let data = null;
       try {
-        data = rawText ? JSON.parse(rawText) : null;
+        data = rawBody ? JSON.parse(rawBody) : null;
       } catch {
         data = null;
       }
@@ -484,9 +656,18 @@
         return;
       }
 
+      const replyModel = typeof data.model === 'string' ? data.model : assistantStatus.activeModel;
+      if (replyModel) {
+        assistantStatus.loaded = true;
+        assistantStatus.configured = true;
+        assistantStatus.activeModel = replyModel;
+        syncSubtitle();
+      }
+
       messages.push({
         role: 'assistant',
         content: String(data.reply).trim(),
+        model: replyModel || '',
         createdAt: new Date().toISOString(),
       });
       if (messages.length > MAX_STORED_MESSAGES) {
@@ -501,6 +682,14 @@
       renderMessages();
     }
   }
+
+  expandBtn.addEventListener('click', () => {
+    isExpanded = !isExpanded;
+    panel.classList.toggle('is-expanded', isExpanded);
+    expandBtn.textContent = isExpanded ? 'Compact' : 'Expand';
+    expandBtn.setAttribute('aria-label', isExpanded ? 'Compact assistant window' : 'Expand assistant window');
+    scrollToBottom();
+  });
 
   launcher.addEventListener('click', () => setOpen(!isOpen));
   closeBtn.addEventListener('click', () => setOpen(false));
@@ -548,4 +737,5 @@
   });
 
   syncSendDisabled();
+  void refreshAssistantStatus();
 })();

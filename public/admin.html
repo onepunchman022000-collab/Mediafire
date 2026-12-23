@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=20261228" />
+  <link rel="stylesheet" href="/styles.css?v=20261229" />
 </head>
 <body>
   <header id="admin-topbar" class="topbar" hidden>
@@ -272,12 +272,12 @@
       <div class="ai-sys-box">
         <div class="ai-sys-head">
           <div>
-            <label class="field-label" for="ai-sys-instructions" style="margin-bottom:2px;">System Instructions</label>
-            <p class="photo-hint">Customize how the Store AI Assistant behaves, replies, and speaks (Khmer/English). Live Store catalog is always included automatically.</p>
+            <label class="field-label" for="ai-sys-instructions" style="margin-bottom:2px;">System Instructions (Unlimited)</label>
+            <p class="photo-hint">Paste unlimited custom instructions for how the Store AI Assistant behaves, speaks (Khmer/English), and helps visitors. Live Store catalog is always included automatically.</p>
           </div>
-          <span id="ai-sys-count" class="crop-dims mono tabular">0 / 4000</span>
+          <span id="ai-sys-count" class="crop-dims mono tabular">Unlimited · 0 chars</span>
         </div>
-        <textarea id="ai-sys-instructions" class="input ai-sys-textarea" rows="4" maxlength="4000" placeholder="Example: Reply clearly in Khmer and English. Greet visitors warmly, explain APK/XAPK installation steps simply, and recommend the top downloads from our Store."></textarea>
+        <textarea id="ai-sys-instructions" class="input ai-sys-textarea" rows="6" placeholder="Example: Reply clearly in Khmer and English. Greet visitors warmly, explain APK/XAPK installation steps simply, and recommend the top downloads from our Store."></textarea>
         <div id="ai-sys-banner" class="banner" role="alert"></div>
         <div class="ai-sys-footer">
           <div class="ai-sys-actions">
@@ -668,6 +668,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/cropper.js"></script>
-  <script src="/admin.js?v=20261228"></script>
+  <script src="/admin.js?v=20261229"></script>
 </body>
 </html>

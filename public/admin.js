@@ -3693,6 +3693,11 @@
     syncAiSystemInstructionsUi();
   }
 
+  function formatSysInstructionsCount(len) {
+    const n = Math.max(0, Number(len) || 0);
+    return 'Unlimited · ' + n.toLocaleString() + ' chars';
+  }
+
   function syncAiSystemInstructionsUi() {
     const inp = document.getElementById('ai-sys-instructions');
     const countEl = document.getElementById('ai-sys-count');
@@ -3702,7 +3707,7 @@
       inp.value = savedText;
     }
     if (countEl) {
-      countEl.textContent = inp.value.length + ' / 4000';
+      countEl.textContent = formatSysInstructionsCount(inp.value.length);
     }
   }
 
@@ -4391,7 +4396,7 @@
   if (aiSysInput) {
     aiSysInput.addEventListener('input', () => {
       const countEl = document.getElementById('ai-sys-count');
-      if (countEl) countEl.textContent = aiSysInput.value.length + ' / 4000';
+      if (countEl) countEl.textContent = formatSysInstructionsCount(aiSysInput.value.length);
     });
   }
   const aiSysSaveBtn = document.getElementById('ai-sys-save-btn');
@@ -4404,7 +4409,7 @@
       if (aiSysInput) {
         aiSysInput.value = SAMPLE_SYSTEM_INSTRUCTIONS;
         const countEl = document.getElementById('ai-sys-count');
-        if (countEl) countEl.textContent = aiSysInput.value.length + ' / 4000';
+        if (countEl) countEl.textContent = formatSysInstructionsCount(aiSysInput.value.length);
       }
     });
   }
