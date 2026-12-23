@@ -764,6 +764,7 @@
       }
 
       void loadAiProviderConfig();
+      void loadGatewayUpstreams();
     } catch {
       setBanner('admin-banner', 'Unable to refresh admin data.', 'err');
     }
@@ -3668,17 +3669,29 @@
     if (!nameEl || !detailEl || !statusEl) return;
 
     const p = aiProviderState || {};
+    const gw = p.builtInGateway || aiGatewayState.gateway || {};
+    const usingBuiltIn = p.source === 'builtin' || String(p.baseUrl || '').trim() === DEFAULT_LOCAL_FREELLMAPI_URL;
     if (p.configured) {
       nameEl.textContent = (p.name || 'Freellmapi') + ' · ' + (p.activeModel || 'auto');
       const parts = [];
       if (p.baseUrl) parts.push(p.baseUrl);
-      if (p.apiKeyPreview) parts.push('Key ' + p.apiKeyPreview);
-      else parts.push('No API key');
-      if (Array.isArray(p.models) && p.models.length > 0) parts.push(p.models.length + ' model(s)');
-      if (p.source === 'env') parts.push('from server env');
+      if (usingBuiltIn) {
+        const upCount = Number(gw.activeUpstreams) || 0;
+        parts.push(upCount > 0 ? upCount + ' upstream key(s)' : 'Add an upstream key below');
+      } else {
+        if (p.apiKeyPreview) parts.push('Key ' + p.apiKeyPreview);
+        else parts.push('No API key');
+        if (Array.isArray(p.models) && p.models.length > 0) parts.push(p.models.length + ' model(s)');
+        if (p.source === 'env') parts.push('from server env');
+      }
       detailEl.textContent = parts.join(' · ') || 'Connected';
-      statusEl.textContent = 'Active';
-      statusEl.className = 'db-state is-ok';
+      if (usingBuiltIn && (Number(gw.activeUpstreams) || 0) === 0) {
+        statusEl.textContent = 'Needs Upstream Key';
+        statusEl.className = 'db-state is-warn';
+      } else {
+        statusEl.textContent = 'Active';
+        statusEl.className = 'db-state is-ok';
+      }
       if (openBtn) openBtn.textContent = 'Edit Provider';
       if (quickTestBtn) quickTestBtn.hidden = false;
     } else {
@@ -3742,7 +3755,17 @@
     }
   }
 
-  const DEFAULT_RENDER_FREELLMAPI_URL = 'https://darkred-mediafire-gic8.onrender.com';
+  const DEFAULT_LOCAL_FREELLMAPI_URL = 'http://localhost:3001';
+  let aiGatewayState = { gateway: null, upstreams: [] };
+  const GW_DEFAULT_MODELS = {
+    gemini: 'gemini-helium',
+    groq: 'llama-3.3-70b-versatile',
+    openrouter: 'meta-llama/llama-3.3-70b-instruct:free',
+    mistral: 'mistral-small-latest',
+    openai: 'gpt-4o-mini',
+    anthropic: 'claude-sonnet-4-5',
+    'custom-openai': 'auto',
+  };
 
   function syncAiProtocolHint() {
     const protoEl = document.getElementById('ai-prov-protocol');
@@ -3751,7 +3774,22 @@
     const isAnthropic = protoEl && protoEl.value === 'anthropic';
     hint.textContent = (isAnthropic
       ? 'Calls <base URL>/v1/messages'
-      : 'Calls <base URL>/v1/chat/completions') + ' — Render URL: ' + DEFAULT_RENDER_FREELLMAPI_URL;
+      : 'Calls <base URL>/v1/chat/completions') + ' — Built-in URL: ' + DEFAULT_LOCAL_FREELLMAPI_URL;
+  }
+
+  function isSelfStoreClientUrl(rawUrl) {
+    const trimmed = String(rawUrl || '').trim();
+    if (!trimmed) return false;
+    try {
+      const parsed = new URL(trimmed);
+      const host = String(parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+      const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+      const currentHost = String(window.location.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+      const currentPort = window.location.port || (window.location.protocol === 'https:' ? '443' : '80');
+      return Boolean(currentHost && host === currentHost && port === currentPort);
+    } catch {
+      return false;
+    }
   }
 
   function validateClientProviderUrl(rawUrl, fieldLabel) {
@@ -3771,10 +3809,10 @@
     const currentHost = String(window.location.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
     const currentPort = window.location.port || (window.location.protocol === 'https:' ? '443' : '80');
     if (currentHost && host === currentHost && port === currentPort) {
-      return 'Do not enter this Store website URL (' + host + ':' + port + ') as the ' + fieldLabel + '. Enter your FreeLLMAPI gateway domain.';
+      return 'Do not enter this Store website URL (' + host + ':' + port + ') as the ' + fieldLabel + '. Click "Use localhost:3001" for the built-in FreeLLMAPI server.';
     }
     if ((host === 'localhost' || host === '127.0.0.1') && (port === '80' || port === '443')) {
-      return 'Include the FreeLLMAPI port on localhost or use your public gateway domain.';
+      return 'Include the FreeLLMAPI port (for example http://localhost:3001) or use an external gateway domain.';
     }
     if (
       host === '0.0.0.0' ||
@@ -3904,10 +3942,14 @@
     if (!modal) return;
     document.getElementById('ai-provider-modal-title').textContent = p.configured && p.source === 'admin'
       ? 'Edit ' + (p.name || 'Provider')
-      : 'Add provider';
+      : 'Gateway Settings';
     document.getElementById('ai-prov-name').value = p.name || 'Freellmapi';
-    document.getElementById('ai-prov-base-url').value = p.baseUrl || DEFAULT_RENDER_FREELLMAPI_URL;
-    document.getElementById('ai-prov-models-url').value = p.modelsUrl || p.resolvedModelsUrl || (DEFAULT_RENDER_FREELLMAPI_URL + '/v1/models');
+    const rawBase = String(p.baseUrl || '').trim();
+    const safeBase = !rawBase || isSelfStoreClientUrl(rawBase) ? DEFAULT_LOCAL_FREELLMAPI_URL : rawBase;
+    const rawModels = String(p.modelsUrl || p.resolvedModelsUrl || '').trim();
+    const safeModels = !rawModels || isSelfStoreClientUrl(rawModels) ? (safeBase + '/v1/models') : rawModels;
+    document.getElementById('ai-prov-base-url').value = safeBase;
+    document.getElementById('ai-prov-models-url').value = safeModels;
     document.getElementById('ai-prov-protocol').value = p.protocol === 'anthropic' ? 'anthropic' : 'openai';
     const keyInput = document.getElementById('ai-prov-api-key');
     keyInput.value = '';
@@ -4265,10 +4307,10 @@
     aiRenderPresetBtn.addEventListener('click', () => {
       const baseInp = document.getElementById('ai-prov-base-url');
       const modelsInp = document.getElementById('ai-prov-models-url');
-      if (baseInp) baseInp.value = DEFAULT_RENDER_FREELLMAPI_URL;
-      if (modelsInp) modelsInp.value = DEFAULT_RENDER_FREELLMAPI_URL + '/v1/models';
+      if (baseInp) baseInp.value = DEFAULT_LOCAL_FREELLMAPI_URL;
+      if (modelsInp) modelsInp.value = DEFAULT_LOCAL_FREELLMAPI_URL + '/v1/models';
       setBanner('ai-prov-banner', '', '');
-      showToast('Filled Render FreeLLMAPI URL.', 'ok');
+      showToast('Filled built-in http://localhost:3001 URL.', 'ok');
     });
   }
   const aiForm = document.getElementById('ai-prov-form');
@@ -4433,6 +4475,304 @@
       void saveAiSystemInstructions('');
     });
   }
+
+  // Built-in FreeLLMAPI (http://localhost:3001) Upstream Pool Manager
+  function syncGatewayTypeFields() {
+    const typeEl = document.getElementById('ai-gw-type');
+    const modelEl = document.getElementById('ai-gw-model');
+    const customWrap = document.getElementById('ai-gw-custom-url-wrap');
+    if (!typeEl) return;
+    const t = typeEl.value || 'gemini';
+    if (modelEl) {
+      modelEl.value = GW_DEFAULT_MODELS[t] || 'auto';
+      modelEl.placeholder = GW_DEFAULT_MODELS[t] || 'auto';
+    }
+    if (customWrap) {
+      customWrap.hidden = t !== 'custom-openai';
+    }
+  }
+
+  function renderGatewayUpstreams() {
+    const badgeEl = document.getElementById('ai-gw-status-badge');
+    const listEl = document.getElementById('ai-gw-upstreams-list');
+    const gw = aiGatewayState.gateway || {};
+    const list = Array.isArray(aiGatewayState.upstreams) ? aiGatewayState.upstreams : [];
+
+    if (badgeEl) {
+      if (!gw.running) {
+        badgeEl.textContent = gw.bindError ? 'Port Error (' + gw.bindError + ')' : 'Offline';
+        badgeEl.className = 'db-state is-warn';
+      } else if ((Number(gw.activeUpstreams) || 0) === 0) {
+        badgeEl.textContent = 'Running · Add Key Below';
+        badgeEl.className = 'db-state is-warn';
+      } else {
+        badgeEl.textContent = 'Running · ' + gw.activeUpstreams + ' Active Key(s)';
+        badgeEl.className = 'db-state is-ok';
+      }
+    }
+
+    if (!listEl) return;
+    listEl.replaceChildren();
+
+    if (list.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'photo-hint';
+      empty.textContent = 'No upstream API keys yet. Add Google Gemini, Groq, OpenRouter, or another key below (or set GEMINI_API_KEY / GROQ_API_KEY in Render Environment Variables).';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    for (const u of list) {
+      const row = document.createElement('div');
+      row.className = 'ai-gw-row' + (u.enabled === false ? ' is-disabled' : '');
+
+      const info = document.createElement('div');
+      info.className = 'ai-gw-row-info';
+
+      const nameEl = document.createElement('div');
+      nameEl.className = 'ai-gw-row-name';
+      nameEl.textContent = (u.label || u.type) + ' · ' + (u.defaultModel || 'auto');
+
+      const metaParts = [];
+      if (u.keyPreview) metaParts.push('Key ' + u.keyPreview);
+      metaParts.push(u.source === 'env' ? 'Render Env (' + (u.envVar || 'ENV') + ')' : 'Saved in Admin');
+      if (u.baseUrl) metaParts.push(u.baseUrl);
+      if (u.coolingDown) metaParts.push('Cooldown ' + u.cooldownRemainingSec + 's');
+      else metaParts.push(u.enabled === false ? 'Paused' : 'Ready');
+
+      const metaEl = document.createElement('div');
+      metaEl.className = 'ai-gw-row-meta mono tabular';
+      metaEl.textContent = metaParts.join(' · ');
+
+      info.appendChild(nameEl);
+      info.appendChild(metaEl);
+
+      const actions = document.createElement('div');
+      actions.className = 'ai-gw-row-actions';
+
+      const testBtn = document.createElement('button');
+      testBtn.type = 'button';
+      testBtn.className = 'btn btn-secondary';
+      testBtn.style.minHeight = '32px';
+      testBtn.style.padding = '4px 10px';
+      testBtn.style.fontSize = '12px';
+      testBtn.textContent = 'Test';
+      testBtn.addEventListener('click', () => void testGatewayUpstream(u.id, testBtn));
+      actions.appendChild(testBtn);
+
+      if (u.source !== 'env') {
+        const toggleBtn = document.createElement('button');
+        toggleBtn.type = 'button';
+        toggleBtn.className = 'btn btn-ghost';
+        toggleBtn.style.minHeight = '32px';
+        toggleBtn.style.padding = '4px 10px';
+        toggleBtn.style.fontSize = '12px';
+        toggleBtn.textContent = u.enabled === false ? 'Enable' : 'Pause';
+        toggleBtn.addEventListener('click', () => void toggleGatewayUpstream(u.id, u.enabled === false, toggleBtn));
+        actions.appendChild(toggleBtn);
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn btn-danger';
+        delBtn.style.minHeight = '32px';
+        delBtn.style.padding = '4px 10px';
+        delBtn.style.fontSize = '12px';
+        delBtn.textContent = 'Remove';
+        delBtn.addEventListener('click', () => void deleteGatewayUpstream(u.id, delBtn));
+        actions.appendChild(delBtn);
+      }
+
+      row.appendChild(info);
+      row.appendChild(actions);
+      listEl.appendChild(row);
+    }
+  }
+
+  async function loadGatewayUpstreams() {
+    if (!isAdminUnlocked && !adminToken) return;
+    try {
+      const res = await fetch('/api/admin/freellmapi/upstreams', {
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      });
+      if (res.status === 401) return;
+      const data = await res.json().catch(() => null);
+      if (res.ok && data && data.ok) {
+        aiGatewayState = {
+          gateway: data.gateway || null,
+          upstreams: Array.isArray(data.upstreams) ? data.upstreams : [],
+        };
+        if (aiGatewayState.gateway) {
+          aiProviderState.builtInGateway = aiGatewayState.gateway;
+        }
+        renderGatewayUpstreams();
+        renderAiProviderSummary();
+      }
+    } catch {
+      // Keep current state silently on transient error
+    }
+  }
+
+  async function addGatewayUpstreamSubmit(e) {
+    e.preventDefault();
+    const typeEl = document.getElementById('ai-gw-type');
+    const keyEl = document.getElementById('ai-gw-api-key');
+    const modelEl = document.getElementById('ai-gw-model');
+    const customUrlEl = document.getElementById('ai-gw-custom-url');
+    const addBtn = document.getElementById('ai-gw-add-btn');
+
+    const type = typeEl ? typeEl.value : 'gemini';
+    const apiKey = keyEl ? keyEl.value.trim() : '';
+    const defaultModel = modelEl ? modelEl.value.trim() : '';
+    const baseUrl = customUrlEl ? customUrlEl.value.trim() : '';
+
+    if (!apiKey) {
+      setBanner('ai-gw-banner', 'Enter the upstream provider API key first.', 'err');
+      return;
+    }
+    if (type === 'custom-openai' && !baseUrl) {
+      setBanner('ai-gw-banner', 'Enter a valid HTTPS Custom OpenAI endpoint URL.', 'err');
+      return;
+    }
+
+    setBanner('ai-gw-banner', '', '');
+    if (addBtn) addBtn.disabled = true;
+    try {
+      const res = await fetch('/api/admin/freellmapi/upstreams', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ type, apiKey, defaultModel, baseUrl }),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const parsed = await readApiJsonOrError(res, 'Could not add upstream key.');
+      const data = parsed.data;
+      if (!res.ok || !data || !data.ok) {
+        setBanner('ai-gw-banner', parsed.error || 'Could not add upstream key.', 'err');
+        return;
+      }
+      if (keyEl) keyEl.value = '';
+      if (customUrlEl) customUrlEl.value = '';
+      aiGatewayState = {
+        gateway: data.gateway || aiGatewayState.gateway,
+        upstreams: Array.isArray(data.upstreams) ? data.upstreams : [],
+      };
+      if (aiGatewayState.gateway) aiProviderState.builtInGateway = aiGatewayState.gateway;
+      renderGatewayUpstreams();
+      renderAiProviderSummary();
+      showToast('Upstream key saved to built-in FreeLLMAPI!', 'ok');
+    } catch {
+      setBanner('ai-gw-banner', 'Network error saving upstream key.', 'err');
+    } finally {
+      if (addBtn) addBtn.disabled = false;
+    }
+  }
+
+  async function toggleGatewayUpstream(id, enabled, btn) {
+    if (btn) btn.disabled = true;
+    setBanner('ai-gw-banner', '', '');
+    try {
+      const res = await fetch('/api/admin/freellmapi/upstreams/' + encodeURIComponent(id), {
+        method: 'PATCH',
+        credentials: 'same-origin',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ enabled }),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const parsed = await readApiJsonOrError(res, 'Could not update upstream key.');
+      const data = parsed.data;
+      if (!res.ok || !data || !data.ok) {
+        setBanner('ai-gw-banner', parsed.error || 'Could not update upstream key.', 'err');
+        return;
+      }
+      aiGatewayState = {
+        gateway: data.gateway || aiGatewayState.gateway,
+        upstreams: Array.isArray(data.upstreams) ? data.upstreams : [],
+      };
+      if (aiGatewayState.gateway) aiProviderState.builtInGateway = aiGatewayState.gateway;
+      renderGatewayUpstreams();
+      renderAiProviderSummary();
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function deleteGatewayUpstream(id, btn) {
+    if (btn) btn.disabled = true;
+    setBanner('ai-gw-banner', '', '');
+    try {
+      const res = await fetch('/api/admin/freellmapi/upstreams/' + encodeURIComponent(id), {
+        method: 'DELETE',
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const parsed = await readApiJsonOrError(res, 'Could not remove upstream key.');
+      const data = parsed.data;
+      if (!res.ok || !data || !data.ok) {
+        setBanner('ai-gw-banner', parsed.error || 'Could not remove upstream key.', 'err');
+        return;
+      }
+      aiGatewayState = {
+        gateway: data.gateway || aiGatewayState.gateway,
+        upstreams: Array.isArray(data.upstreams) ? data.upstreams : [],
+      };
+      if (aiGatewayState.gateway) aiProviderState.builtInGateway = aiGatewayState.gateway;
+      renderGatewayUpstreams();
+      renderAiProviderSummary();
+      showToast('Upstream key removed.', 'ok');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function testGatewayUpstream(id, btn) {
+    if (btn) btn.disabled = true;
+    setBanner('ai-gw-banner', '', '');
+    try {
+      const res = await fetch('/api/admin/freellmapi/upstreams/' + encodeURIComponent(id) + '/test', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const parsed = await readApiJsonOrError(res, 'Upstream test failed.');
+      const data = parsed.data;
+      if (!res.ok || !data || !data.ok) {
+        const msg = parsed.error || 'Upstream test failed.';
+        setBanner('ai-gw-banner', msg, 'err');
+        showToast(msg, 'err');
+        return;
+      }
+      const okMsg = 'Upstream OK (' + data.latencyMs + ' ms) · ' + (data.model || '') + ': ' + (data.reply || 'OK');
+      setBanner('ai-gw-banner', okMsg, 'ok');
+      showToast('Upstream key verified (' + data.latencyMs + ' ms)!', 'ok');
+    } catch {
+      setBanner('ai-gw-banner', 'Network error testing upstream key.', 'err');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  const gwTypeEl = document.getElementById('ai-gw-type');
+  if (gwTypeEl) {
+    gwTypeEl.addEventListener('change', syncGatewayTypeFields);
+    syncGatewayTypeFields();
+  }
+  const gwAddForm = document.getElementById('ai-gw-add-form');
+  if (gwAddForm) gwAddForm.addEventListener('submit', addGatewayUpstreamSubmit);
 
   bootstrapAuth();
 })();

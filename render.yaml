@@ -29,10 +29,12 @@ services:
         sync: false
       - key: CLOUDFLARE_DOWNLOAD_WORKER_URL
         sync: false
+      - key: FREELLMAPI_LOCAL_PORT
+        value: "3001"
       - key: FREELLMAPI_BASE_URL
-        value: "https://darkred-mediafire-gic8.onrender.com"
+        value: "http://localhost:3001"
       - key: FREELLMAPI_MODELS_URL
-        value: "https://darkred-mediafire-gic8.onrender.com/v1/models"
+        value: "http://localhost:3001/v1/models"
       - key: FREELLMAPI_API_KEY
         sync: false
       - key: FREELLMAPI_MODEL
@@ -41,4 +43,15 @@ services:
         value: "openai"
       - key: FREELLMAPI_AUTH_HEADER
         value: "bearer"
-
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: MISTRAL_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false

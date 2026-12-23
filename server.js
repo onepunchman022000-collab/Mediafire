@@ -9,6 +9,11 @@ import dns from 'dns';
 import net from 'net';
 import { fileURLToPath } from 'url';
 import { MongoClient } from 'mongodb';
+import {
+  GATEWAY_PROVIDERS,
+  createBuiltInFreeLlmApiGateway,
+  normalizeGatewayUpstreamEntry,
+} from './freellmapi-gateway.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -39,6 +44,11 @@ let DARKRED_HOSTED_URL = (process.env.DARKRED_HOSTED_URL || '').trim().replace(/
 let DARKRED_DB_URL = (process.env.DARKRED_DB_URL || '').trim();
 const MONGODB_URI = (process.env.MONGODB_URI || process.env.MONGO_URL || '').trim();
 const MONGODB_DB_NAME_ENV = (process.env.MONGODB_DB_NAME || process.env.MONGO_DB_NAME || '').trim();
+const FREELLMAPI_LOCAL_ENABLED = String(process.env.FREELLMAPI_LOCAL_ENABLED || 'true').trim().toLowerCase() !== 'false';
+const rawLocalGwPort = Number(process.env.FREELLMAPI_LOCAL_PORT) || 3001;
+const FREELLMAPI_LOCAL_PORT = rawLocalGwPort === PORT ? PORT + 1 : rawLocalGwPort;
+const FREELLMAPI_LOCAL_URL = `http://localhost:${FREELLMAPI_LOCAL_PORT}`;
+const FREELLMAPI_LOCAL_MODELS_URL = `${FREELLMAPI_LOCAL_URL}/v1/models`;
 const FREELLMAPI_BASE_URL = (process.env.FREELLMAPI_BASE_URL || '').trim();
 const FREELLMAPI_MODELS_URL = (process.env.FREELLMAPI_MODELS_URL || '').trim();
 const FREELLMAPI_API_KEY = (process.env.FREELLMAPI_API_KEY || '').trim();
@@ -432,7 +442,35 @@ let claimedAdminState = null;
 let adminSessionsState = [];
 let googleDriveConfigState = null;
 let aiProviderConfigState = null;
+let localGatewayUpstreamsState = [];
 let activeStorageProvider = 'GOOGLE_DRIVE';
+
+function sanitizeLocalGatewayUpstreamsList(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seenIds = new Set();
+  for (const item of list) {
+    const clean = normalizeGatewayUpstreamEntry(item);
+    if (!clean || seenIds.has(clean.id)) continue;
+    seenIds.add(clean.id);
+    out.push(clean);
+    if (out.length >= 40) break;
+  }
+  return out;
+}
+
+const localFreeLlmApiGateway = createBuiltInFreeLlmApiGateway({
+  port: FREELLMAPI_LOCAL_PORT,
+  getAdminUpstreams: () => localGatewayUpstreamsState,
+  getAcceptedTokens: () => {
+    const tokens = [];
+    if (FREELLMAPI_API_KEY) tokens.push(FREELLMAPI_API_KEY);
+    if (aiProviderConfigState && typeof aiProviderConfigState.apiKey === 'string' && aiProviderConfigState.apiKey.trim()) {
+      tokens.push(aiProviderConfigState.apiKey.trim());
+    }
+    return tokens;
+  },
+});
 
 const googleDriveUploadSessions = new Map();
 
@@ -541,6 +579,9 @@ function ensureLocalBackupLoaded() {
     }
     if (!aiProviderConfigState && authDoc.aiProviderConfig && typeof authDoc.aiProviderConfig === 'object') {
       aiProviderConfigState = authDoc.aiProviderConfig;
+    }
+    if (localGatewayUpstreamsState.length === 0 && Array.isArray(authDoc.localGatewayUpstreams)) {
+      localGatewayUpstreamsState = sanitizeLocalGatewayUpstreamsList(authDoc.localGatewayUpstreams);
     }
   }
 }
@@ -871,6 +912,9 @@ async function hydrateCloudState(force = false) {
         if (authDoc.aiProviderConfig && typeof authDoc.aiProviderConfig === 'object') {
           aiProviderConfigState = authDoc.aiProviderConfig;
         }
+        if (Array.isArray(authDoc.localGatewayUpstreams)) {
+          localGatewayUpstreamsState = sanitizeLocalGatewayUpstreamsList(authDoc.localGatewayUpstreams);
+        }
       } else {
         authNeedsSeed = true;
       }
@@ -939,6 +983,7 @@ function buildCloudAuthSnapshot() {
     sessions: adminSessionsState.slice(-50),
     googleDriveConfig: googleDriveConfigState,
     aiProviderConfig: aiProviderConfigState,
+    localGatewayUpstreams: localGatewayUpstreamsState,
     activeStorageProvider: 'GOOGLE_DRIVE',
     updatedAt: new Date().toISOString(),
   };
@@ -2794,6 +2839,31 @@ function getRequestHostPorts(req) {
   return hostPorts;
 }
 
+function isSelfStoreUrl(rawUrl, req = null) {
+  const input = String(rawUrl || '').trim();
+  if (!input) return false;
+  try {
+    const parsed = new URL(input);
+    const host = String(parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    const port = effectivePortForUrl(parsed);
+    return getRequestHostPorts(req).has(`${host}:${port}`);
+  } catch {
+    return false;
+  }
+}
+
+function isBuiltInLocalGatewayUrl(rawUrl) {
+  const input = String(rawUrl || '').trim();
+  if (!input) return false;
+  try {
+    const parsed = new URL(input);
+    const port = effectivePortForUrl(parsed);
+    return isLoopbackLocalhost(parsed.hostname) && port === String(FREELLMAPI_LOCAL_PORT);
+  } catch {
+    return false;
+  }
+}
+
 function checkProviderUrlSafety(rawUrl, req, fieldLabel = 'Base URL') {
   const input = String(rawUrl || '').trim();
   if (!input) {
@@ -2820,7 +2890,7 @@ function checkProviderUrlSafety(rawUrl, req, fieldLabel = 'Base URL') {
   if (selfHostPorts.has(`${host}:${port}`)) {
     return {
       ok: false,
-      error: `Do not enter this Store server URL (${host}:${port}) as the ${fieldLabel}. Enter your FreeLLMAPI Render URL instead (for example https://darkred-mediafire-gic8.onrender.com).`,
+      error: `Do not enter this Store website URL (${host}:${port}) as the ${fieldLabel}. Use built-in ${FREELLMAPI_LOCAL_URL} instead, or enter an external FreeLLMAPI gateway URL.`,
     };
   }
   if (isPrivateOrLocalHostname(host)) {
@@ -2832,7 +2902,7 @@ function checkProviderUrlSafety(rawUrl, req, fieldLabel = 'Base URL') {
   if (isLoopbackLocalhost(host) && (port === '80' || port === '443')) {
     return {
       ok: false,
-      error: `Specify the FreeLLMAPI port on localhost or use your public gateway domain.`,
+      error: `Specify the FreeLLMAPI port (for example ${FREELLMAPI_LOCAL_URL}) or use your external gateway domain.`,
     };
   }
   return { ok: true, parsed };
@@ -2974,13 +3044,19 @@ function maskApiKeyPreview(apiKey) {
   return '••••' + raw.slice(-4);
 }
 
-function getEffectiveAiProviderConfig() {
+function getEffectiveAiProviderConfig(req = null) {
   const saved = aiProviderConfigState && typeof aiProviderConfigState === 'object' ? aiProviderConfigState : null;
   const customInstructions = sanitizeUnlimitedText(
     (saved && typeof saved.systemInstructions === 'string' ? saved.systemInstructions : '') || FREELLMAPI_SYSTEM_INSTRUCTIONS || ''
   );
   if (saved && saved.baseUrl) {
-    const baseUrl = String(saved.baseUrl || '').trim();
+    const rawSavedBase = String(saved.baseUrl || '').trim();
+    const recoveredSelf = FREELLMAPI_LOCAL_ENABLED && isSelfStoreUrl(rawSavedBase, req);
+    const baseUrl = recoveredSelf ? FREELLMAPI_LOCAL_URL : rawSavedBase;
+    const rawSavedModels = String(saved.modelsUrl || '').trim();
+    const modelsUrl = recoveredSelf || (rawSavedModels && FREELLMAPI_LOCAL_ENABLED && isSelfStoreUrl(rawSavedModels, req))
+      ? FREELLMAPI_LOCAL_MODELS_URL
+      : rawSavedModels || (isBuiltInLocalGatewayUrl(baseUrl) ? FREELLMAPI_LOCAL_MODELS_URL : '');
     const apiKey = String(saved.apiKey || '').trim() || FREELLMAPI_API_KEY;
     const protocol = normalizeProviderProtocol(saved.protocol, baseUrl);
     const authHeader = normalizeProviderAuthHeader(saved.authHeader);
@@ -2988,10 +3064,10 @@ function getEffectiveAiProviderConfig() {
     const models = sanitizeProviderModels(saved.models);
     const activeModel = sanitizeChatText(saved.activeModel || (models[0] ? models[0].id : '') || FREELLMAPI_MODEL || 'auto', 140) || 'auto';
     return {
-      source: 'admin',
+      source: recoveredSelf ? 'builtin' : 'admin',
       name: sanitizeChatText(saved.name || 'Freellmapi', 80) || 'Freellmapi',
       baseUrl,
-      modelsUrl: String(saved.modelsUrl || '').trim() || FREELLMAPI_MODELS_URL,
+      modelsUrl,
       authHeader,
       protocol,
       apiKey,
@@ -3000,26 +3076,36 @@ function getEffectiveAiProviderConfig() {
       systemInstructions: customInstructions,
       chatUrl,
       configured: Boolean(chatUrl),
+      recoveredFromSelfUrl: recoveredSelf,
       updatedAt: String(saved.updatedAt || ''),
     };
   }
-  const envProtocol = normalizeProviderProtocol(FREELLMAPI_PROTOCOL_RAW, FREELLMAPI_BASE_URL);
+
+  const envPointsToSelf = isSelfStoreUrl(FREELLMAPI_BASE_URL, req);
+  const envBase = !envPointsToSelf && FREELLMAPI_BASE_URL
+    ? FREELLMAPI_BASE_URL
+    : (FREELLMAPI_LOCAL_ENABLED ? FREELLMAPI_LOCAL_URL : '');
+  const envModelsRaw = !envPointsToSelf && !isSelfStoreUrl(FREELLMAPI_MODELS_URL, req) ? FREELLMAPI_MODELS_URL : '';
+  const envProtocol = normalizeProviderProtocol(FREELLMAPI_PROTOCOL_RAW, envBase);
   const envAuthHeader = normalizeProviderAuthHeader(FREELLMAPI_AUTH_HEADER_RAW);
-  const envChatUrl = resolveFreeLlmApiChatUrl(FREELLMAPI_BASE_URL, envProtocol);
-  const envModelsUrl = FREELLMAPI_MODELS_URL || resolveProviderModelsUrl(FREELLMAPI_BASE_URL, '');
+  const envChatUrl = resolveFreeLlmApiChatUrl(envBase, envProtocol);
+  const envModelsUrl = envModelsRaw || resolveProviderModelsUrl(envBase, '');
+  const usingBuiltIn = isBuiltInLocalGatewayUrl(envBase);
+  const defaultModelId = FREELLMAPI_MODEL || 'auto';
   return {
-    source: envChatUrl ? 'env' : 'none',
-    name: envChatUrl ? 'Freellmapi (Env)' : '',
-    baseUrl: FREELLMAPI_BASE_URL,
+    source: usingBuiltIn ? 'builtin' : (envChatUrl ? 'env' : 'none'),
+    name: usingBuiltIn ? 'Freellmapi (Built-in)' : (envChatUrl ? 'Freellmapi (Env)' : ''),
+    baseUrl: envBase,
     modelsUrl: envModelsUrl,
     authHeader: envAuthHeader,
     protocol: envProtocol,
     apiKey: FREELLMAPI_API_KEY,
-    activeModel: FREELLMAPI_MODEL || 'auto',
-    models: FREELLMAPI_MODEL ? [{ id: FREELLMAPI_MODEL, name: FREELLMAPI_MODEL, ownedBy: '', contextWindow: 0 }] : [],
+    activeModel: defaultModelId,
+    models: envChatUrl ? [{ id: defaultModelId, name: defaultModelId === 'auto' ? 'auto (Built-In FreeLLMAPI Smart Router)' : defaultModelId, ownedBy: usingBuiltIn ? 'freellmapi-local' : '', contextWindow: 128000 }] : [],
     systemInstructions: customInstructions,
     chatUrl: envChatUrl,
     configured: Boolean(envChatUrl),
+    recoveredFromSelfUrl: envPointsToSelf,
     updatedAt: '',
   };
 }
@@ -3040,6 +3126,8 @@ function maskAiProviderConfig(cfg) {
     systemInstructions: typeof cfg.systemInstructions === 'string' ? cfg.systemInstructions : '',
     hasApiKey: Boolean(cfg.apiKey),
     apiKeyPreview: maskApiKeyPreview(cfg.apiKey),
+    recoveredFromSelfUrl: Boolean(cfg.recoveredFromSelfUrl),
+    builtInGateway: localFreeLlmApiGateway.getStatus(),
     updatedAt: cfg.updatedAt || '',
   };
 }
@@ -3167,10 +3255,10 @@ function describeUpstreamFetchError(err, fallbackMsg, targetUrl = '') {
       isLocalTarget = isLoopbackLocalhost(u.hostname);
     } catch {}
     if (isLocalTarget && (process.env.RENDER || process.env.RENDER_EXTERNAL_HOSTNAME)) {
-      return `Connection refused at ${originLabel || 'localhost'} on Render. Use your Render FreeLLMAPI URL (https://darkred-mediafire-gic8.onrender.com) in Admin Panel instead of localhost.`;
+      return `Built-in FreeLLMAPI at ${originLabel || FREELLMAPI_LOCAL_URL} did not answer. Check that FREELLMAPI_LOCAL_PORT=${FREELLMAPI_LOCAL_PORT} started cleanly in Render logs.`;
     }
     if (isLocalTarget) {
-      return `Connection refused at ${originLabel || 'localhost'}. Make sure FreeLLMAPI is running on that port, or use https://darkred-mediafire-gic8.onrender.com.`;
+      return `Connection refused at ${originLabel || FREELLMAPI_LOCAL_URL}. Make sure the built-in gateway or local FreeLLMAPI is running on that port.`;
     }
     return 'Connection refused by the AI gateway. Make sure FreeLLMAPI is running.';
   }
@@ -3360,14 +3448,17 @@ function buildStoreAssistantSystemPrompt(mods, contextModId, customInstructions 
   ].filter(Boolean).join('\n\n');
 }
 
-app.get('/api/chat/status', async (_req, res) => {
+app.get('/api/chat/status', async (req, res) => {
   try {
     await hydrateCloudState(false);
-    const cfg = getEffectiveAiProviderConfig();
+    const cfg = getEffectiveAiProviderConfig(req);
+    const gwStatus = localFreeLlmApiGateway.getStatus();
     return res.json({
       ok: true,
       configured: Boolean(cfg.configured && cfg.chatUrl),
       activeModel: cfg.configured && cfg.chatUrl ? (cfg.activeModel || 'auto') : '',
+      builtInGatewayRunning: gwStatus.running,
+      activeUpstreams: gwStatus.activeUpstreams,
       storeName: SITE_NAME,
       maxInputChars: MAX_CHAT_MESSAGE_CHARS,
       maxHistoryMessages: MAX_CHAT_HISTORY_MESSAGES,
@@ -3395,7 +3486,7 @@ app.post('/api/chat', async (req, res) => {
     }
 
     await hydrateCloudState(false);
-    const cfg = getEffectiveAiProviderConfig();
+    const cfg = getEffectiveAiProviderConfig(req);
     if (!cfg.configured || !cfg.chatUrl) {
       return res.status(503).json({
         ok: false,
@@ -3442,9 +3533,9 @@ app.post('/api/chat', async (req, res) => {
     });
 
     if (!result.ok) {
-      return res.status(502).json({
+      return res.status(result.status === 503 ? 503 : 502).json({
         ok: false,
-        code: 'GATEWAY_ERROR',
+        code: result.status === 503 ? 'NO_UPSTREAM_KEYS' : 'GATEWAY_ERROR',
         error: result.error || 'Provider gateway returned an error.',
       });
     }
@@ -3461,18 +3552,18 @@ app.post('/api/chat', async (req, res) => {
       error: describeUpstreamFetchError(
         err,
         'Unable to reach the AI provider gateway right now.',
-        getEffectiveAiProviderConfig().chatUrl
+        getEffectiveAiProviderConfig(req).chatUrl
       ),
     });
   }
 });
 
 // Admin AI Provider Management Routes (keys stored strictly server-side in vault_store_auth)
-app.get('/api/admin/ai-provider', requireAdmin, async (_req, res) => {
+app.get('/api/admin/ai-provider', requireAdmin, async (req, res) => {
   await hydrateCloudState(false);
   return res.json({
     ok: true,
-    provider: maskAiProviderConfig(getEffectiveAiProviderConfig()),
+    provider: maskAiProviderConfig(getEffectiveAiProviderConfig(req)),
   });
 });
 
@@ -3525,7 +3616,7 @@ app.put('/api/admin/ai-provider', requireAdmin, async (req, res) => {
     await persistCloudAuthNow();
     return res.json({
       ok: true,
-      provider: maskAiProviderConfig(getEffectiveAiProviderConfig()),
+      provider: maskAiProviderConfig(getEffectiveAiProviderConfig(req)),
     });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to save AI provider settings.' });
@@ -3546,14 +3637,14 @@ app.put('/api/admin/ai-provider/instructions', requireAdmin, async (req, res) =>
     await persistCloudAuthNow();
     return res.json({
       ok: true,
-      provider: maskAiProviderConfig(getEffectiveAiProviderConfig()),
+      provider: maskAiProviderConfig(getEffectiveAiProviderConfig(req)),
     });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to save system instructions.' });
   }
 });
 
-app.delete('/api/admin/ai-provider', requireAdmin, async (_req, res) => {
+app.delete('/api/admin/ai-provider', requireAdmin, async (req, res) => {
   await hydrateCloudState(false);
   const keptInstructions =
     aiProviderConfigState && typeof aiProviderConfigState.systemInstructions === 'string'
@@ -3563,7 +3654,7 @@ app.delete('/api/admin/ai-provider', requireAdmin, async (_req, res) => {
   await persistCloudAuthNow();
   return res.json({
     ok: true,
-    provider: maskAiProviderConfig(getEffectiveAiProviderConfig()),
+    provider: maskAiProviderConfig(getEffectiveAiProviderConfig(req)),
   });
 });
 
@@ -3571,7 +3662,7 @@ app.post('/api/admin/ai-provider/models', requireAdmin, async (req, res) => {
   try {
     await hydrateCloudState(false);
     const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const existing = getEffectiveAiProviderConfig();
+    const existing = getEffectiveAiProviderConfig(req);
     const baseUrl = String(body.baseUrl || existing.baseUrl || '').trim();
     const modelsUrlRaw = String(body.modelsUrl || existing.modelsUrl || '').trim();
     if (modelsUrlRaw) {
@@ -3643,8 +3734,8 @@ app.post('/api/admin/ai-provider/models', requireAdmin, async (req, res) => {
         err,
         'Unable to reach the Models URL from the server.',
         resolveProviderModelsUrl(
-          String((req.body && req.body.baseUrl) || getEffectiveAiProviderConfig().baseUrl || ''),
-          String((req.body && req.body.modelsUrl) || getEffectiveAiProviderConfig().modelsUrl || '')
+          String((req.body && req.body.baseUrl) || getEffectiveAiProviderConfig(req).baseUrl || ''),
+          String((req.body && req.body.modelsUrl) || getEffectiveAiProviderConfig(req).modelsUrl || '')
         )
       ),
     });
@@ -3656,7 +3747,7 @@ app.post('/api/admin/ai-provider/test', requireAdmin, async (req, res) => {
   try {
     await hydrateCloudState(false);
     const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const existing = getEffectiveAiProviderConfig();
+    const existing = getEffectiveAiProviderConfig(req);
     const baseUrl = String(body.baseUrl || existing.baseUrl || '').trim();
     const baseSafety = checkProviderUrlSafety(baseUrl, req, 'Base URL');
     if (!baseSafety.ok) {
@@ -3703,6 +3794,153 @@ app.post('/api/admin/ai-provider/test', requireAdmin, async (req, res) => {
       ok: false,
       error: describeUpstreamFetchError(err, 'Unable to reach the provider gateway.', chatUrl),
     });
+  }
+});
+
+// Built-in FreeLLMAPI (http://localhost:3001) Multi-Provider Upstream Pool Management
+app.get('/api/admin/freellmapi/upstreams', requireAdmin, async (_req, res) => {
+  await hydrateCloudState(false);
+  return res.json({
+    ok: true,
+    gateway: localFreeLlmApiGateway.getStatus(),
+    providersMeta: GATEWAY_PROVIDERS,
+    upstreams: localFreeLlmApiGateway.getPublicPoolSnapshot(),
+  });
+});
+
+app.post('/api/admin/freellmapi/upstreams', requireAdmin, async (req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawType = String(body.type || '').trim().toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(GATEWAY_PROVIDERS, rawType)) {
+      return res.status(400).json({ ok: false, error: 'Unsupported upstream provider type.' });
+    }
+    const apiKey = String(body.apiKey || '').trim().slice(0, 512);
+    if (!apiKey) {
+      return res.status(400).json({ ok: false, error: 'Enter the upstream provider API key.' });
+    }
+    if (rawType === 'custom-openai') {
+      const normalizedCustom = normalizeGatewayUpstreamEntry({ ...body, type: rawType, apiKey });
+      if (!normalizedCustom) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Custom OpenAI endpoint must be a valid public https:// URL.',
+        });
+      }
+    }
+    const entry = normalizeGatewayUpstreamEntry({
+      type: rawType,
+      label: body.label,
+      baseUrl: body.baseUrl,
+      defaultModel: body.defaultModel,
+      apiKey,
+      enabled: true,
+    });
+    if (!entry) {
+      return res.status(400).json({ ok: false, error: 'Invalid upstream provider configuration.' });
+    }
+    if (localGatewayUpstreamsState.length >= 40) {
+      return res.status(400).json({ ok: false, error: 'Maximum of 40 upstream keys reached.' });
+    }
+    localGatewayUpstreamsState = [...localGatewayUpstreamsState, entry];
+    await persistCloudAuthNow();
+    return res.json({
+      ok: true,
+      gateway: localFreeLlmApiGateway.getStatus(),
+      upstreams: localFreeLlmApiGateway.getPublicPoolSnapshot(),
+    });
+  } catch {
+    return res.status(500).json({ ok: false, error: 'Failed to save upstream API key.' });
+  }
+});
+
+app.patch('/api/admin/freellmapi/upstreams/:id', requireAdmin, async (req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const id = String(req.params.id || '').trim();
+    if (id.startsWith('env_')) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Render Environment Variable keys are managed in Render Dashboard -> Environment.',
+      });
+    }
+    const idx = localGatewayUpstreamsState.findIndex((u) => u.id === id);
+    if (idx === -1) {
+      return res.status(404).json({ ok: false, error: 'Upstream entry not found.' });
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const cur = localGatewayUpstreamsState[idx];
+    const next = normalizeGatewayUpstreamEntry({
+      ...cur,
+      enabled: typeof body.enabled === 'boolean' ? body.enabled : cur.enabled,
+      defaultModel: typeof body.defaultModel === 'string' && body.defaultModel.trim() ? body.defaultModel : cur.defaultModel,
+      label: typeof body.label === 'string' && body.label.trim() ? body.label : cur.label,
+      updatedAt: new Date().toISOString(),
+    });
+    if (!next) {
+      return res.status(400).json({ ok: false, error: 'Invalid upstream update.' });
+    }
+    const updatedList = [...localGatewayUpstreamsState];
+    updatedList[idx] = next;
+    localGatewayUpstreamsState = updatedList;
+    await persistCloudAuthNow();
+    return res.json({
+      ok: true,
+      gateway: localFreeLlmApiGateway.getStatus(),
+      upstreams: localFreeLlmApiGateway.getPublicPoolSnapshot(),
+    });
+  } catch {
+    return res.status(500).json({ ok: false, error: 'Failed to update upstream provider.' });
+  }
+});
+
+app.delete('/api/admin/freellmapi/upstreams/:id', requireAdmin, async (req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const id = String(req.params.id || '').trim();
+    if (id.startsWith('env_')) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Render Environment Variable keys cannot be deleted here. Remove them in Render Dashboard.',
+      });
+    }
+    const beforeLen = localGatewayUpstreamsState.length;
+    localGatewayUpstreamsState = localGatewayUpstreamsState.filter((u) => u.id !== id);
+    if (localGatewayUpstreamsState.length === beforeLen) {
+      return res.status(404).json({ ok: false, error: 'Upstream entry not found.' });
+    }
+    await persistCloudAuthNow();
+    return res.json({
+      ok: true,
+      gateway: localFreeLlmApiGateway.getStatus(),
+      upstreams: localFreeLlmApiGateway.getPublicPoolSnapshot(),
+    });
+  } catch {
+    return res.status(500).json({ ok: false, error: 'Failed to delete upstream provider.' });
+  }
+});
+
+app.post('/api/admin/freellmapi/upstreams/:id/test', requireAdmin, async (req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const id = String(req.params.id || '').trim();
+    const result = await localFreeLlmApiGateway.testUpstreamById(id);
+    if (!result.ok) {
+      return res.status(result.status === 404 ? 404 : 502).json({
+        ok: false,
+        latencyMs: result.latencyMs || 0,
+        error: result.error || 'Upstream test failed.',
+      });
+    }
+    return res.json({
+      ok: true,
+      model: result.model || '',
+      latencyMs: result.latencyMs || 0,
+      reply: sanitizeChatText(result.text || 'OK', 120),
+    });
+  } catch {
+    return res.status(502).json({ ok: false, error: 'Unable to test upstream key.' });
   }
 });
 
@@ -4016,7 +4254,7 @@ app.get('/share/:id', async (req, res) => {
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+Khmer:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=20261230" />
+  <link rel="stylesheet" href="/styles.css?v=20261231" />
 </head>
 <body class="share-body" data-context-mod-id="${escapeHtml(mod.id)}" data-context-mod-title="${escapeHtml(mod.title)}">
   <main class="share-shell">
@@ -4065,7 +4303,7 @@ app.get('/share/:id', async (req, res) => {
     </article>
   </main>
   <script src="/share.js"></script>
-  <script src="/assistant.js?v=20261230"></script>
+  <script src="/assistant.js?v=20261231"></script>
 </body>
 </html>`);
   } catch {
@@ -5465,6 +5703,7 @@ function handleShutdown() {
   adminSseClients.clear();
   Promise.race([
     Promise.all([
+      localFreeLlmApiGateway.close().catch(() => {}),
       persistCloudStateNow().catch(() => false),
       persistCloudAuthNow().catch(() => false),
     ]).then(() => (mongoClient ? mongoClient.close().catch(() => {}) : undefined)),
@@ -5481,6 +5720,9 @@ void hydrateCloudState(false);
 
 const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`${SITE_NAME} running on http://0.0.0.0:${PORT}`);
+  if (FREELLMAPI_LOCAL_ENABLED) {
+    void localFreeLlmApiGateway.start();
+  }
 });
 server.timeout = 0;
 server.requestTimeout = 0;

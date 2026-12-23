@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=20261230" />
+  <link rel="stylesheet" href="/styles.css?v=20261231" />
 </head>
 <body>
   <header id="admin-topbar" class="topbar" hidden>
@@ -263,10 +263,55 @@
 
       <div class="ai-prov-summary">
         <div class="ai-prov-summary-meta">
-          <div id="ai-prov-summary-name" class="ai-prov-summary-name">No provider configured</div>
-          <div id="ai-prov-summary-detail" class="ai-prov-summary-detail mono">Click Add Provider to connect FreeLLMAPI with API key &amp; auto model, and enable Store chat.</div>
+          <div id="ai-prov-summary-name" class="ai-prov-summary-name">Built-in FreeLLMAPI · auto</div>
+          <div id="ai-prov-summary-detail" class="ai-prov-summary-detail mono">Default gateway http://localhost:3001 (no Termux needed). Add at least one upstream key below.</div>
         </div>
         <div id="ai-prov-summary-status" class="db-state is-warn" style="margin:0;">Status: Checking...</div>
+      </div>
+
+      <div id="ai-local-gw-box" class="ai-gw-box">
+        <div class="ai-gw-head">
+          <div>
+            <h3 class="ai-gw-title">Built-in FreeLLMAPI Server <span class="mono">(http://localhost:3001)</span></h3>
+            <p class="photo-hint">Runs inside this server automatically — no Termux or Cloudflare Tunnel needed. Add Gemini, Groq, OpenRouter, or other keys below (or via Render Environment Variables); <span class="mono">auto</span> fails over on rate limits.</p>
+          </div>
+          <span id="ai-gw-status-badge" class="db-state is-warn" style="margin:0;">Checking...</span>
+        </div>
+
+        <div id="ai-gw-banner" class="banner" role="alert"></div>
+        <div id="ai-gw-upstreams-list" class="ai-gw-list"></div>
+
+        <form id="ai-gw-add-form" class="ai-gw-add-form" novalidate>
+          <div class="ai-gw-add-grid">
+            <div class="field" style="margin:0;">
+              <label class="field-label" for="ai-gw-type">Provider</label>
+              <select id="ai-gw-type" class="select">
+                <option value="gemini">Google Gemini</option>
+                <option value="groq">Groq</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="mistral">Mistral AI</option>
+                <option value="openai">OpenAI</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="custom-openai">Custom OpenAI URL</option>
+              </select>
+            </div>
+            <div class="field" style="margin:0;">
+              <label class="field-label" for="ai-gw-api-key">Upstream API Key</label>
+              <input id="ai-gw-api-key" class="input mono" type="password" maxlength="512" autocomplete="off" placeholder="AIza... / gsk_... / sk-..." required />
+            </div>
+            <div class="field" style="margin:0;">
+              <label class="field-label" for="ai-gw-model">Default Model</label>
+              <input id="ai-gw-model" class="input mono" type="text" maxlength="140" value="gemini-helium" placeholder="gemini-helium" />
+            </div>
+            <div class="ai-gw-submit-wrap">
+              <button type="submit" id="ai-gw-add-btn" class="btn btn-primary" style="min-height:42px;width:100%;">+ Add Key</button>
+            </div>
+          </div>
+          <div id="ai-gw-custom-url-wrap" class="field" style="margin-top:10px;margin-bottom:0;" hidden>
+            <label class="field-label" for="ai-gw-custom-url">Custom OpenAI Endpoint URL (HTTPS)</label>
+            <input id="ai-gw-custom-url" class="input mono" type="url" maxlength="400" placeholder="https://api.example.com/v1/chat/completions" />
+          </div>
+        </form>
       </div>
 
       <div class="ai-sys-box">
@@ -546,8 +591,8 @@
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="ai-provider-modal-title">
       <div class="modal-head">
         <div>
-          <h2 id="ai-provider-modal-title" class="panel-title">Add provider</h2>
-          <p class="mod-cell-file">Connect your Render FreeLLMAPI gateway (https://darkred-mediafire-gic8.onrender.com) and choose models for the Store AI Assistant.</p>
+          <h2 id="ai-provider-modal-title" class="panel-title">Gateway Settings</h2>
+          <p class="mod-cell-file">Default is built-in FreeLLMAPI (http://localhost:3001), or connect any external OpenAI / Anthropic-compatible gateway.</p>
         </div>
         <button type="button" id="ai-prov-close-btn" class="btn btn-ghost" style="min-height:36px;padding:6px 12px;">Close</button>
       </div>
@@ -567,10 +612,10 @@
           <div class="field">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
               <label class="field-label" for="ai-prov-base-url" style="margin:0;">Base URL</label>
-              <button type="button" id="ai-prov-render-preset-btn" class="ai-models-link-btn">Use Render URL</button>
+              <button type="button" id="ai-prov-render-preset-btn" class="ai-models-link-btn">Use localhost:3001</button>
             </div>
-            <input id="ai-prov-base-url" class="input mono" type="url" maxlength="400" placeholder="https://darkred-mediafire-gic8.onrender.com" required />
-            <span id="ai-prov-endpoint-hint" class="photo-hint mono">Calls &lt;base URL&gt;/v1/chat/completions — Render URL: https://darkred-mediafire-gic8.onrender.com</span>
+            <input id="ai-prov-base-url" class="input mono" type="url" maxlength="400" placeholder="http://localhost:3001" required />
+            <span id="ai-prov-endpoint-hint" class="photo-hint mono">Calls &lt;base URL&gt;/v1/chat/completions — Built-in URL: http://localhost:3001</span>
           </div>
 
           <div class="field">
@@ -671,6 +716,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/cropper.js"></script>
-  <script src="/admin.js?v=20261230"></script>
+  <script src="/admin.js?v=20261231"></script>
 </body>
 </html>
