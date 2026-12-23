@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=20261232" />
+  <link rel="stylesheet" href="/styles.css?v=20261233" />
 </head>
 <body>
   <header id="admin-topbar" class="topbar" hidden>
@@ -257,7 +257,8 @@
         </div>
         <div class="ai-prov-actions">
           <button type="button" id="ai-prov-quick-test-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;" hidden>Test Connection</button>
-          <button type="button" id="ai-prov-open-btn" class="btn btn-primary" style="min-height:36px;padding:6px 14px;">Add Provider</button>
+          <button type="button" id="ai-prov-claude-open-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;">Claude Code FreeLLMAPI</button>
+          <button type="button" id="ai-prov-open-btn" class="btn btn-primary" style="min-height:36px;padding:6px 14px;">Add New Provider</button>
         </div>
       </div>
 
@@ -273,7 +274,7 @@
         <div class="ai-gw-head">
           <div>
             <h3 class="ai-gw-title">Built-in FreeLLMAPI Server <span class="mono">(http://localhost:3001)</span></h3>
-            <p class="photo-hint">Runs inside this server automatically — connect your FreeLLMAPI Universal Key (<span class="mono">freellmapi-...</span>) or upstream keys below and inspect every model belonging to each key.</p>
+            <p class="photo-hint">Runs inside this server automatically — connect your FreeLLMAPI Universal Key (<span class="mono">freellmapi-...</span>), add Claude Code FreeLLMAPI or upstream keys below, and inspect every model belonging to each key.</p>
           </div>
           <div class="ai-gw-head-actions">
             <button type="button" id="ai-gw-refresh-all-btn" class="btn btn-secondary" style="min-height:34px;padding:6px 12px;font-size:12.5px;">Refresh All Models</button>
@@ -301,42 +302,59 @@
               <button type="button" id="ai-gw-generated-copy-btn" class="btn btn-secondary" style="min-height:32px;padding:4px 10px;font-size:12px;">Copy</button>
             </div>
           </div>
-          <p class="photo-hint mono" style="margin-top:6px;">Endpoints: /v1/chat/completions · /v1/responses · /v1/messages · /v1/models</p>
+          <div class="ai-gw-cc-bar">
+            <span class="photo-hint mono" style="margin:0;">Endpoints: /v1/chat/completions · /v1/responses · /v1/messages (Claude Code SSE) · /v1/models</span>
+            <button type="button" id="ai-gw-copy-claude-env-btn" class="btn btn-ghost" style="min-height:30px;padding:4px 10px;font-size:12px;">Copy Claude Code Env</button>
+          </div>
         </div>
 
         <div id="ai-gw-banner" class="banner" role="alert"></div>
         <div id="ai-gw-upstreams-list" class="ai-gw-list"></div>
 
         <form id="ai-gw-add-form" class="ai-gw-add-form" novalidate>
+          <div class="ai-gw-add-head">
+            <span class="field-label" style="margin:0;">Add New Provider</span>
+            <span class="photo-hint">Add Claude Code FreeLLMAPI (/v1/messages) or any provider key to load all its models</span>
+          </div>
           <div class="ai-gw-add-grid">
             <div class="field" style="margin:0;">
               <label class="field-label" for="ai-gw-type">Provider</label>
               <select id="ai-gw-type" class="select">
+                <option value="claude-code-freellmapi">Claude Code FreeLLMAPI (/v1/messages)</option>
+                <option value="freellmapi">FreeLLMAPI (External URL + Key)</option>
                 <option value="gemini">Google Gemini</option>
                 <option value="groq">Groq</option>
                 <option value="openrouter">OpenRouter</option>
                 <option value="mistral">Mistral AI</option>
                 <option value="openai">OpenAI</option>
                 <option value="anthropic">Anthropic</option>
-                <option value="freellmapi">FreeLLMAPI (External URL + Key)</option>
                 <option value="custom-openai">Custom OpenAI URL</option>
               </select>
             </div>
             <div class="field" style="margin:0;">
               <label class="field-label" for="ai-gw-api-key">API Key</label>
-              <input id="ai-gw-api-key" class="input mono" type="password" maxlength="512" autocomplete="off" placeholder="AIza... / gsk_... / freellmapi-..." required />
+              <input id="ai-gw-api-key" class="input mono" type="password" maxlength="512" autocomplete="off" placeholder="freellmapi-... / sk-ant-... / AIza..." required />
             </div>
             <div class="field" style="margin:0;">
               <label class="field-label" for="ai-gw-model">Default Model</label>
-              <input id="ai-gw-model" class="input mono" type="text" maxlength="140" value="gemini-helium" placeholder="gemini-helium" />
+              <input id="ai-gw-model" class="input mono" type="text" maxlength="140" value="claude-sonnet-4-5" placeholder="claude-sonnet-4-5" />
             </div>
             <div class="ai-gw-submit-wrap">
-              <button type="submit" id="ai-gw-add-btn" class="btn btn-primary" style="min-height:42px;width:100%;">+ Add Key</button>
+              <button type="submit" id="ai-gw-add-btn" class="btn btn-primary" style="min-height:42px;width:100%;">+ Add New Provider</button>
             </div>
           </div>
-          <div id="ai-gw-custom-url-wrap" class="field" style="margin-top:10px;margin-bottom:0;" hidden>
-            <label id="ai-gw-custom-url-label" class="field-label" for="ai-gw-custom-url">Endpoint Base URL (HTTPS)</label>
-            <input id="ai-gw-custom-url" class="input mono" type="url" maxlength="400" placeholder="https://api.example.com/v1/chat/completions" />
+          <div id="ai-gw-custom-url-wrap" class="ai-gw-custom-grid" style="margin-top:10px;" hidden>
+            <div class="field" style="margin:0;">
+              <label id="ai-gw-custom-url-label" class="field-label" for="ai-gw-custom-url">Claude Code FreeLLMAPI Base URL (HTTPS)</label>
+              <input id="ai-gw-custom-url" class="input mono" type="url" maxlength="400" placeholder="https://your-freellmapi.example.com" />
+            </div>
+            <div id="ai-gw-auth-wrap" class="field" style="margin:0;" hidden>
+              <label class="field-label" for="ai-gw-auth-header">Auth Header</label>
+              <select id="ai-gw-auth-header" class="select">
+                <option value="bearer">Bearer (ANTHROPIC_AUTH_TOKEN)</option>
+                <option value="x-api-key">x-api-key (ANTHROPIC_API_KEY)</option>
+              </select>
+            </div>
           </div>
         </form>
       </div>
@@ -618,8 +636,8 @@
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="ai-provider-modal-title">
       <div class="modal-head">
         <div>
-          <h2 id="ai-provider-modal-title" class="panel-title">Gateway Settings</h2>
-          <p class="mod-cell-file">Default is built-in FreeLLMAPI (http://localhost:3001), or connect any external OpenAI / Anthropic-compatible gateway.</p>
+          <h2 id="ai-provider-modal-title" class="panel-title">Add New Provider</h2>
+          <p class="mod-cell-file">Connect Claude Code FreeLLMAPI (/v1/messages), built-in http://localhost:3001, or any external OpenAI / Anthropic-compatible gateway.</p>
         </div>
         <button type="button" id="ai-prov-close-btn" class="btn btn-ghost" style="min-height:36px;padding:6px 12px;">Close</button>
       </div>
@@ -629,17 +647,23 @@
       <form id="ai-prov-form" novalidate>
         <div class="ai-prov-section">
           <h3 class="ai-prov-section-title">Connection</h3>
-          <p class="ai-prov-section-sub">Where the Store AI Assistant sends its requests and how it authenticates. API keys stay strictly on the server.</p>
+          <p class="ai-prov-section-sub">Pick a preset or enter your FreeLLMAPI Base URL and key. API keys stay strictly on the server.</p>
+
+          <div class="ai-prov-presets" role="group" aria-label="Provider quick presets">
+            <button type="button" id="ai-prov-preset-claude-code" class="btn btn-secondary" style="min-height:34px;padding:5px 11px;font-size:12.5px;">Claude Code FreeLLMAPI</button>
+            <button type="button" id="ai-prov-render-preset-btn" class="btn btn-secondary" style="min-height:34px;padding:5px 11px;font-size:12.5px;">FreeLLMAPI (localhost:3001)</button>
+            <button type="button" id="ai-prov-preset-custom" class="btn btn-ghost" style="min-height:34px;padding:5px 11px;font-size:12.5px;">External URL</button>
+          </div>
 
           <div class="field">
             <label class="field-label" for="ai-prov-name">Name</label>
-            <input id="ai-prov-name" class="input" type="text" maxlength="80" placeholder="Freellmapi" value="Freellmapi" required />
+            <input id="ai-prov-name" class="input" type="text" maxlength="80" placeholder="Claude Code FreeLLMAPI" value="Claude Code FreeLLMAPI" required />
           </div>
 
           <div class="field">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
               <label class="field-label" for="ai-prov-base-url" style="margin:0;">Base URL</label>
-              <button type="button" id="ai-prov-render-preset-btn" class="ai-models-link-btn">Use localhost:3001</button>
+              <span class="photo-hint mono" style="margin:0;">/v1/messages or /v1/chat/completions</span>
             </div>
             <input id="ai-prov-base-url" class="input mono" type="url" maxlength="400" placeholder="http://localhost:3001" required />
             <span id="ai-prov-endpoint-hint" class="photo-hint mono">Calls &lt;base URL&gt;/v1/chat/completions — Built-in URL: http://localhost:3001</span>
@@ -649,7 +673,7 @@
             <label class="field-label" for="ai-prov-protocol">API Format</label>
             <select id="ai-prov-protocol" class="select">
               <option value="openai">OpenAI compatible (/v1/chat/completions)</option>
-              <option value="anthropic">Anthropic compatible (/v1/messages)</option>
+              <option value="anthropic">Anthropic / Claude Code FreeLLMAPI (/v1/messages)</option>
             </select>
           </div>
 
@@ -665,7 +689,15 @@
               <button type="button" id="ai-auth-bearer-btn" class="ai-auth-btn is-active" data-auth-mode="bearer">Bearer token</button>
               <button type="button" id="ai-auth-xkey-btn" class="ai-auth-btn" data-auth-mode="x-api-key">x-api-key header</button>
             </div>
-            <span id="ai-auth-hint" class="photo-hint mono">Authorization: Bearer &lt;key&gt; — used by FreeLLMAPI and most providers.</span>
+            <span id="ai-auth-hint" class="photo-hint mono">Authorization: Bearer &lt;key&gt; — used by FreeLLMAPI and Claude Code ANTHROPIC_AUTH_TOKEN.</span>
+          </div>
+
+          <div id="ai-prov-claude-box" class="ai-cc-box" hidden>
+            <div class="ai-cc-head">
+              <span class="field-label" style="margin:0;">Claude Code CLI Env</span>
+              <button type="button" id="ai-prov-copy-claude-env-btn" class="btn btn-secondary" style="min-height:30px;padding:4px 10px;font-size:12px;">Copy Env</button>
+            </div>
+            <pre id="ai-prov-claude-env" class="ai-cc-code mono"></pre>
           </div>
 
           <div class="ai-prov-test-row">
@@ -743,6 +775,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/cropper.js"></script>
-  <script src="/admin.js?v=20261232"></script>
+  <script src="/admin.js?v=20261233"></script>
 </body>
 </html>

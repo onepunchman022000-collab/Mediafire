@@ -3349,6 +3349,7 @@ async function callAiProviderChat({ chatUrl, apiKey, authHeader, protocol, model
     upstreamRes = await fetch(chatUrl, {
       method: 'POST',
       headers: buildProviderAuthHeaders(authHeader, apiKey, protocol),
+      redirect: 'error',
       body: JSON.stringify(reqBody),
       signal: controller.signal,
     });
@@ -3722,6 +3723,7 @@ app.post('/api/admin/ai-provider/models', requireAdmin, async (req, res) => {
       upstreamRes = await fetch(resolvedModelsUrl, {
         method: 'GET',
         headers: buildProviderAuthHeaders(authHeader, apiKey, protocol),
+        redirect: 'error',
         signal: controller.signal,
       });
       rawText = await upstreamRes.text();
@@ -3939,14 +3941,16 @@ app.post('/api/admin/freellmapi/upstreams', requireAdmin, async (req, res) => {
     if (!apiKey) {
       return res.status(400).json({ ok: false, error: 'Enter the upstream provider API key.' });
     }
-    if (rawType === 'custom-openai' || rawType === 'freellmapi') {
+    if (rawType === 'custom-openai' || rawType === 'freellmapi' || rawType === 'claude-code-freellmapi') {
       const normalizedCustom = normalizeGatewayUpstreamEntry({ ...body, type: rawType, apiKey });
       if (!normalizedCustom) {
         return res.status(400).json({
           ok: false,
-          error: rawType === 'freellmapi'
-            ? 'For an external FreeLLMAPI gateway, enter a valid public https:// Base URL (or save your localhost:3001 FreeLLMAPI key in the Universal Key box above).'
-            : 'Custom OpenAI endpoint must be a valid public https:// URL.',
+          error: rawType === 'claude-code-freellmapi'
+            ? 'For Claude Code FreeLLMAPI, enter a valid public https:// Base URL (e.g. https://your-freellmapi.example.com) and API key.'
+            : rawType === 'freellmapi'
+              ? 'For an external FreeLLMAPI gateway, enter a valid public https:// Base URL (or save your localhost:3001 FreeLLMAPI key in the Universal Key box above).'
+              : 'Custom OpenAI endpoint must be a valid public https:// URL.',
         });
       }
     }
@@ -3954,6 +3958,7 @@ app.post('/api/admin/freellmapi/upstreams', requireAdmin, async (req, res) => {
       type: rawType,
       label: body.label,
       baseUrl: body.baseUrl,
+      authHeader: body.authHeader,
       defaultModel: body.defaultModel,
       apiKey,
       enabled: true,
@@ -3968,7 +3973,7 @@ app.post('/api/admin/freellmapi/upstreams', requireAdmin, async (req, res) => {
     entry.models = Array.isArray(discovered.models) ? discovered.models : [];
     entry.modelsFetchedAt = discovered.fetchedAt || new Date().toISOString();
     entry.modelsError = discovered.ok ? '' : (discovered.error || '');
-    if ((!body.defaultModel || body.defaultModel === 'auto') && entry.models.length > 0 && rawType !== 'freellmapi') {
+    if ((!body.defaultModel || body.defaultModel === 'auto') && entry.models.length > 0 && rawType !== 'freellmapi' && rawType !== 'claude-code-freellmapi') {
       const nonAuto = entry.models.find((m) => m.id && m.id !== 'auto');
       if (nonAuto && !entry.defaultModel) entry.defaultModel = nonAuto.id;
     }
@@ -4450,7 +4455,7 @@ app.get('/share/:id', async (req, res) => {
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+Khmer:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=20261232" />
+  <link rel="stylesheet" href="/styles.css?v=20261233" />
 </head>
 <body class="share-body" data-context-mod-id="${escapeHtml(mod.id)}" data-context-mod-title="${escapeHtml(mod.title)}">
   <main class="share-shell">
@@ -4499,7 +4504,7 @@ app.get('/share/:id', async (req, res) => {
     </article>
   </main>
   <script src="/share.js"></script>
-  <script src="/assistant.js?v=20261232"></script>
+  <script src="/assistant.js?v=20261233"></script>
 </body>
 </html>`);
   } catch {

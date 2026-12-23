@@ -90,6 +90,21 @@ export const GATEWAY_PROVIDERS = {
       { id: 'auto', name: 'auto (FreeLLMAPI Auto Router)', ownedBy: 'freellmapi', contextWindow: 128000 },
     ],
   },
+  'claude-code-freellmapi': {
+    type: 'claude-code-freellmapi',
+    label: 'Claude Code FreeLLMAPI',
+    protocol: 'anthropic',
+    baseUrl: '',
+    defaultModel: 'claude-sonnet-4-5',
+    envVars: ['CLAUDE_CODE_FREELLMAPI_API_KEY'],
+    models: [
+      { id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5 (Claude Code)', ownedBy: 'claude-code-freellmapi', contextWindow: 200000 },
+      { id: 'claude-opus-4-1', name: 'Claude Opus 4.1 (Claude Code)', ownedBy: 'claude-code-freellmapi', contextWindow: 200000 },
+      { id: 'claude-3-7-sonnet-latest', name: 'Claude 3.7 Sonnet', ownedBy: 'claude-code-freellmapi', contextWindow: 200000 },
+      { id: 'claude-3-5-haiku-latest', name: 'Claude 3.5 Haiku', ownedBy: 'claude-code-freellmapi', contextWindow: 200000 },
+      { id: 'auto', name: 'auto (Claude Code FreeLLMAPI Router)', ownedBy: 'claude-code-freellmapi', contextWindow: 200000 },
+    ],
+  },
 };
 
 function sanitizeStr(val, maxLen = 200) {
@@ -107,7 +122,7 @@ export function maskSecret(secret) {
   return '••••' + s.slice(-4);
 }
 
-export function isValidPublicUpstreamUrl(rawUrl) {
+export function isValidPublicUpstreamUrl(rawUrl, protocol = 'openai') {
   const input = String(rawUrl || '').trim();
   if (!input) return '';
   let parsed;
@@ -140,9 +155,17 @@ export function isValidPublicUpstreamUrl(rawUrl) {
     return '';
   }
   let cleanPath = String(parsed.pathname || '').replace(/\/+$/, '');
-  if (!cleanPath) cleanPath = '/v1/chat/completions';
-  else if (/\/v1$/i.test(cleanPath)) cleanPath += '/chat/completions';
-  else if (!/\/chat\/completions$/i.test(cleanPath)) cleanPath += '/v1/chat/completions';
+  if (protocol === 'anthropic') {
+    if (!cleanPath) cleanPath = '/v1/messages';
+    else if (/\/chat\/completions$/i.test(cleanPath)) cleanPath = cleanPath.replace(/\/chat\/completions$/i, '/messages');
+    else if (/\/v1$/i.test(cleanPath)) cleanPath += '/messages';
+    else if (!/\/messages$/i.test(cleanPath)) cleanPath += '/v1/messages';
+  } else {
+    if (!cleanPath) cleanPath = '/v1/chat/completions';
+    else if (/\/messages$/i.test(cleanPath)) cleanPath = cleanPath.replace(/\/messages$/i, '/chat/completions');
+    else if (/\/v1$/i.test(cleanPath)) cleanPath += '/chat/completions';
+    else if (!/\/chat\/completions$/i.test(cleanPath)) cleanPath += '/v1/chat/completions';
+  }
   parsed.pathname = cleanPath;
   parsed.search = '';
   parsed.hash = '';
@@ -177,6 +200,13 @@ export function sanitizeGatewayModelsList(list) {
   return out;
 }
 
+export function normalizeGatewayAuthHeader(rawAuth, defaultMode = 'bearer') {
+  const v = String(rawAuth || '').trim().toLowerCase();
+  if (v === 'x-api-key') return 'x-api-key';
+  if (v === 'bearer') return 'bearer';
+  return defaultMode === 'x-api-key' ? 'x-api-key' : 'bearer';
+}
+
 export function normalizeGatewayUpstreamEntry(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const rawType = String(raw.type || '').trim().toLowerCase();
@@ -184,20 +214,24 @@ export function normalizeGatewayUpstreamEntry(raw) {
   if (!meta) return null;
   const apiKey = String(raw.apiKey || '').trim().slice(0, 512);
   if (!apiKey) return null;
+  const isAnthropicCustom = rawType === 'claude-code-freellmapi';
+  const needsCustomUrl = rawType === 'custom-openai' || rawType === 'freellmapi' || isAnthropicCustom;
   let customUrl = '';
-  if (rawType === 'custom-openai' || rawType === 'freellmapi') {
-    customUrl = isValidPublicUpstreamUrl(raw.baseUrl || '');
+  if (needsCustomUrl) {
+    customUrl = isValidPublicUpstreamUrl(raw.baseUrl || '', isAnthropicCustom ? 'anthropic' : 'openai');
     if (!customUrl) return null;
   }
   const id = sanitizeStr(raw.id || '', 64) || `up_${crypto.randomBytes(6).toString('hex')}`;
   const label = sanitizeStr(raw.label || meta.label, 80) || meta.label;
   const defaultModel = sanitizeStr(raw.defaultModel || meta.defaultModel, 140) || meta.defaultModel;
+  const authHeader = normalizeGatewayAuthHeader(raw.authHeader, rawType === 'anthropic' ? 'x-api-key' : 'bearer');
   const models = sanitizeGatewayModelsList(raw.models);
   return {
     id,
     type: rawType,
     label,
     baseUrl: customUrl || meta.baseUrl || '',
+    authHeader,
     defaultModel,
     apiKey,
     enabled: raw.enabled !== false,
@@ -376,8 +410,9 @@ export async function fetchModelsForUpstream(upstream, timeoutMs = 15000) {
     }
 
     const rawTargetUrl = upstream.baseUrl || meta.baseUrl || '';
-    if (type === 'custom-openai' || type === 'freellmapi') {
-      const checked = isValidPublicUpstreamUrl(rawTargetUrl);
+    const isClaudeCodeFree = type === 'claude-code-freellmapi';
+    if (type === 'custom-openai' || type === 'freellmapi' || isClaudeCodeFree) {
+      const checked = isValidPublicUpstreamUrl(rawTargetUrl, isClaudeCodeFree ? 'anthropic' : 'openai');
       if (!checked) {
         return { ok: false, error: 'Custom or FreeLLMAPI Base URL must use public HTTPS.', models: fallbackModels };
       }
@@ -388,8 +423,16 @@ export async function fetchModelsForUpstream(upstream, timeoutMs = 15000) {
     }
     const headers = {
       Accept: 'application/json',
-      Authorization: `Bearer ${upstream.apiKey}`,
     };
+    const authMode = normalizeGatewayAuthHeader(upstream.authHeader, isClaudeCodeFree ? 'bearer' : 'bearer');
+    if (authMode === 'x-api-key') {
+      headers['x-api-key'] = upstream.apiKey;
+    } else {
+      headers.Authorization = `Bearer ${upstream.apiKey}`;
+    }
+    if (isClaudeCodeFree) {
+      headers['anthropic-version'] = '2023-06-01';
+    }
     if (type === 'openrouter') {
       headers['X-Title'] = 'DarkRed MediaFire Vault';
     }
@@ -498,8 +541,15 @@ async function callGeminiUpstream(upstream, { model, systemText, messages, timeo
 }
 
 async function callAnthropicUpstream(upstream, { model, systemText, messages, maxTokens, temperature, timeoutMs }) {
+  const isClaudeCodeFree = upstream.type === 'claude-code-freellmapi';
+  const targetUrl = isClaudeCodeFree
+    ? isValidPublicUpstreamUrl(upstream.baseUrl, 'anthropic')
+    : String(upstream.baseUrl || 'https://api.anthropic.com/v1/messages');
+  if (!targetUrl || !targetUrl.startsWith('https://')) {
+    return { ok: false, status: 400, error: `${upstream.label} requires a valid public HTTPS URL.` };
+  }
   const targetModel =
-    model && model !== 'auto' && model.startsWith('claude-')
+    model && model !== 'auto' && (isClaudeCodeFree || model.startsWith('claude-'))
       ? model
       : upstream.defaultModel || 'claude-sonnet-4-5';
   const cleanMessages = (Array.isArray(messages) ? messages : [])
@@ -509,22 +559,35 @@ async function callAnthropicUpstream(upstream, { model, systemText, messages, ma
       content: typeof m.content === 'string'
         ? m.content
         : Array.isArray(m.content)
-          ? m.content.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('\n')
+          ? m.content.map((p) => {
+              if (!p || typeof p !== 'object') return '';
+              if (typeof p.text === 'string') return p.text;
+              if (typeof p.content === 'string') return p.content;
+              return '';
+            }).join('\n')
           : '',
     }))
     .filter((m) => m.content.trim().length > 0);
 
+  const authMode = normalizeGatewayAuthHeader(upstream.authHeader, isClaudeCodeFree ? 'bearer' : 'x-api-key');
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+    'anthropic-version': '2023-06-01',
+  };
+  if (authMode === 'bearer') {
+    headers.Authorization = `Bearer ${upstream.apiKey}`;
+  } else {
+    headers['x-api-key'] = upstream.apiKey;
+  }
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(upstream.baseUrl, {
+    const res = await fetch(targetUrl, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        'x-api-key': upstream.apiKey,
-        'anthropic-version': '2023-06-01',
-      },
+      headers,
+      redirect: 'error',
       body: JSON.stringify({
         model: targetModel,
         max_tokens: maxTokens || 1800,
@@ -538,16 +601,16 @@ async function callAnthropicUpstream(upstream, { model, systemText, messages, ma
     let parsed = null;
     try { parsed = raw ? JSON.parse(raw) : null; } catch {}
     if (!res.ok) {
-      const msg = (parsed && parsed.error && parsed.error.message) || `Anthropic HTTP ${res.status}`;
+      const msg = (parsed && parsed.error && parsed.error.message) || `${upstream.label} HTTP ${res.status}`;
       return { ok: false, status: res.status, error: sanitizeStr(msg, 220) };
     }
     const text = parsed && Array.isArray(parsed.content)
       ? parsed.content.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('\n').trim()
       : '';
-    if (!text) return { ok: false, status: 502, error: 'Anthropic returned an empty response.' };
+    if (!text) return { ok: false, status: 502, error: `${upstream.label} returned an empty response.` };
     return { ok: true, text, model: (parsed && parsed.model) || targetModel };
   } catch (err) {
-    return { ok: false, status: 502, error: sanitizeStr((err && err.message) || 'Anthropic request failed.', 220) };
+    return { ok: false, status: 502, error: sanitizeStr((err && err.message) || `${upstream.label} request failed.`, 220) };
   } finally {
     clearTimeout(timer);
   }
@@ -667,7 +730,8 @@ export function createBuiltInFreeLlmApiGateway({
         label: u.label,
         source: u.source,
         envVar: u.envVar || '',
-        baseUrl: (u.type === 'custom-openai' || u.type === 'freellmapi') ? u.baseUrl : '',
+        baseUrl: (u.type === 'custom-openai' || u.type === 'freellmapi' || u.type === 'claude-code-freellmapi') ? u.baseUrl : '',
+        authHeader: u.authHeader || 'bearer',
         defaultModel: u.defaultModel,
         enabled: u.enabled !== false,
         coolingDown,
@@ -743,12 +807,12 @@ export function createBuiltInFreeLlmApiGateway({
       const modelInfo = getUpstreamModelsWithFallback(u);
       if (modelInfo.models.some((m) => m.id.toLowerCase() === lower)) return 1;
       if (u.type === 'gemini' && lower.startsWith('gemini')) return 1;
-      if (u.type === 'anthropic' && lower.startsWith('claude')) return 1;
+      if ((u.type === 'anthropic' || u.type === 'claude-code-freellmapi') && lower.startsWith('claude')) return 1;
       if (u.type === 'openai' && (lower.startsWith('gpt-') || lower.startsWith('o1') || lower.startsWith('o3'))) return 1;
       if (u.type === 'mistral' && lower.includes('mistral')) return 1;
       if (u.type === 'openrouter' && lower.includes('/')) return 1;
       if (u.type === 'groq' && (lower.includes('llama') || lower.includes('mixtral') || lower.includes('qwen'))) return 1;
-      if (u.type === 'freellmapi') return 1;
+      if (u.type === 'freellmapi' || u.type === 'claude-code-freellmapi') return 1;
       return 2;
     };
     return [...candidates].sort((a, b) => score(a) - score(b));
@@ -759,7 +823,7 @@ export function createBuiltInFreeLlmApiGateway({
     let res;
     if (upstream.type === 'gemini') {
       res = await callGeminiUpstream(upstream, params);
-    } else if (upstream.type === 'anthropic') {
+    } else if (upstream.type === 'anthropic' || upstream.type === 'claude-code-freellmapi') {
       res = await callAnthropicUpstream(upstream, params);
     } else {
       res = await callOpenAiCompatibleUpstream(upstream, params);
@@ -881,11 +945,23 @@ export function createBuiltInFreeLlmApiGateway({
     if (!result.ok) {
       return res.status(result.status || 502).json({ error: { message: result.error } });
     }
+    const cmplId = `chatcmpl_${crypto.randomBytes(8).toString('hex')}`;
+    const usedModel = result.model || requestedModel;
+    if (body.stream === true) {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      const created = Math.floor(Date.now() / 1000);
+      res.write(`data: ${JSON.stringify({ id: cmplId, object: 'chat.completion.chunk', created, model: usedModel, choices: [{ index: 0, delta: { role: 'assistant', content: result.text }, finish_reason: null }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ id: cmplId, object: 'chat.completion.chunk', created, model: usedModel, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      return res.end();
+    }
     return res.json({
-      id: `chatcmpl_${crypto.randomBytes(8).toString('hex')}`,
+      id: cmplId,
       object: 'chat.completion',
       created: Math.floor(Date.now() / 1000),
-      model: result.model || requestedModel,
+      model: usedModel,
       choices: [
         {
           index: 0,
@@ -913,15 +989,32 @@ export function createBuiltInFreeLlmApiGateway({
       temperature: typeof body.temperature === 'number' ? body.temperature : 0.4,
     });
     if (!result.ok) {
-      return res.status(result.status || 502).json({ error: { message: result.error } });
+      return res.status(result.status || 502).json({ type: 'error', error: { type: 'api_error', message: result.error } });
+    }
+    const msgId = `msg_${crypto.randomBytes(8).toString('hex')}`;
+    const usedModel = result.model || requestedModel;
+    const outputTokens = Math.max(1, Math.ceil(String(result.text || '').length / 4));
+    if (body.stream === true) {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model: usedModel, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 0 } } })}\n\n`);
+      res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`);
+      res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: result.text } })}\n\n`);
+      res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
+      res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: outputTokens } })}\n\n`);
+      res.write(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+      return res.end();
     }
     return res.json({
-      id: `msg_${crypto.randomBytes(8).toString('hex')}`,
+      id: msgId,
       type: 'message',
       role: 'assistant',
-      model: result.model || requestedModel,
+      model: usedModel,
       content: [{ type: 'text', text: result.text }],
       stop_reason: 'end_turn',
+      stop_sequence: null,
+      usage: { input_tokens: 1, output_tokens: outputTokens },
     });
   });
 
