@@ -3666,11 +3666,15 @@
     const statusEl = document.getElementById('ai-prov-summary-status');
     const openBtn = document.getElementById('ai-prov-open-btn');
     const quickTestBtn = document.getElementById('ai-prov-quick-test-btn');
+    const useBuiltinBtn = document.getElementById('ai-prov-use-builtin-btn');
     if (!nameEl || !detailEl || !statusEl) return;
 
     const p = aiProviderState || {};
     const gw = p.builtInGateway || aiGatewayState.gateway || {};
-    const usingBuiltIn = p.source === 'builtin' || String(p.baseUrl || '').trim() === DEFAULT_LOCAL_FREELLMAPI_URL;
+    const usingBuiltIn = Boolean(p.isBuiltIn) || p.source === 'builtin' || String(p.baseUrl || '').trim() === DEFAULT_LOCAL_FREELLMAPI_URL;
+    if (useBuiltinBtn) {
+      useBuiltinBtn.hidden = usingBuiltIn;
+    }
     if (p.configured) {
       nameEl.textContent = (p.name || 'Freellmapi') + ' · ' + (p.activeModel || 'auto');
       const parts = [];
@@ -3763,7 +3767,7 @@
   const GW_DEFAULT_MODELS = {
     'claude-code-freellmapi': 'claude-sonnet-4-5',
     freellmapi: 'auto',
-    gemini: 'gemini-helium',
+    gemini: 'gemini-2.5-flash',
     groq: 'llama-3.3-70b-versatile',
     openrouter: 'meta-llama/llama-3.3-70b-instruct:free',
     mistral: 'mistral-small-latest',
@@ -3976,6 +3980,19 @@
     }
   }
 
+  const CLAUDE_CODE_DEFAULT_MODELS = [
+    { id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5 (Claude Code)', ownedBy: 'claude-code-freellmapi', contextWindow: 200000 },
+    { id: 'claude-opus-4-5', name: 'Claude Opus 4.5 (Claude Code)', ownedBy: 'claude-code-freellmapi', contextWindow: 200000 },
+    { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5 (Claude Code)', ownedBy: 'claude-code-freellmapi', contextWindow: 200000 },
+    { id: 'claude-opus-4-1', name: 'Claude Opus 4.1 (Claude Code)', ownedBy: 'claude-code-freellmapi', contextWindow: 200000 },
+    { id: 'claude-sonnet-4-20250514', name: 'Claude Sonnet 4 (2025-05-14)', ownedBy: 'claude-code-freellmapi', contextWindow: 200000 },
+    { id: 'claude-opus-4-20250514', name: 'Claude Opus 4 (2025-05-14)', ownedBy: 'claude-code-freellmapi', contextWindow: 200000 },
+    { id: 'claude-3-7-sonnet-latest', name: 'Claude 3.7 Sonnet (Claude Code)', ownedBy: 'claude-code-freellmapi', contextWindow: 200000 },
+    { id: 'claude-3-5-sonnet-20241022', name: 'Claude 3.5 Sonnet (2024-10-22)', ownedBy: 'claude-code-freellmapi', contextWindow: 200000 },
+    { id: 'claude-3-5-haiku-latest', name: 'Claude 3.5 Haiku (Claude Code)', ownedBy: 'claude-code-freellmapi', contextWindow: 200000 },
+    { id: 'auto', name: 'auto (FreeLLMAPI Smart Router)', ownedBy: 'freellmapi-local', contextWindow: 128000 },
+  ];
+
   function applyClaudeCodeProviderPreset() {
     const nameEl = document.getElementById('ai-prov-name');
     const baseInp = document.getElementById('ai-prov-base-url');
@@ -3989,8 +4006,11 @@
     if (modelsInp) modelsInp.value = nextBase.replace(/\/+$/, '') + '/v1/models';
     if (protoEl) protoEl.value = 'anthropic';
     aiDraftAuthHeader = 'bearer';
-    if (!aiDraftModels.some((m) => m.id === 'claude-sonnet-4-5')) {
-      aiDraftModels.unshift({ id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5 (Claude Code)', ownedBy: 'claude-code-freellmapi', contextWindow: 200000 });
+    for (let i = CLAUDE_CODE_DEFAULT_MODELS.length - 1; i >= 0; i -= 1) {
+      const m = CLAUDE_CODE_DEFAULT_MODELS[i];
+      if (!aiDraftModels.some((x) => x.id === m.id)) {
+        aiDraftModels.unshift({ ...m });
+      }
     }
     aiDraftActiveModel = 'claude-sonnet-4-5';
     if (manualInp) manualInp.value = '';
@@ -4371,6 +4391,36 @@
   if (aiClaudeOpenBtn) aiClaudeOpenBtn.addEventListener('click', () => openAiProviderModal('claude-code'));
   const aiQuickTestBtn = document.getElementById('ai-prov-quick-test-btn');
   if (aiQuickTestBtn) aiQuickTestBtn.addEventListener('click', () => void runAiProviderConnectionTest('', aiQuickTestBtn));
+  const aiUseBuiltinBtn = document.getElementById('ai-prov-use-builtin-btn');
+  if (aiUseBuiltinBtn) {
+    aiUseBuiltinBtn.addEventListener('click', async () => {
+      aiUseBuiltinBtn.disabled = true;
+      try {
+        const res = await fetch('/api/admin/ai-provider/use-builtin', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ protocol: 'anthropic', activeModel: 'claude-sonnet-4-5' }),
+        });
+        if (res.status === 401) {
+          forceLockout('Your admin session expired.');
+          return;
+        }
+        const parsed = await readApiJsonOrError(res, 'Could not switch to http://localhost:3001.');
+        if (!res.ok || !parsed.data || !parsed.data.ok || !parsed.data.provider) {
+          showToast(parsed.error || 'Could not switch to http://localhost:3001.', 'err');
+          return;
+        }
+        aiProviderState = parsed.data.provider;
+        renderAiProviderSummary();
+        showToast('Switched to built-in http://localhost:3001 with all Claude Code models!', 'ok');
+      } catch {
+        showToast('Network error switching to http://localhost:3001.', 'err');
+      } finally {
+        aiUseBuiltinBtn.disabled = false;
+      }
+    });
+  }
   const aiCloseBtn = document.getElementById('ai-prov-close-btn');
   if (aiCloseBtn) aiCloseBtn.addEventListener('click', closeAiProviderModal);
   const aiCancelBtn = document.getElementById('ai-prov-cancel-btn');
@@ -4379,7 +4429,7 @@
   if (aiPresetClaudeBtn) {
     aiPresetClaudeBtn.addEventListener('click', () => {
       applyClaudeCodeProviderPreset();
-      showToast('Filled Claude Code FreeLLMAPI (/v1/messages) preset.', 'ok');
+      showToast('Filled Claude Code FreeLLMAPI (/v1/messages) with all Claude models.', 'ok');
     });
   }
   const aiRenderPresetBtn = document.getElementById('ai-prov-render-preset-btn');
@@ -4421,7 +4471,16 @@
   const aiProtoEl = document.getElementById('ai-prov-protocol');
   if (aiProtoEl) aiProtoEl.addEventListener('change', syncAiProtocolHint);
   const aiBaseUrlInp = document.getElementById('ai-prov-base-url');
-  if (aiBaseUrlInp) aiBaseUrlInp.addEventListener('input', syncClaudeCodeModalPreview);
+  if (aiBaseUrlInp) {
+    aiBaseUrlInp.addEventListener('input', () => {
+      const v = aiBaseUrlInp.value.trim();
+      const modelsInp = document.getElementById('ai-prov-models-url');
+      if (modelsInp && /^https?:\/\/(localhost|127\.0\.0\.1):3001(\/.*)?$/i.test(v)) {
+        modelsInp.value = DEFAULT_LOCAL_FREELLMAPI_URL + '/v1/models';
+      }
+      syncClaudeCodeModalPreview();
+    });
+  }
   const aiKeyModalInp = document.getElementById('ai-prov-api-key');
   if (aiKeyModalInp) aiKeyModalInp.addEventListener('input', syncClaudeCodeModalPreview);
   const aiBearerBtn = document.getElementById('ai-auth-bearer-btn');

@@ -483,6 +483,7 @@ function sanitizeLocalGatewayUpstreamsList(list) {
 const localFreeLlmApiGateway = createBuiltInFreeLlmApiGateway({
   port: FREELLMAPI_LOCAL_PORT,
   getAdminUpstreams: () => localGatewayUpstreamsState,
+  ensureHydrated: () => hydrateCloudState(false),
   getAcceptedTokens: () => {
     const tokens = [];
     if (localGatewayKeyState) tokens.push(localGatewayKeyState);
@@ -2885,7 +2886,15 @@ app.get('/admin/', (_req, res) => {
 });
 
 if (FREELLMAPI_LOCAL_ENABLED) {
-  app.use('/v1', localFreeLlmApiGateway.publicV1AuthMiddleware, localFreeLlmApiGateway.v1Router);
+  app.use(
+    '/v1',
+    async (_req, _res, next) => {
+      try { await hydrateCloudState(false); } catch {}
+      next();
+    },
+    localFreeLlmApiGateway.publicV1AuthMiddleware,
+    localFreeLlmApiGateway.v1Router
+  );
 }
 
 app.use(
@@ -3281,9 +3290,12 @@ function getEffectiveAiProviderConfig(req = null) {
 }
 
 function maskAiProviderConfig(cfg) {
+  const isBuiltIn = isBuiltInLocalGatewayUrl(cfg.baseUrl);
   return {
     configured: Boolean(cfg.configured),
     source: cfg.source || 'none',
+    isBuiltIn,
+    defaultBuiltinUrl: FREELLMAPI_LOCAL_URL,
     name: cfg.name || '',
     baseUrl: cfg.baseUrl || '',
     modelsUrl: cfg.modelsUrl || '',
@@ -3840,7 +3852,7 @@ app.post('/api/chat', async (req, res) => {
       }
 
       if (!result.ok && canFallbackToBuiltIn && (!result.status || result.status >= 500 || result.status === 404)) {
-        const fallbackRes = await runBuiltInInProcess('auto');
+        const fallbackRes = await runBuiltInInProcess(cfg.activeModel || 'auto');
         if (fallbackRes.ok) {
           result = fallbackRes;
         } else if (fallbackRes.error) {
@@ -3853,10 +3865,14 @@ app.post('/api/chat', async (req, res) => {
     }
 
     if (!result.ok) {
+      let errMsg = result.error || 'Provider gateway returned an error.';
+      if (!isBuiltIn && !canFallbackToBuiltIn && FREELLMAPI_LOCAL_ENABLED && /530|502|offline|unreachable/i.test(errMsg)) {
+        errMsg += ` Switch Base URL to built-in ${FREELLMAPI_LOCAL_URL} in Admin Panel and add an upstream API key.`;
+      }
       return res.status(result.status === 503 ? 503 : 502).json({
         ok: false,
         code: result.status === 503 ? 'NO_UPSTREAM_KEYS' : 'GATEWAY_ERROR',
-        error: result.error || 'Provider gateway returned an error.',
+        error: errMsg,
       });
     }
 
@@ -3893,7 +3909,11 @@ app.put('/api/admin/ai-provider', requireAdmin, async (req, res) => {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const name = sanitizeChatText(body.name || 'Freellmapi', 80) || 'Freellmapi';
     const baseUrl = String(body.baseUrl || '').trim().slice(0, 400);
-    const modelsUrl = String(body.modelsUrl || '').trim().slice(0, 400);
+    const isTargetBuiltIn = isBuiltInLocalGatewayUrl(baseUrl);
+    const rawModelsUrl = String(body.modelsUrl || '').trim().slice(0, 400);
+    const modelsUrl = isTargetBuiltIn && (!rawModelsUrl || !isBuiltInLocalGatewayUrl(rawModelsUrl))
+      ? FREELLMAPI_LOCAL_MODELS_URL
+      : rawModelsUrl;
     const baseSafety = checkProviderUrlSafety(baseUrl, req, 'Base URL');
     if (!baseSafety.ok) {
       return res.status(400).json({ ok: false, error: baseSafety.error });
@@ -3907,11 +3927,14 @@ app.put('/api/admin/ai-provider', requireAdmin, async (req, res) => {
 
     const existing = aiProviderConfigState && typeof aiProviderConfigState === 'object' ? aiProviderConfigState : null;
     const incomingKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
-    const apiKey = incomingKey || (existing && existing.apiKey ? String(existing.apiKey).trim() : '') || FREELLMAPI_API_KEY || '';
+    const apiKey = incomingKey || (isTargetBuiltIn ? getEffectiveGatewayKey() : '') || (existing && existing.apiKey ? String(existing.apiKey).trim() : '') || FREELLMAPI_API_KEY || '';
 
     const authHeader = normalizeProviderAuthHeader(body.authHeader);
     const protocol = normalizeProviderProtocol(body.protocol, baseUrl);
-    const models = sanitizeProviderModels(body.models);
+    let models = sanitizeProviderModels(body.models);
+    if (isTargetBuiltIn && models.length <= 1) {
+      models = extractProviderModelsList(localFreeLlmApiGateway.buildModelsCatalog());
+    }
     const activeModel = sanitizeChatText(body.activeModel || (models[0] ? models[0].id : '') || 'auto', 140) || 'auto';
     if (activeModel && !models.some((m) => m.id === activeModel)) {
       models.unshift({ id: activeModel, name: activeModel, ownedBy: '', contextWindow: 0 });
@@ -3940,6 +3963,39 @@ app.put('/api/admin/ai-provider', requireAdmin, async (req, res) => {
     });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to save AI provider settings.' });
+  }
+});
+
+app.post('/api/admin/ai-provider/use-builtin', requireAdmin, async (req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const existing = aiProviderConfigState && typeof aiProviderConfigState === 'object' ? aiProviderConfigState : {};
+    const protocol = normalizeProviderProtocol(body.protocol || 'anthropic', FREELLMAPI_LOCAL_URL);
+    const models = extractProviderModelsList(localFreeLlmApiGateway.buildModelsCatalog());
+    const preferredModel = sanitizeChatText(
+      body.activeModel || (models.some((m) => m.id === 'claude-sonnet-4-5') ? 'claude-sonnet-4-5' : 'auto'),
+      140
+    ) || 'auto';
+    aiProviderConfigState = {
+      name: sanitizeChatText(body.name || (protocol === 'anthropic' ? 'Claude Code FreeLLMAPI' : 'FreeLLMAPI (Built-in)'), 80),
+      baseUrl: FREELLMAPI_LOCAL_URL,
+      modelsUrl: FREELLMAPI_LOCAL_MODELS_URL,
+      authHeader: 'bearer',
+      protocol,
+      apiKey: getEffectiveGatewayKey() || (existing && existing.apiKey ? String(existing.apiKey).trim() : '') || '',
+      activeModel: preferredModel,
+      models,
+      systemInstructions: typeof existing.systemInstructions === 'string' ? existing.systemInstructions : '',
+      updatedAt: new Date().toISOString(),
+    };
+    await persistCloudAuthNow();
+    return res.json({
+      ok: true,
+      provider: maskAiProviderConfig(getEffectiveAiProviderConfig(req)),
+    });
+  } catch {
+    return res.status(500).json({ ok: false, error: 'Failed to switch to built-in http://localhost:3001 gateway.' });
   }
 });
 
@@ -3985,6 +4041,16 @@ app.post('/api/admin/ai-provider/models', requireAdmin, async (req, res) => {
     const existing = getEffectiveAiProviderConfig(req);
     const baseUrl = String(body.baseUrl || existing.baseUrl || '').trim();
     const modelsUrlRaw = String(body.modelsUrl || existing.modelsUrl || '').trim();
+    const isBaseBuiltIn = FREELLMAPI_LOCAL_ENABLED && isBuiltInLocalGatewayUrl(baseUrl);
+    if (isBaseBuiltIn) {
+      const models = extractProviderModelsList(localFreeLlmApiGateway.buildModelsCatalog());
+      return res.json({
+        ok: true,
+        modelsUrl: FREELLMAPI_LOCAL_MODELS_URL,
+        count: models.length,
+        models,
+      });
+    }
     if (modelsUrlRaw) {
       const modelsSafety = checkProviderUrlSafety(modelsUrlRaw, req, 'Models URL');
       if (!modelsSafety.ok) {
@@ -4001,10 +4067,7 @@ app.post('/api/admin/ai-provider/models', requireAdmin, async (req, res) => {
       return res.status(400).json({ ok: false, error: 'Enter a valid Base URL or Models URL first.' });
     }
 
-    if (
-      FREELLMAPI_LOCAL_ENABLED &&
-      (isBuiltInLocalGatewayUrl(resolvedModelsUrl) || isBuiltInLocalGatewayUrl(baseUrl))
-    ) {
+    if (FREELLMAPI_LOCAL_ENABLED && isBuiltInLocalGatewayUrl(resolvedModelsUrl)) {
       const models = extractProviderModelsList(localFreeLlmApiGateway.buildModelsCatalog());
       return res.json({
         ok: true,
