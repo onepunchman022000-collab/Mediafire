@@ -3019,8 +3019,63 @@ function getRequestHostPorts(req) {
   return hostPorts;
 }
 
+function normalizeProviderUrlInput(rawUrl) {
+  let input = String(rawUrl || '').trim();
+  if (!input) return '';
+  // Fix common missing slashes like "http:localhost:3001" or "http:/localhost:3001"
+  if (/^https?:\/{0,1}(?!\/)/i.test(input)) {
+    input = input.replace(/^(https?):\/?/i, '$1://');
+  } else if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(input)) {
+    if (/^(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(input)) {
+      input = 'http://' + input;
+    } else if (/^[a-z0-9.-]+\.[a-z]{2,}(:\d+)?(\/|$)/i.test(input)) {
+      input = 'https://' + input;
+    }
+  }
+  return input;
+}
+
+function toProxySafeErrorStatus(status) {
+  const code = Number(status) || 0;
+  if (
+    code === 400 ||
+    code === 401 ||
+    code === 403 ||
+    code === 404 ||
+    code === 422 ||
+    code === 424 ||
+    code === 429 ||
+    code === 503
+  ) {
+    return code;
+  }
+  // Use 424 Failed Dependency instead of 502/504 so reverse proxies (Cloudflare/Render)
+  // never overwrite our structured JSON diagnostic with a generic HTML 502 page.
+  return 424;
+}
+
+async function fetchWithLoopbackIpv4Fallback(targetUrl, options) {
+  try {
+    return await fetch(targetUrl, options);
+  } catch (err) {
+    const code = String(err && (err.code || (err.cause && err.cause.code)) || '').toUpperCase();
+    if (code === 'ECONNREFUSED') {
+      try {
+        const parsed = new URL(String(targetUrl || ''));
+        if (String(parsed.hostname || '').toLowerCase() === 'localhost') {
+          parsed.hostname = '127.0.0.1';
+          return await fetch(parsed.toString(), options);
+        }
+      } catch {
+        // Fall through to original error
+      }
+    }
+    throw err;
+  }
+}
+
 function isSelfStoreUrl(rawUrl, req = null) {
-  const input = String(rawUrl || '').trim();
+  const input = normalizeProviderUrlInput(rawUrl);
   if (!input) return false;
   try {
     const parsed = new URL(input);
@@ -3033,7 +3088,7 @@ function isSelfStoreUrl(rawUrl, req = null) {
 }
 
 function isBuiltInLocalGatewayUrl(rawUrl) {
-  const input = String(rawUrl || '').trim();
+  const input = normalizeProviderUrlInput(rawUrl);
   if (!input) return false;
   try {
     const parsed = new URL(input);
@@ -3045,7 +3100,7 @@ function isBuiltInLocalGatewayUrl(rawUrl) {
 }
 
 function checkProviderUrlSafety(rawUrl, req, fieldLabel = 'Base URL') {
-  const input = String(rawUrl || '').trim();
+  const input = normalizeProviderUrlInput(rawUrl);
   if (!input) {
     return { ok: false, error: `Enter a valid http:// or https:// ${fieldLabel}.` };
   }
@@ -3230,13 +3285,17 @@ function getEffectiveAiProviderConfig(req = null) {
     (saved && typeof saved.systemInstructions === 'string' ? saved.systemInstructions : '') || FREELLMAPI_SYSTEM_INSTRUCTIONS || ''
   );
   if (saved && saved.baseUrl) {
-    const rawSavedBase = String(saved.baseUrl || '').trim();
+    const rawSavedBase = normalizeProviderUrlInput(String(saved.baseUrl || '').trim());
     const recoveredSelf = FREELLMAPI_LOCAL_ENABLED && isSelfStoreUrl(rawSavedBase, req);
-    const baseUrl = recoveredSelf ? FREELLMAPI_LOCAL_URL : rawSavedBase;
-    const rawSavedModels = String(saved.modelsUrl || '').trim();
-    const modelsUrl = recoveredSelf || (rawSavedModels && FREELLMAPI_LOCAL_ENABLED && isSelfStoreUrl(rawSavedModels, req))
-      ? FREELLMAPI_LOCAL_MODELS_URL
-      : rawSavedModels || (isBuiltInLocalGatewayUrl(baseUrl) ? FREELLMAPI_LOCAL_MODELS_URL : '');
+    const isSavedBuiltIn = FREELLMAPI_LOCAL_ENABLED && isBuiltInLocalGatewayUrl(rawSavedBase);
+    const baseUrl = (recoveredSelf || isSavedBuiltIn) ? FREELLMAPI_LOCAL_URL : rawSavedBase;
+    const rawSavedModels = normalizeProviderUrlInput(String(saved.modelsUrl || '').trim());
+    const modelsUrl =
+      recoveredSelf ||
+      isSavedBuiltIn ||
+      (rawSavedModels && FREELLMAPI_LOCAL_ENABLED && isSelfStoreUrl(rawSavedModels, req))
+        ? FREELLMAPI_LOCAL_MODELS_URL
+        : rawSavedModels || (isBuiltInLocalGatewayUrl(baseUrl) ? FREELLMAPI_LOCAL_MODELS_URL : '');
     const apiKey = String(saved.apiKey || '').trim() || (isBuiltInLocalGatewayUrl(baseUrl) ? getEffectiveGatewayKey() : FREELLMAPI_API_KEY);
     const protocol = normalizeProviderProtocol(saved.protocol, baseUrl);
     const authHeader = normalizeProviderAuthHeader(saved.authHeader);
@@ -3500,7 +3559,7 @@ async function callAiProviderChat({ chatUrl, apiKey, authHeader, protocol, model
   let upstreamRes;
   let rawText = '';
   try {
-    upstreamRes = await fetch(chatUrl, {
+    upstreamRes = await fetchWithLoopbackIpv4Fallback(chatUrl, {
       method: 'POST',
       headers: buildProviderAuthHeaders(authHeader, apiKey, protocol),
       redirect: 'error',
@@ -3821,6 +3880,9 @@ app.post('/api/chat', async (req, res) => {
 
     const chatStartAt = Date.now();
     const runBuiltInInProcess = async (requestedModel) => {
+      if (FREELLMAPI_LOCAL_ENABLED && !localFreeLlmApiGateway.getStatus().running) {
+        await localFreeLlmApiGateway.start().catch(() => false);
+      }
       const gwRes = await localFreeLlmApiGateway.executeCompletion({
         model: requestedModel || 'auto',
         systemText: systemPrompt,
@@ -3831,7 +3893,7 @@ app.post('/api/chat', async (req, res) => {
       if (!gwRes.ok) {
         return {
           ok: false,
-          status: gwRes.status === 503 ? 503 : 502,
+          status: toProxySafeErrorStatus(gwRes.status),
           error: gwRes.error || 'Built-in FreeLLMAPI failed to respond.',
         };
       }
@@ -3889,9 +3951,10 @@ app.post('/api/chat', async (req, res) => {
       if (!isBuiltIn && !canFallbackToBuiltIn && FREELLMAPI_LOCAL_ENABLED && /530|502|offline|unreachable/i.test(errMsg)) {
         errMsg += ` Switch Base URL to built-in ${FREELLMAPI_LOCAL_URL} in Admin Panel and add an upstream API key.`;
       }
-      return res.status(result.status === 503 ? 503 : 502).json({
+      const safeStatus = toProxySafeErrorStatus(result.status);
+      return res.status(safeStatus).json({
         ok: false,
-        code: result.status === 503 ? 'NO_UPSTREAM_KEYS' : 'GATEWAY_ERROR',
+        code: safeStatus === 503 ? 'NO_UPSTREAM_KEYS' : 'GATEWAY_ERROR',
         error: errMsg,
       });
     }
@@ -3903,7 +3966,7 @@ app.post('/api/chat', async (req, res) => {
       latencyMs: Math.max(1, Number(result.latencyMs) || (Date.now() - chatStartAt)),
     });
   } catch (err) {
-    return res.status(502).json({
+    return res.status(424).json({
       ok: false,
       code: 'GATEWAY_ERROR',
       error: describeUpstreamFetchError(
@@ -3929,9 +3992,10 @@ app.put('/api/admin/ai-provider', requireAdmin, async (req, res) => {
     await hydrateCloudState(false);
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const name = sanitizeChatText(body.name || 'Freellmapi', 80) || 'Freellmapi';
-    const baseUrl = String(body.baseUrl || '').trim().slice(0, 400);
-    const isTargetBuiltIn = isBuiltInLocalGatewayUrl(baseUrl);
-    const rawModelsUrl = String(body.modelsUrl || '').trim().slice(0, 400);
+    const rawBaseUrl = normalizeProviderUrlInput(String(body.baseUrl || '').trim().slice(0, 400));
+    const isTargetBuiltIn = FREELLMAPI_LOCAL_ENABLED && isBuiltInLocalGatewayUrl(rawBaseUrl);
+    const baseUrl = isTargetBuiltIn ? FREELLMAPI_LOCAL_URL : rawBaseUrl;
+    const rawModelsUrl = normalizeProviderUrlInput(String(body.modelsUrl || '').trim().slice(0, 400));
     const modelsUrl = isTargetBuiltIn && (!rawModelsUrl || !isBuiltInLocalGatewayUrl(rawModelsUrl))
       ? FREELLMAPI_LOCAL_MODELS_URL
       : rawModelsUrl;
@@ -3944,6 +4008,9 @@ app.put('/api/admin/ai-provider', requireAdmin, async (req, res) => {
       if (!modelsSafety.ok) {
         return res.status(400).json({ ok: false, error: modelsSafety.error });
       }
+    }
+    if (isTargetBuiltIn && !localFreeLlmApiGateway.getStatus().running) {
+      await localFreeLlmApiGateway.start().catch(() => false);
     }
 
     const existing = aiProviderConfigState && typeof aiProviderConfigState === 'object' ? aiProviderConfigState : null;
@@ -4011,9 +4078,15 @@ app.post('/api/admin/ai-provider/use-builtin', requireAdmin, async (req, res) =>
       updatedAt: new Date().toISOString(),
     };
     await persistCloudAuthNow();
+    if (FREELLMAPI_LOCAL_ENABLED && !localFreeLlmApiGateway.getStatus().running) {
+      await localFreeLlmApiGateway.start().catch(() => false);
+    }
     return res.json({
       ok: true,
       provider: maskAiProviderConfig(getEffectiveAiProviderConfig(req)),
+      gateway: buildGatewayStatusWithKeyInfo(),
+      upstreams: localFreeLlmApiGateway.getPublicPoolSnapshot(),
+      allModels: buildAllModelsForReq(req),
     });
   } catch {
     return res.status(500).json({ ok: false, error: 'Failed to switch to built-in http://localhost:3001 gateway.' });
@@ -4056,18 +4129,23 @@ app.delete('/api/admin/ai-provider', requireAdmin, async (req, res) => {
 });
 
 app.post('/api/admin/ai-provider/models', requireAdmin, async (req, res) => {
+  let resolvedModelsUrl = '';
   try {
     await hydrateCloudState(false);
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const existing = getEffectiveAiProviderConfig(req);
-    const baseUrl = String(body.baseUrl || existing.baseUrl || '').trim();
-    const modelsUrlRaw = String(body.modelsUrl || existing.modelsUrl || '').trim();
+    const baseUrl = normalizeProviderUrlInput(String(body.baseUrl || existing.baseUrl || '').trim());
+    const modelsUrlRaw = normalizeProviderUrlInput(String(body.modelsUrl || existing.modelsUrl || '').trim());
     const isBaseBuiltIn = FREELLMAPI_LOCAL_ENABLED && isBuiltInLocalGatewayUrl(baseUrl);
     if (isBaseBuiltIn) {
+      if (!localFreeLlmApiGateway.getStatus().running) {
+        await localFreeLlmApiGateway.start().catch(() => false);
+      }
       const models = extractProviderModelsList(localFreeLlmApiGateway.buildModelsCatalog());
       return res.json({
         ok: true,
         modelsUrl: FREELLMAPI_LOCAL_MODELS_URL,
+        gatewayRunning: Boolean(localFreeLlmApiGateway.getStatus().running),
         count: models.length,
         models,
       });
@@ -4083,16 +4161,20 @@ app.post('/api/admin/ai-provider/models', requireAdmin, async (req, res) => {
         return res.status(400).json({ ok: false, error: baseSafety.error });
       }
     }
-    const resolvedModelsUrl = resolveProviderModelsUrl(baseUrl, modelsUrlRaw);
+    resolvedModelsUrl = resolveProviderModelsUrl(baseUrl, modelsUrlRaw);
     if (!resolvedModelsUrl) {
       return res.status(400).json({ ok: false, error: 'Enter a valid Base URL or Models URL first.' });
     }
 
     if (FREELLMAPI_LOCAL_ENABLED && isBuiltInLocalGatewayUrl(resolvedModelsUrl)) {
+      if (!localFreeLlmApiGateway.getStatus().running) {
+        await localFreeLlmApiGateway.start().catch(() => false);
+      }
       const models = extractProviderModelsList(localFreeLlmApiGateway.buildModelsCatalog());
       return res.json({
         ok: true,
-        modelsUrl: resolvedModelsUrl,
+        modelsUrl: FREELLMAPI_LOCAL_MODELS_URL,
+        gatewayRunning: Boolean(localFreeLlmApiGateway.getStatus().running),
         count: models.length,
         models,
       });
@@ -4107,7 +4189,7 @@ app.post('/api/admin/ai-provider/models', requireAdmin, async (req, res) => {
     let upstreamRes;
     let rawText = '';
     try {
-      upstreamRes = await fetch(resolvedModelsUrl, {
+      upstreamRes = await fetchWithLoopbackIpv4Fallback(resolvedModelsUrl, {
         method: 'GET',
         headers: buildProviderAuthHeaders(authHeader, apiKey, protocol),
         redirect: 'error',
@@ -4120,7 +4202,7 @@ app.post('/api/admin/ai-provider/models', requireAdmin, async (req, res) => {
 
     const contentType = upstreamRes.headers.get('content-type') || '';
     if (!upstreamRes.ok) {
-      return res.status(502).json({
+      return res.status(toProxySafeErrorStatus(upstreamRes.status)).json({
         ok: false,
         error: extractUpstreamErrorMessage(rawText, upstreamRes.status, contentType),
       });
@@ -4130,7 +4212,7 @@ app.post('/api/admin/ai-provider/models', requireAdmin, async (req, res) => {
     try {
       payload = rawText ? JSON.parse(rawText) : null;
     } catch {
-      return res.status(502).json({
+      return res.status(424).json({
         ok: false,
         error: looksLikeHtmlPayload(rawText, contentType)
           ? 'Models URL returned an HTML webpage instead of JSON. Check that Base URL is your FreeLLMAPI gateway.'
@@ -4146,15 +4228,12 @@ app.post('/api/admin/ai-provider/models', requireAdmin, async (req, res) => {
       models,
     });
   } catch (err) {
-    return res.status(502).json({
+    return res.status(424).json({
       ok: false,
       error: describeUpstreamFetchError(
         err,
         'Unable to reach the Models URL from the server.',
-        resolveProviderModelsUrl(
-          String((req.body && req.body.baseUrl) || getEffectiveAiProviderConfig(req).baseUrl || ''),
-          String((req.body && req.body.modelsUrl) || getEffectiveAiProviderConfig(req).modelsUrl || '')
-        )
+        resolvedModelsUrl
       ),
     });
   }
@@ -4166,7 +4245,9 @@ app.post('/api/admin/ai-provider/test', requireAdmin, async (req, res) => {
     await hydrateCloudState(false);
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const existing = getEffectiveAiProviderConfig(req);
-    const baseUrl = String(body.baseUrl || existing.baseUrl || '').trim();
+    const rawBaseUrl = normalizeProviderUrlInput(String(body.baseUrl || existing.baseUrl || '').trim());
+    const isTargetBuiltIn = FREELLMAPI_LOCAL_ENABLED && isBuiltInLocalGatewayUrl(rawBaseUrl);
+    const baseUrl = isTargetBuiltIn ? FREELLMAPI_LOCAL_URL : rawBaseUrl;
     const baseSafety = checkProviderUrlSafety(baseUrl, req, 'Base URL');
     if (!baseSafety.ok) {
       return res.status(400).json({ ok: false, error: baseSafety.error });
@@ -4185,6 +4266,9 @@ app.post('/api/admin/ai-provider/test', requireAdmin, async (req, res) => {
       FREELLMAPI_LOCAL_ENABLED &&
       (isBuiltInLocalGatewayUrl(baseUrl) || isBuiltInLocalGatewayUrl(chatUrl))
     ) {
+      if (!localFreeLlmApiGateway.getStatus().running) {
+        await localFreeLlmApiGateway.start().catch(() => false);
+      }
       const startedAt = Date.now();
       const gwRes = await localFreeLlmApiGateway.executeCompletion({
         model,
@@ -4195,14 +4279,16 @@ app.post('/api/admin/ai-provider/test', requireAdmin, async (req, res) => {
       });
       const latencyMs = Math.max(0, Date.now() - startedAt);
       if (!gwRes.ok) {
-        return res.status(gwRes.status === 503 ? 503 : 502).json({
+        return res.status(toProxySafeErrorStatus(gwRes.status)).json({
           ok: false,
+          gatewayRunning: Boolean(localFreeLlmApiGateway.getStatus().running),
           latencyMs,
           error: gwRes.error,
         });
       }
       return res.json({
         ok: true,
+        gatewayRunning: Boolean(localFreeLlmApiGateway.getStatus().running),
         model: gwRes.model || model,
         latencyMs,
         reply: sanitizeChatText(gwRes.text, 120),
@@ -4222,7 +4308,7 @@ app.post('/api/admin/ai-provider/test', requireAdmin, async (req, res) => {
     });
 
     if (!result.ok) {
-      return res.status(502).json({
+      return res.status(toProxySafeErrorStatus(result.status)).json({
         ok: false,
         latencyMs: result.latencyMs,
         error: result.error,
@@ -4236,7 +4322,7 @@ app.post('/api/admin/ai-provider/test', requireAdmin, async (req, res) => {
       reply: sanitizeChatText(result.reply, 120),
     });
   } catch (err) {
-    return res.status(502).json({
+    return res.status(424).json({
       ok: false,
       error: describeUpstreamFetchError(err, 'Unable to reach the provider gateway.', chatUrl),
     });
@@ -4363,8 +4449,15 @@ app.post('/api/admin/freellmapi/upstreams', requireAdmin, async (req, res) => {
     if (!apiKey) {
       return res.status(400).json({ ok: false, error: 'Enter the upstream provider API key.' });
     }
+    const normalizedBaseUrl = normalizeProviderUrlInput(body.baseUrl || '');
     if (rawType === 'custom-openai' || rawType === 'freellmapi' || rawType === 'claude-code-freellmapi') {
-      const normalizedCustom = normalizeGatewayUpstreamEntry({ ...body, type: rawType, apiKey });
+      if (isBuiltInLocalGatewayUrl(normalizedBaseUrl)) {
+        return res.status(400).json({
+          ok: false,
+          error: `${FREELLMAPI_LOCAL_URL} is already the built-in FreeLLMAPI server (do not add it inside its own upstream pool). Save your freellmapi-... key in the Universal API Key box above, then add a real upstream key (Gemini, Groq, OpenRouter, or an external HTTPS gateway).`,
+        });
+      }
+      const normalizedCustom = normalizeGatewayUpstreamEntry({ ...body, baseUrl: normalizedBaseUrl, type: rawType, apiKey });
       if (!normalizedCustom) {
         return res.status(400).json({
           ok: false,
@@ -4379,7 +4472,7 @@ app.post('/api/admin/freellmapi/upstreams', requireAdmin, async (req, res) => {
     const entry = normalizeGatewayUpstreamEntry({
       type: rawType,
       label: body.label,
-      baseUrl: body.baseUrl,
+      baseUrl: normalizedBaseUrl,
       authHeader: body.authHeader,
       defaultModel: body.defaultModel,
       apiKey,
@@ -4513,7 +4606,7 @@ app.post('/api/admin/freellmapi/upstreams/:id/models', requireAdmin, async (req,
       allModels: buildAllModelsForReq(req),
     });
   } catch {
-    return res.status(502).json({ ok: false, error: 'Unable to fetch models for this API key.' });
+    return res.status(424).json({ ok: false, error: 'Unable to fetch models for this API key.' });
   }
 });
 
@@ -4545,7 +4638,7 @@ app.post('/api/admin/freellmapi/models/refresh', requireAdmin, async (req, res) 
       allModels: buildAllModelsForReq(req),
     });
   } catch {
-    return res.status(502).json({ ok: false, error: 'Unable to refresh models across API keys.' });
+    return res.status(424).json({ ok: false, error: 'Unable to refresh models across API keys.' });
   }
 });
 
@@ -4593,7 +4686,7 @@ app.post('/api/admin/freellmapi/models/check', requireAdmin, async (req, res) =>
       },
     });
   } catch {
-    return res.status(502).json({ ok: false, error: 'Unable to check Online/Offline status across models.' });
+    return res.status(424).json({ ok: false, error: 'Unable to check Online/Offline status across models.' });
   }
 });
 
@@ -4607,7 +4700,7 @@ app.post('/api/admin/freellmapi/upstreams/:id/test', requireAdmin, async (req, r
     const result = await localFreeLlmApiGateway.testUpstreamById(id, specificModel);
     const allModels = buildAllModelsForReq(req);
     if (!result.ok) {
-      return res.status(result.status === 404 ? 404 : 502).json({
+      return res.status(toProxySafeErrorStatus(result.status)).json({
         ok: false,
         latencyMs: result.latencyMs || 0,
         error: result.error || 'Upstream test failed.',
@@ -4626,7 +4719,7 @@ app.post('/api/admin/freellmapi/upstreams/:id/test', requireAdmin, async (req, r
       allModels,
     });
   } catch {
-    return res.status(502).json({ ok: false, error: 'Unable to test upstream key.' });
+    return res.status(424).json({ ok: false, error: 'Unable to test upstream key.' });
   }
 });
 

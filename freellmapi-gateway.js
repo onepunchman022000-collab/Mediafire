@@ -672,8 +672,11 @@ async function callGeminiUpstream(upstream, { model, systemText, messages, maxTo
         lastStatus = errStatus;
         lastError = cleanErr;
       }
-      if (errStatus === 401 || errStatus === 403 || errStatus === 429) {
-        return { ok: false, status: errStatus, error: cleanErr };
+      const isBadApiKey =
+        errStatus === 400 &&
+        /api.?key.*(not valid|invalid|expired|missing)|API_KEY_INVALID|INVALID_ARGUMENT.*key/i.test(cleanErr);
+      if (errStatus === 401 || errStatus === 403 || errStatus === 429 || isBadApiKey) {
+        return { ok: false, status: isBadApiKey ? 401 : errStatus, error: cleanErr };
       }
     } finally {
       clearTimeout(timer);
@@ -850,7 +853,9 @@ export function createBuiltInFreeLlmApiGateway({
 }) {
   const cooldownMap = new Map();
   let httpServer = null;
+  let httpServerV6 = null;
   let listening = false;
+  let listeningV6 = false;
   let lastBindError = '';
 
   const envModelsCache = new Map();
@@ -1338,6 +1343,7 @@ export function createBuiltInFreeLlmApiGateway({
     }
 
     const errors = [];
+    const statuses = [];
     const totalStarted = Date.now();
     const totalBudgetMs = 22000;
     for (let i = 0; i < ordered.length; i += 1) {
@@ -1356,12 +1362,24 @@ export function createBuiltInFreeLlmApiGateway({
       if (result.ok) {
         return result;
       }
+      if (Number(result.status) > 0) statuses.push(Number(result.status));
       errors.push(`${upstream.label}: ${result.error}`);
     }
 
+    const firstStatus = statuses[0] || 502;
+    const preservedStatus =
+      firstStatus === 400 ||
+      firstStatus === 401 ||
+      firstStatus === 403 ||
+      firstStatus === 404 ||
+      firstStatus === 429 ||
+      firstStatus === 503
+        ? firstStatus
+        : 502;
+
     return {
       ok: false,
-      status: 502,
+      status: preservedStatus,
       error: errors[0] || 'All configured upstream AI providers failed.',
     };
   }
@@ -1589,16 +1607,39 @@ export function createBuiltInFreeLlmApiGateway({
   }
 
   function start() {
-    if (httpServer) return Promise.resolve(true);
+    if (httpServer && listening) return Promise.resolve(true);
+    if (httpServer) {
+      try { httpServer.close(); } catch {}
+      httpServer = null;
+    }
     return new Promise((resolve) => {
-      httpServer = gwApp.listen(port, '127.0.0.1', () => {
+      const srv = gwApp.listen(port, '127.0.0.1', () => {
+        httpServer = srv;
         listening = true;
         lastBindError = '';
         console.log(`Built-in FreeLLMAPI Gateway listening on http://127.0.0.1:${port}`);
+        // Optional IPv6 loopback listener so http://localhost:<port> works even when localhost resolves to ::1
+        if (!httpServerV6) {
+          try {
+            const v6Srv = gwApp.listen({ port, host: '::1', ipv6Only: true }, () => {
+              httpServerV6 = v6Srv;
+              listeningV6 = true;
+              console.log(`Built-in FreeLLMAPI Gateway listening on http://[::1]:${port}`);
+            });
+            v6Srv.on('error', () => {
+              listeningV6 = false;
+              httpServerV6 = null;
+            });
+          } catch {
+            listeningV6 = false;
+            httpServerV6 = null;
+          }
+        }
         resolve(true);
       });
-      httpServer.on('error', (err) => {
+      srv.on('error', (err) => {
         listening = false;
+        httpServer = null;
         lastBindError = err && err.code ? err.code : 'BIND_ERROR';
         console.warn(`Built-in FreeLLMAPI Gateway failed on 127.0.0.1:${port} (${lastBindError})`);
         resolve(false);
@@ -1607,14 +1648,30 @@ export function createBuiltInFreeLlmApiGateway({
   }
 
   function close() {
-    if (!httpServer) return Promise.resolve();
-    return new Promise((resolve) => {
-      httpServer.close(() => {
-        listening = false;
-        httpServer = null;
-        resolve();
-      });
-    });
+    const tasks = [];
+    if (httpServer) {
+      tasks.push(
+        new Promise((resolve) => {
+          httpServer.close(() => {
+            listening = false;
+            httpServer = null;
+            resolve();
+          });
+        })
+      );
+    }
+    if (httpServerV6) {
+      tasks.push(
+        new Promise((resolve) => {
+          httpServerV6.close(() => {
+            listeningV6 = false;
+            httpServerV6 = null;
+            resolve();
+          });
+        })
+      );
+    }
+    return tasks.length > 0 ? Promise.all(tasks) : Promise.resolve();
   }
 
   function getStatus() {
@@ -1628,7 +1685,7 @@ export function createBuiltInFreeLlmApiGateway({
       ? Math.min(...verifiedOnline.map((m) => m.latencyMs))
       : 0;
     return {
-      running: listening,
+      running: Boolean(listening || listeningV6),
       port,
       url: `http://localhost:${port}`,
       modelsUrl: `http://localhost:${port}/v1/models`,

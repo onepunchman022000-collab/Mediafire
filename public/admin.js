@@ -3823,8 +3823,23 @@
     syncClaudeCodeModalPreview();
   }
 
+  function normalizeClientProviderUrl(rawUrl) {
+    let input = String(rawUrl || '').trim();
+    if (!input) return '';
+    if (/^https?:\/{0,1}(?!\/)/i.test(input)) {
+      input = input.replace(/^(https?):\/?/i, '$1://');
+    } else if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(input)) {
+      if (/^(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(input)) {
+        input = 'http://' + input;
+      } else if (/^[a-z0-9.-]+\.[a-z]{2,}(:\d+)?(\/|$)/i.test(input)) {
+        input = 'https://' + input;
+      }
+    }
+    return input;
+  }
+
   function isSelfStoreClientUrl(rawUrl) {
-    const trimmed = String(rawUrl || '').trim();
+    const trimmed = normalizeClientProviderUrl(rawUrl);
     if (!trimmed) return false;
     try {
       const parsed = new URL(trimmed);
@@ -3838,14 +3853,27 @@
     }
   }
 
+  function isBuiltInLocalClientUrl(rawUrl) {
+    const trimmed = normalizeClientProviderUrl(rawUrl);
+    if (!trimmed) return false;
+    try {
+      const parsed = new URL(trimmed);
+      const host = String(parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+      const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+      return (host === 'localhost' || host === '127.0.0.1') && port === '3001';
+    } catch {
+      return false;
+    }
+  }
+
   function validateClientProviderUrl(rawUrl, fieldLabel) {
-    const trimmed = String(rawUrl || '').trim();
+    const trimmed = normalizeClientProviderUrl(rawUrl);
     if (!trimmed) return '';
     let parsed;
     try {
       parsed = new URL(trimmed);
     } catch {
-      return 'Enter a valid http:// or https:// ' + fieldLabel + '.';
+      return 'Enter a valid http:// or https:// ' + fieldLabel + ' (for example http://localhost:3001).';
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return fieldLabel + ' must start with http:// or https://.';
@@ -3886,8 +3914,14 @@
     if (res.status === 404) {
       return { data: null, error: 'Backend API route not found (HTTP 404). Redeploy the latest server.js on Render.' };
     }
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      return {
+        data: null,
+        error: 'Server proxy error (HTTP ' + res.status + '). Use built-in http://localhost:3001 with a valid upstream API key (Gemini/Groq/OpenRouter) or check Render logs.',
+      };
+    }
     if (res.status >= 500) {
-      return { data: null, error: 'Server/proxy returned HTTP ' + res.status + '. Check Render logs or try again.' };
+      return { data: null, error: 'Server returned HTTP ' + res.status + '. Check Render logs or try again.' };
     }
     const snippet = raw.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
     return {
@@ -4177,8 +4211,12 @@
   async function fetchProviderModelsList() {
     const btn = document.getElementById('ai-prov-fetch-models-btn');
     const statusEl = document.getElementById('ai-prov-fetch-status');
-    const baseUrl = document.getElementById('ai-prov-base-url').value.trim();
-    const modelsUrl = document.getElementById('ai-prov-models-url').value.trim();
+    const baseInpEl = document.getElementById('ai-prov-base-url');
+    const modelsInpEl = document.getElementById('ai-prov-models-url');
+    const baseUrl = normalizeClientProviderUrl(baseInpEl ? baseInpEl.value : '');
+    const modelsUrl = normalizeClientProviderUrl(modelsInpEl ? modelsInpEl.value : '');
+    if (baseInpEl && baseUrl) baseInpEl.value = baseUrl;
+    if (modelsInpEl && modelsUrl) modelsInpEl.value = modelsUrl;
     const apiKey = document.getElementById('ai-prov-api-key').value.trim();
     const protocol = document.getElementById('ai-prov-protocol').value;
     const provName = document.getElementById('ai-prov-name').value.trim() || 'Freellmapi';
@@ -4255,7 +4293,11 @@
     const statusEl = document.getElementById('ai-prov-test-status');
     const modal = document.getElementById('ai-provider-modal');
     const fromModal = modal && !modal.hidden;
-    const baseUrl = fromModal ? document.getElementById('ai-prov-base-url').value.trim() : aiProviderState.baseUrl;
+    const baseInpEl = document.getElementById('ai-prov-base-url');
+    const baseUrl = fromModal
+      ? normalizeClientProviderUrl(baseInpEl ? baseInpEl.value : '')
+      : normalizeClientProviderUrl(aiProviderState.baseUrl);
+    if (fromModal && baseInpEl && baseUrl) baseInpEl.value = baseUrl;
     const apiKey = fromModal ? document.getElementById('ai-prov-api-key').value.trim() : '';
     const protocol = fromModal ? document.getElementById('ai-prov-protocol').value : aiProviderState.protocol;
     const authHeader = fromModal ? aiDraftAuthHeader : aiProviderState.authHeader;
@@ -4333,8 +4375,12 @@
     e.preventDefault();
     const saveBtn = document.getElementById('ai-prov-save-btn');
     const name = document.getElementById('ai-prov-name').value.trim() || 'Freellmapi';
-    const baseUrl = document.getElementById('ai-prov-base-url').value.trim();
-    const modelsUrl = document.getElementById('ai-prov-models-url').value.trim();
+    const baseInpEl = document.getElementById('ai-prov-base-url');
+    const modelsInpEl = document.getElementById('ai-prov-models-url');
+    const baseUrl = normalizeClientProviderUrl(baseInpEl ? baseInpEl.value : '');
+    const modelsUrl = normalizeClientProviderUrl(modelsInpEl ? modelsInpEl.value : '');
+    if (baseInpEl && baseUrl) baseInpEl.value = baseUrl;
+    if (modelsInpEl && modelsUrl) modelsInpEl.value = modelsUrl;
     const apiKey = document.getElementById('ai-prov-api-key').value.trim();
     const protocol = document.getElementById('ai-prov-protocol').value;
 
@@ -4415,6 +4461,10 @@
           return;
         }
         aiProviderState = parsed.data.provider;
+        if (parsed.data.gateway || Array.isArray(parsed.data.upstreams) || Array.isArray(parsed.data.allModels)) {
+          applyGatewayResponseState(parsed.data);
+          renderGatewayUpstreams();
+        }
         renderAiProviderSummary();
         renderAllModelsStatusCatalog();
         showToast('Switched to built-in http://localhost:3001 with all Claude Code models!', 'ok');
@@ -4477,9 +4527,21 @@
   const aiBaseUrlInp = document.getElementById('ai-prov-base-url');
   if (aiBaseUrlInp) {
     aiBaseUrlInp.addEventListener('input', () => {
-      const v = aiBaseUrlInp.value.trim();
+      const v = normalizeClientProviderUrl(aiBaseUrlInp.value);
       const modelsInp = document.getElementById('ai-prov-models-url');
-      if (modelsInp && /^https?:\/\/(localhost|127\.0\.0\.1):3001(\/.*)?$/i.test(v)) {
+      if (modelsInp && isBuiltInLocalClientUrl(v)) {
+        modelsInp.value = DEFAULT_LOCAL_FREELLMAPI_URL + '/v1/models';
+      }
+      syncClaudeCodeModalPreview();
+    });
+    aiBaseUrlInp.addEventListener('blur', () => {
+      const normalized = normalizeClientProviderUrl(aiBaseUrlInp.value);
+      if (normalized && normalized !== aiBaseUrlInp.value.trim()) {
+        aiBaseUrlInp.value = normalized;
+      }
+      const modelsInp = document.getElementById('ai-prov-models-url');
+      if (modelsInp && isBuiltInLocalClientUrl(normalized)) {
+        aiBaseUrlInp.value = DEFAULT_LOCAL_FREELLMAPI_URL;
         modelsInp.value = DEFAULT_LOCAL_FREELLMAPI_URL + '/v1/models';
       }
       syncClaudeCodeModalPreview();
@@ -5417,7 +5479,8 @@
     const type = typeEl ? typeEl.value : 'claude-code-freellmapi';
     const apiKey = keyEl ? keyEl.value.trim() : '';
     const defaultModel = modelEl ? modelEl.value.trim() : '';
-    const baseUrl = customUrlEl ? customUrlEl.value.trim() : '';
+    const baseUrl = normalizeClientProviderUrl(customUrlEl ? customUrlEl.value : '');
+    if (customUrlEl && baseUrl) customUrlEl.value = baseUrl;
     const authHeader = (type === 'claude-code-freellmapi' && authHeaderEl) ? authHeaderEl.value : 'bearer';
 
     if (!apiKey) {
@@ -5432,6 +5495,14 @@
           : type === 'freellmapi'
             ? 'Enter your external FreeLLMAPI HTTPS Base URL (or save your localhost:3001 key in the FreeLLMAPI Universal Key box above).'
             : 'Enter a valid HTTPS Custom OpenAI endpoint URL.',
+        'err'
+      );
+      return;
+    }
+    if ((type === 'custom-openai' || type === 'freellmapi' || type === 'claude-code-freellmapi') && isBuiltInLocalClientUrl(baseUrl)) {
+      setBanner(
+        'ai-gw-banner',
+        'http://localhost:3001 is already the built-in FreeLLMAPI server. Save your freellmapi-... key in the Universal API Key box above, then add an upstream key (Gemini, Groq, OpenRouter, or an external HTTPS URL).',
         'err'
       );
       return;
