@@ -4783,10 +4783,27 @@
     }
   }
 
-  function createModelStatusTag(online, reasonText) {
+  function formatPingClass(latencyMs) {
+    const ms = Number(latencyMs) || 0;
+    if (ms <= 0) return '';
+    if (ms < 650) return ' is-ping-fast';
+    if (ms < 1800) return ' is-ping-mid';
+    return ' is-ping-slow';
+  }
+
+  function createModelStatusTag(online, reasonText, latencyMs, verified) {
     const tag = document.createElement('span');
-    tag.className = 'ai-model-status-tag ' + (online ? 'is-online' : 'is-offline');
-    tag.textContent = online ? 'Online' : 'Offline';
+    const ms = Math.round(Number(latencyMs) || 0);
+    if (!online) {
+      tag.className = 'ai-model-status-tag is-offline';
+      tag.textContent = 'Offline';
+    } else if (verified && ms > 0) {
+      tag.className = 'ai-model-status-tag is-online tabular mono' + formatPingClass(ms);
+      tag.textContent = 'Online · ' + ms + ' ms';
+    } else {
+      tag.className = 'ai-model-status-tag is-unverified';
+      tag.textContent = 'Online · Unchecked';
+    }
     if (reasonText) {
       tag.title = reasonText;
     }
@@ -4802,13 +4819,39 @@
     const activeStoreModel = String((aiProviderState && aiProviderState.activeModel) || '').trim();
     const normalizedRows = allRows.map((row) => ({
       ...row,
+      latencyMs: Number(row.latencyMs || row.pingMs) || 0,
+      verified: Boolean(row.verified),
       isStoreActive: activeStoreModel ? row.id === activeStoreModel : Boolean(row.isStoreActive),
     }));
 
+    // Keep auto first, then verified Online sorted fastest real ping ms first, then unverified, then Offline
+    normalizedRows.sort((a, b) => {
+      if (a.id === 'auto' && b.id !== 'auto') return -1;
+      if (b.id === 'auto' && a.id !== 'auto') return 1;
+      const rank = (r) => {
+        if (r.online && r.verified && r.latencyMs > 0) return 0;
+        if (r.online) return 1;
+        return 2;
+      };
+      const ra = rank(a);
+      const rb = rank(b);
+      if (ra !== rb) return ra - rb;
+      if (ra === 0 && a.latencyMs !== b.latencyMs) return a.latencyMs - b.latencyMs;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
+
     const onlineCount = normalizedRows.filter((r) => Boolean(r.online)).length;
     const offlineCount = Math.max(0, normalizedRows.length - onlineCount);
+    const verifiedOnline = normalizedRows.filter((r) => Boolean(r.online && r.verified && r.latencyMs > 0));
+    const fastestMs = verifiedOnline.length > 0
+      ? Math.min(...verifiedOnline.map((r) => r.latencyMs))
+      : 0;
     if (countsEl) {
-      countsEl.textContent = normalizedRows.length + ' Total · ' + onlineCount + ' Online · ' + offlineCount + ' Offline';
+      countsEl.textContent =
+        normalizedRows.length + ' Total · ' +
+        onlineCount + ' Online · ' +
+        offlineCount + ' Offline · Fastest: ' +
+        (fastestMs > 0 ? Math.round(fastestMs) + ' ms' : '— ms');
     }
 
     const q = String(aiAllModelsSearch || '').trim().toLowerCase();
@@ -4830,7 +4873,7 @@
       empty.className = 'photo-hint';
       empty.style.padding = '10px 2px';
       empty.textContent = normalizedRows.length === 0
-        ? 'No models loaded yet. Add an API key below or click Check Online / Offline.'
+        ? 'No models loaded yet. Add an API key below or click Ping All Models (ms).'
         : 'No models match this status filter or search query.';
       listEl.appendChild(empty);
       return;
@@ -4850,7 +4893,7 @@
       nameEl.className = 'ai-gw-model-name';
       nameEl.textContent = m.name && m.name !== m.id ? m.name : m.id;
 
-      nameRow.appendChild(createModelStatusTag(Boolean(m.online), m.statusReason || ''));
+      nameRow.appendChild(createModelStatusTag(Boolean(m.online), m.statusReason || '', m.latencyMs, m.verified));
       nameRow.appendChild(nameEl);
 
       const idEl = document.createElement('div');
@@ -4875,7 +4918,7 @@
       testBtn.style.minHeight = '30px';
       testBtn.style.padding = '4px 9px';
       testBtn.style.fontSize = '12px';
-      testBtn.textContent = 'Test';
+      testBtn.textContent = 'Ping';
       testBtn.addEventListener('click', () => void testGatewayUpstream(m.upstreamId || 'builtin-router', testBtn, m.id));
       actions.appendChild(testBtn);
 
@@ -4994,7 +5037,7 @@
       nameEl.className = 'ai-gw-model-name';
       nameEl.textContent = m.name && m.name !== m.id ? m.name : m.id;
 
-      nameRow.appendChild(createModelStatusTag(isOnline, m.statusReason || ''));
+      nameRow.appendChild(createModelStatusTag(isOnline, m.statusReason || '', m.latencyMs || m.pingMs || 0, Boolean(m.verified)));
       nameRow.appendChild(nameEl);
 
       const idEl = document.createElement('div');
@@ -5019,7 +5062,7 @@
       testBtn.style.minHeight = '30px';
       testBtn.style.padding = '4px 9px';
       testBtn.style.fontSize = '12px';
-      testBtn.textContent = 'Test';
+      testBtn.textContent = 'Ping';
       testBtn.addEventListener('click', () => void testGatewayUpstream(u.id, testBtn, m.id));
       actions.appendChild(testBtn);
 
@@ -5099,7 +5142,7 @@
       nameEl.className = 'ai-gw-row-name';
       nameEl.textContent = (u.label || u.type) + ' · ' + (u.defaultModel || 'auto');
 
-      nameRow.appendChild(createModelStatusTag(isOnline, u.statusReason || ''));
+      nameRow.appendChild(createModelStatusTag(isOnline, u.statusReason || '', u.latencyMs || u.pingMs || 0, Boolean(u.verified)));
       nameRow.appendChild(nameEl);
 
       const metaParts = [];
@@ -5301,7 +5344,11 @@
   }
 
   async function checkAllModelsOnlineOffline(btn) {
-    if (btn) btn.disabled = true;
+    const prevLabel = btn ? btn.textContent : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Pinging...';
+    }
     setBanner('ai-gw-banner', '', '');
     try {
       const res = await fetch('/api/admin/freellmapi/models/check', {
@@ -5324,11 +5371,17 @@
       renderAllModelsStatusCatalog();
       renderAiProviderSummary();
       const s = data.summary || {};
-      showToast('Checked: ' + (Number(s.online) || 0) + ' Online · ' + (Number(s.offline) || 0) + ' Offline', 'ok');
+      const fastestPart = (Number(s.fastestPingMs) || 0) > 0
+        ? ' · Fastest ' + Math.round(Number(s.fastestPingMs)) + ' ms'
+        : '';
+      showToast('Pinged: ' + (Number(s.online) || 0) + ' Online · ' + (Number(s.offline) || 0) + ' Offline' + fastestPart, 'ok');
     } catch {
       setBanner('ai-gw-banner', 'Network error checking Online/Offline status.', 'err');
     } finally {
-      if (btn) btn.disabled = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = prevLabel || 'Ping All Models (ms)';
+      }
     }
   }
 
@@ -5482,7 +5535,11 @@
   }
 
   async function testGatewayUpstream(id, btn, modelId) {
-    if (btn) btn.disabled = true;
+    const prevLabel = btn ? btn.textContent : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Pinging...';
+    }
     setBanner('ai-gw-banner', '', '');
     try {
       const res = await fetch('/api/admin/freellmapi/upstreams/' + encodeURIComponent(id) + '/test', {
@@ -5509,13 +5566,16 @@
         showToast(msg, 'err');
         return;
       }
-      const okMsg = 'Online (' + data.latencyMs + ' ms) · ' + (data.model || modelId || '') + ': ' + (data.reply || 'OK');
+      const okMsg = 'Online · ' + Math.round(Number(data.latencyMs) || 1) + ' ms · ' + (data.model || modelId || '') + ': ' + (data.reply || 'OK');
       setBanner('ai-gw-banner', okMsg, 'ok');
-      showToast((data.model || 'Model') + ' Online (' + data.latencyMs + ' ms)!', 'ok');
+      showToast((data.model || 'Model') + ' Online · ' + Math.round(Number(data.latencyMs) || 1) + ' ms!', 'ok');
     } catch {
       setBanner('ai-gw-banner', 'Network error testing upstream key.', 'err');
     } finally {
-      if (btn) btn.disabled = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = prevLabel || 'Ping';
+      }
     }
   }
 

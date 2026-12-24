@@ -2877,12 +2877,13 @@ app.use((_req, res, next) => {
   next();
 });
 
-app.get('/admin', (_req, res) => {
+app.get(['/aaadminpanel', '/aaadminpanel/'], (_req, res) => {
+  res.setHeader('Cache-Control', 'no-cache');
   res.sendFile(path.join(__dirname, 'public', 'admin.html'));
 });
 
-app.get('/admin/', (_req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'admin.html'));
+app.get(['/admin', '/admin/', '/admin.html'], (_req, res) => {
+  res.status(404).type('text/plain').send('Not Found');
 });
 
 if (FREELLMAPI_LOCAL_ENABLED) {
@@ -3696,17 +3697,24 @@ app.get('/api/chat/status', async (req, res) => {
       configured &&
       ((gwStatus.onlineUpstreams || 0) > 0 || (cfg.configured && cfg.chatUrl && !isBuiltInLocalGatewayUrl(cfg.baseUrl)))
     );
+    const activeModel = configured ? (cfg.activeModel || 'auto') : '';
+    const activePing = localFreeLlmApiGateway.getActiveModelPing(activeModel || 'auto');
     const driveCtx = buildGoogleDriveAssistantContext();
     return res.json({
       ok: true,
       configured,
-      activeModel: configured ? (cfg.activeModel || 'auto') : '',
+      activeModel,
       activeModelOnline,
+      activeModelLatencyMs: activePing.latencyMs || 0,
+      activeModelVerified: Boolean(activePing.verified),
+      fastestOnlinePingMs: activePing.fastestPingMs || 0,
       builtInGatewayRunning: Boolean(gwStatus.running || FREELLMAPI_LOCAL_ENABLED),
       activeUpstreams: gwStatus.activeUpstreams,
       modelsSummary: {
         total: Number(gwStatus.modelCount) || 0,
         online: Number(gwStatus.onlineModels) || 0,
+        verified: Number(gwStatus.verifiedOnlineModels) || 0,
+        fastestPingMs: Number(gwStatus.fastestPingMs) || 0,
         offline: Number(gwStatus.offlineModels) || 0,
       },
       storageMode: 'GOOGLE_DRIVE',
@@ -3811,6 +3819,7 @@ app.post('/api/chat', async (req, res) => {
       googleDriveContext
     );
 
+    const chatStartAt = Date.now();
     const runBuiltInInProcess = async (requestedModel) => {
       const gwRes = await localFreeLlmApiGateway.executeCompletion({
         model: requestedModel || 'auto',
@@ -3830,6 +3839,7 @@ app.post('/api/chat', async (req, res) => {
         ok: true,
         reply: gwRes.text,
         model: gwRes.model || requestedModel || 'auto',
+        latencyMs: Math.max(1, Number(gwRes.latencyMs) || (Date.now() - chatStartAt)),
       };
     };
 
@@ -3890,6 +3900,7 @@ app.post('/api/chat', async (req, res) => {
       ok: true,
       reply: result.reply,
       model: result.model,
+      latencyMs: Math.max(1, Number(result.latencyMs) || (Date.now() - chatStartAt)),
     });
   } catch (err) {
     return res.status(502).json({
@@ -4564,6 +4575,10 @@ app.post('/api/admin/freellmapi/models/check', requireAdmin, async (req, res) =>
     await persistCloudAuthNow();
     const allModels = buildAllModelsForReq(req);
     const online = allModels.filter((m) => m.online).length;
+    const verifiedOnline = allModels.filter((m) => m.online && m.verified && m.latencyMs > 0);
+    const fastestPingMs = verifiedOnline.length > 0
+      ? Math.min(...verifiedOnline.map((m) => m.latencyMs))
+      : 0;
     return res.json({
       ok: true,
       gateway: buildGatewayStatusWithKeyInfo(),
@@ -4572,6 +4587,8 @@ app.post('/api/admin/freellmapi/models/check', requireAdmin, async (req, res) =>
       summary: {
         total: allModels.length,
         online,
+        verified: verifiedOnline.length,
+        fastestPingMs,
         offline: Math.max(0, allModels.length - online),
       },
     });

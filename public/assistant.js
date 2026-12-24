@@ -32,6 +32,7 @@
       calloutHi: 'Hi! How can I help you?',
       calloutSub: "I'm Ai Assistant DarkRed Mediafire Store",
       authorLabel: 'Ai Assistant · DarkRed Mediafire Store',
+      replyingFromPrefix: 'Replying from',
       welcomeStore: 'Ask about Mods, APKs, XAPKs, ZIPs, LUA scripts, file sizes, or installation help in any language.',
       welcomeMod: 'Ask anything about "{mod}", file size, download steps, or other Store releases in any language.',
       langMenuTitle: 'Change All Language',
@@ -70,6 +71,7 @@
       calloutHi: 'Hi! How can I help you?',
       calloutSub: "I'm Ai Assistant DarkRed Mediafire Store",
       authorLabel: 'Ai Assistant · DarkRed Mediafire Store',
+      replyingFromPrefix: 'កំពុងឆ្លើយតបពី',
       welcomeStore: 'សួរអំពី Mods, APK, XAPK, ZIP, ស្គ្រីប LUA, ទំហំឯកសារ ឬរបៀបដំឡើង។',
       welcomeMod: 'សួរអ្វីក៏បានអំពី "{mod}", ទំហំឯកសារ, របៀបទាញយក ឬកម្មវិធីផ្សេងៗក្នុង Store។',
       langMenuTitle: 'ប្តូរភាសាទាំងអស់ (Change All Language)',
@@ -648,6 +650,9 @@
   let isExpanded = false;
   let isLangMenuOpen = false;
   let lastFailedText = '';
+  let loadingStartedAt = 0;
+  let loadingTimerId = 0;
+  let loadingTimerEl = null;
   let isCalloutDismissed = false;
   try {
     isCalloutDismissed = window.sessionStorage.getItem(CALLOUT_DISMISS_KEY) === '1';
@@ -659,7 +664,30 @@
     configured: true,
     activeModel: '',
     activeModelOnline: true,
+    activeModelLatencyMs: 0,
+    activeModelVerified: false,
   };
+
+  function stopLoadingTimer() {
+    if (loadingTimerId) {
+      window.clearInterval(loadingTimerId);
+      loadingTimerId = 0;
+    }
+    loadingTimerEl = null;
+  }
+
+  function startLoadingTimer(targetEl) {
+    stopLoadingTimer();
+    loadingTimerEl = targetEl || null;
+    if (!loadingStartedAt) loadingStartedAt = Date.now();
+    const update = () => {
+      if (!loadingTimerEl) return;
+      const elapsedSec = Math.max(0, (Date.now() - loadingStartedAt) / 1000);
+      loadingTimerEl.textContent = elapsedSec.toFixed(1) + 's';
+    };
+    update();
+    loadingTimerId = window.setInterval(update, 100);
+  }
 
   function loadHistory() {
     try {
@@ -674,6 +702,7 @@
           role: m.role,
           content: m.content.slice(0, 24000),
           model: typeof m.model === 'string' ? m.model.slice(0, 120) : '',
+          latencyMs: Number(m.latencyMs) > 0 ? Math.round(Number(m.latencyMs)) : 0,
           createdAt: typeof m.createdAt === 'string' ? m.createdAt : new Date().toISOString(),
         }));
     } catch {
@@ -1117,7 +1146,10 @@
     }
     if (assistantStatus.activeModel) {
       const stateLabel = assistantStatus.activeModelOnline ? 'Online' : 'Offline';
-      subEl.textContent = base + ' · ' + assistantStatus.activeModel + ' · ' + stateLabel;
+      const pingPart = (assistantStatus.activeModelOnline && assistantStatus.activeModelLatencyMs > 0)
+        ? ' · ' + Math.round(assistantStatus.activeModelLatencyMs) + ' ms'
+        : '';
+      subEl.textContent = base + ' · ' + assistantStatus.activeModel + ' · ' + stateLabel + pingPart;
       return;
     }
     subEl.textContent = base;
@@ -1211,6 +1243,8 @@
           configured: Boolean(data.configured),
           activeModel: typeof data.activeModel === 'string' ? data.activeModel : '',
           activeModelOnline: typeof data.activeModelOnline === 'boolean' ? data.activeModelOnline : Boolean(data.configured),
+          activeModelLatencyMs: Number(data.activeModelLatencyMs) > 0 ? Math.round(Number(data.activeModelLatencyMs)) : 0,
+          activeModelVerified: Boolean(data.activeModelVerified),
         };
         if (Number(data.maxInputChars) > 0) {
           inputEl.maxLength = Number(data.maxInputChars);
@@ -1334,8 +1368,10 @@
 
         if (msg.model) {
           const modelTag = document.createElement('span');
-          modelTag.className = 'ai-msg-model mono';
-          modelTag.textContent = msg.model;
+          modelTag.className = 'ai-msg-model mono tabular';
+          modelTag.textContent = msg.latencyMs > 0
+            ? msg.model + ' · ' + Math.round(msg.latencyMs) + ' ms'
+            : msg.model;
           actions.appendChild(modelTag);
         }
 
@@ -1357,16 +1393,59 @@
     if (isSending) {
       const row = document.createElement('div');
       row.className = 'ai-msg-row is-assistant';
+
       const bubble = document.createElement('div');
-      bubble.className = 'ai-msg-bubble ai-typing';
-      bubble.setAttribute('aria-label', 'Assistant is typing');
+      bubble.className = 'ai-msg-bubble ai-loading-card';
+      bubble.setAttribute('role', 'status');
+      bubble.setAttribute('aria-live', 'polite');
+
+      const author = document.createElement('div');
+      author.className = 'ai-msg-author';
+      author.textContent = pack.authorLabel || 'Ai Assistant · DarkRed Mediafire Store';
+
+      const head = document.createElement('div');
+      head.className = 'ai-loading-head';
+
+      const bars = document.createElement('span');
+      bars.className = 'ai-loading-bars';
+      bars.setAttribute('aria-hidden', 'true');
       for (let i = 0; i < 3; i += 1) {
-        const dot = document.createElement('span');
-        dot.className = 'ai-typing-dot';
-        bubble.appendChild(dot);
+        const bar = document.createElement('span');
+        bar.className = 'ai-loading-bar';
+        bars.appendChild(bar);
       }
+
+      const labelEl = document.createElement('span');
+      labelEl.className = 'ai-loading-label mono';
+      const activeM = assistantStatus.activeModel || 'AI Model';
+      labelEl.textContent = (pack.replyingFromPrefix || 'Replying from') + ' ' + activeM + '...';
+
+      const timerEl = document.createElement('span');
+      timerEl.className = 'ai-loading-timer mono tabular';
+      timerEl.textContent = '0.0s';
+
+      head.appendChild(bars);
+      head.appendChild(labelEl);
+      head.appendChild(timerEl);
+
+      const skel = document.createElement('div');
+      skel.className = 'ai-loading-skel-wrap';
+      skel.setAttribute('aria-hidden', 'true');
+      const widths = ['w-92', 'w-76', 'w-52'];
+      for (const wClass of widths) {
+        const line = document.createElement('div');
+        line.className = 'ai-loading-skel ' + wClass;
+        skel.appendChild(line);
+      }
+
+      bubble.appendChild(author);
+      bubble.appendChild(head);
+      bubble.appendChild(skel);
       row.appendChild(bubble);
       messagesEl.appendChild(row);
+      startLoadingTimer(timerEl);
+    } else {
+      stopLoadingTimer();
     }
 
     scrollToBottom();
@@ -1419,6 +1498,7 @@
     }
 
     isSending = true;
+    loadingStartedAt = Date.now();
     syncSendDisabled();
     renderMessages();
 
@@ -1464,10 +1544,16 @@
       }
 
       const replyModel = typeof data.model === 'string' ? data.model : assistantStatus.activeModel;
+      const replyLatencyMs = Number(data.latencyMs) > 0
+        ? Math.round(Number(data.latencyMs))
+        : Math.max(1, Date.now() - loadingStartedAt);
       if (replyModel) {
         assistantStatus.loaded = true;
         assistantStatus.configured = true;
         assistantStatus.activeModel = replyModel;
+        assistantStatus.activeModelOnline = true;
+        assistantStatus.activeModelLatencyMs = replyLatencyMs;
+        assistantStatus.activeModelVerified = true;
         syncSubtitle();
       }
 
@@ -1475,6 +1561,7 @@
         role: 'assistant',
         content: String(data.reply).trim(),
         model: replyModel || '',
+        latencyMs: replyLatencyMs,
         createdAt: new Date().toISOString(),
       });
       if (messages.length > MAX_STORED_MESSAGES) {
@@ -1485,6 +1572,8 @@
       setError('Network error reaching the Store Assistant. Please try again.', text);
     } finally {
       isSending = false;
+      loadingStartedAt = 0;
+      stopLoadingTimer();
       syncSendDisabled();
       renderMessages();
     }

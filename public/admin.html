@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=20261237" />
+  <link rel="stylesheet" href="/styles.css?v=20261238" />
 </head>
 <body>
   <header id="admin-topbar" class="topbar" hidden>
@@ -315,8 +315,8 @@
         <div id="ai-gw-all-models-box" class="ai-gw-all-models-box">
           <div class="ai-gw-all-models-head">
             <div>
-              <h4 class="ai-gw-all-models-title">All Models Status (Online / Offline)</h4>
-              <span id="ai-gw-all-models-counts" class="photo-hint mono tabular">0 Total · 0 Online · 0 Offline</span>
+              <h4 class="ai-gw-all-models-title">All Models Status (Real Ping ms)</h4>
+              <span id="ai-gw-all-models-counts" class="photo-hint mono tabular">0 Total · 0 Online · 0 Offline · Fastest: — ms</span>
             </div>
             <div class="ai-gw-all-models-controls">
               <div id="ai-gw-all-models-tabs" class="segmented" role="tablist" aria-label="Filter models by online status">
@@ -325,7 +325,7 @@
                 <button type="button" class="seg-btn" data-model-status-filter="offline" role="tab" aria-selected="false">Offline</button>
               </div>
               <input id="ai-gw-all-models-search" class="input ai-gw-all-models-search" type="search" placeholder="Filter models or provider..." autocomplete="off" />
-              <button type="button" id="ai-gw-check-status-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;font-size:12.5px;">Check Online / Offline</button>
+              <button type="button" id="ai-gw-check-status-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;font-size:12.5px;">Ping All Models (ms)</button>
             </div>
           </div>
           <div id="ai-gw-all-models-list" class="ai-gw-all-models-list"></div>
@@ -795,6 +795,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/cropper.js"></script>
-  <script src="/admin.js?v=20261237"></script>
+  <script src="/admin.js?v=20261238"></script>
 </body>
 </html>

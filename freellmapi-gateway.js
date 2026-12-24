@@ -900,6 +900,8 @@ export function createBuiltInFreeLlmApiGateway({
     if (u.enabled === false) {
       return {
         online: false,
+        verified: true,
+        pingSource: 'paused',
         statusLabel: 'Offline',
         statusReason: 'Paused in Admin',
         latencyMs: 0,
@@ -911,6 +913,8 @@ export function createBuiltInFreeLlmApiGateway({
     if (coolingDown) {
       return {
         online: false,
+        verified: true,
+        pingSource: 'cooldown',
         statusLabel: 'Offline',
         statusReason: `Cooldown (${cooldownRemainingSec}s)`,
         latencyMs: 0,
@@ -922,6 +926,8 @@ export function createBuiltInFreeLlmApiGateway({
     if (health && health.online === false) {
       return {
         online: false,
+        verified: true,
+        pingSource: health.pingSource || 'check',
         statusLabel: 'Offline',
         statusReason: health.error || 'Connection check failed',
         latencyMs: health.latencyMs || 0,
@@ -933,6 +939,8 @@ export function createBuiltInFreeLlmApiGateway({
     if (errText) {
       return {
         online: false,
+        verified: true,
+        pingSource: 'models-lookup',
         statusLabel: 'Offline',
         statusReason: errText,
         latencyMs: health ? health.latencyMs || 0 : 0,
@@ -942,11 +950,16 @@ export function createBuiltInFreeLlmApiGateway({
       };
     }
     if (health && health.online === true) {
+      const ms = Math.max(1, Number(health.latencyMs) || 1);
+      const src = health.pingSource || 'check';
+      const label = src === 'api-ping' ? `API Ping · ${ms} ms` : `Ping · ${ms} ms`;
       return {
         online: true,
+        verified: true,
+        pingSource: src,
         statusLabel: 'Online',
-        statusReason: health.latencyMs ? `Verified · ${health.latencyMs} ms` : 'Verified Online',
-        latencyMs: health.latencyMs || 0,
+        statusReason: label,
+        latencyMs: ms,
         checkedAt: health.checkedAt || '',
         coolingDown,
         cooldownRemainingSec,
@@ -955,8 +968,10 @@ export function createBuiltInFreeLlmApiGateway({
     if (modelInfo && modelInfo.modelsFetchedAt) {
       return {
         online: true,
+        verified: false,
+        pingSource: 'none',
         statusLabel: 'Online',
-        statusReason: 'API Key Connected',
+        statusReason: 'Key saved · Click Ping All Models',
         latencyMs: 0,
         checkedAt: modelInfo.modelsFetchedAt,
         coolingDown,
@@ -965,8 +980,10 @@ export function createBuiltInFreeLlmApiGateway({
     }
     return {
       online: true,
+      verified: false,
+      pingSource: 'none',
       statusLabel: 'Online',
-      statusReason: u.source === 'env' ? 'Env Key Ready' : 'Ready',
+      statusReason: u.source === 'env' ? 'Env Key · Click Ping' : 'Ready · Click Ping',
       latencyMs: 0,
       checkedAt: u.updatedAt || '',
       coolingDown,
@@ -978,6 +995,8 @@ export function createBuiltInFreeLlmApiGateway({
     if (!upstreamState.online) {
       return {
         online: false,
+        verified: true,
+        pingSource: upstreamState.pingSource || 'upstream',
         statusLabel: 'Offline',
         statusReason: upstreamState.statusReason,
         latencyMs: upstreamState.latencyMs || 0,
@@ -986,18 +1005,23 @@ export function createBuiltInFreeLlmApiGateway({
     }
     const mh = modelHealthMap.get(`${upstreamId}::${modelId}`);
     if (mh) {
+      const ms = mh.latencyMs ? Math.max(1, Number(mh.latencyMs)) : 0;
       return {
         online: Boolean(mh.online),
+        verified: true,
+        pingSource: mh.pingSource || 'model-test',
         statusLabel: mh.online ? 'Online' : 'Offline',
         statusReason: mh.online
-          ? (mh.latencyMs ? `Verified · ${mh.latencyMs} ms` : 'Verified Online')
+          ? (ms ? `Ping · ${ms} ms` : 'Verified Online')
           : (mh.error || 'Model check failed'),
-        latencyMs: mh.latencyMs || 0,
+        latencyMs: ms,
         checkedAt: mh.checkedAt || '',
       };
     }
     return {
       online: true,
+      verified: Boolean(upstreamState.verified),
+      pingSource: upstreamState.pingSource || 'none',
       statusLabel: 'Online',
       statusReason: upstreamState.statusReason,
       latencyMs: upstreamState.latencyMs || 0,
@@ -1014,9 +1038,12 @@ export function createBuiltInFreeLlmApiGateway({
         return {
           ...m,
           online: ms.online,
+          verified: ms.verified,
+          pingSource: ms.pingSource,
           statusLabel: ms.statusLabel,
           statusReason: ms.statusReason,
           latencyMs: ms.latencyMs,
+          pingMs: ms.latencyMs,
           checkedAt: ms.checkedAt,
         };
       });
@@ -1031,9 +1058,12 @@ export function createBuiltInFreeLlmApiGateway({
         defaultModel: u.defaultModel,
         enabled: u.enabled !== false,
         online: upState.online,
+        verified: upState.verified,
+        pingSource: upState.pingSource,
         statusLabel: upState.statusLabel,
         statusReason: upState.statusReason,
         latencyMs: upState.latencyMs,
+        pingMs: upState.latencyMs,
         checkedAt: upState.checkedAt,
         coolingDown: upState.coolingDown,
         cooldownRemainingSec: upState.cooldownRemainingSec,
@@ -1051,6 +1081,10 @@ export function createBuiltInFreeLlmApiGateway({
     const activeTarget = String(activeStoreModel || '').trim();
     const snap = getPublicPoolSnapshot();
     const onlineUpstreams = snap.filter((u) => u.online);
+    const verifiedOnlineUpstreams = [...onlineUpstreams]
+      .filter((u) => u.verified && u.latencyMs > 0)
+      .sort((a, b) => a.latencyMs - b.latencyMs);
+    const bestOnline = verifiedOnlineUpstreams[0] || onlineUpstreams[0] || null;
     const hasAnyOnlineUpstream = onlineUpstreams.length > 0;
     const rows = [];
     const seenKeys = new Set();
@@ -1066,12 +1100,17 @@ export function createBuiltInFreeLlmApiGateway({
       providerType: 'freellmapi',
       source: 'builtin',
       online: hasAnyOnlineUpstream,
+      verified: Boolean(verifiedOnlineUpstreams.length > 0),
+      pingSource: verifiedOnlineUpstreams.length > 0 ? bestOnline.pingSource : 'none',
       statusLabel: hasAnyOnlineUpstream ? 'Online' : 'Offline',
       statusReason: hasAnyOnlineUpstream
-        ? `${onlineUpstreams.length} Online Provider Key(s)`
+        ? (verifiedOnlineUpstreams.length > 0
+          ? `Fastest · ${bestOnline.latencyMs} ms (${onlineUpstreams.length} Online)`
+          : `${onlineUpstreams.length} Online Provider Key(s) · Click Ping`)
         : (snap.length === 0 ? 'Add an API key below to go Online' : 'All provider keys are Offline'),
-      latencyMs: onlineUpstreams[0] ? (onlineUpstreams[0].latencyMs || 0) : 0,
-      checkedAt: onlineUpstreams[0] ? (onlineUpstreams[0].checkedAt || '') : '',
+      latencyMs: bestOnline ? (bestOnline.latencyMs || 0) : 0,
+      pingMs: bestOnline ? (bestOnline.latencyMs || 0) : 0,
+      checkedAt: bestOnline ? (bestOnline.checkedAt || '') : '',
       isStoreActive: activeTarget === 'auto',
     });
     seenKeys.add('builtin-router::auto');
@@ -1095,9 +1134,12 @@ export function createBuiltInFreeLlmApiGateway({
           providerType: u.type,
           source: u.source || 'admin',
           online: Boolean(m.online),
+          verified: Boolean(m.verified),
+          pingSource: m.pingSource || 'none',
           statusLabel: m.online ? 'Online' : 'Offline',
           statusReason: m.statusReason || u.statusReason || '',
           latencyMs: Number(m.latencyMs) || 0,
+          pingMs: Number(m.latencyMs) || 0,
           checkedAt: m.checkedAt || '',
           isStoreActive: activeTarget === m.id,
         });
@@ -1108,29 +1150,67 @@ export function createBuiltInFreeLlmApiGateway({
       if (!cm || !cm.id || seenModelIdsFromPool.has(cm.id)) continue;
       const mh = modelHealthMap.get(`builtin-router::${cm.id}`);
       const isOnline = mh ? Boolean(mh.online && hasAnyOnlineUpstream) : hasAnyOnlineUpstream;
+      const ms = mh && mh.latencyMs ? Math.max(1, Number(mh.latencyMs)) : (bestOnline ? (bestOnline.latencyMs || 0) : 0);
+      const isVerified = Boolean(mh || (verifiedOnlineUpstreams.length > 0));
       rows.push({
         id: cm.id,
         name: cm.name || cm.id,
         ownedBy: cm.ownedBy || 'claude-code-freellmapi',
         contextWindow: Number(cm.contextWindow) || 200000,
-        upstreamId: onlineUpstreams[0] ? onlineUpstreams[0].id : 'builtin-router',
-        upstreamLabel: onlineUpstreams[0]
-          ? `Claude Code -> ${onlineUpstreams[0].label}`
+        upstreamId: bestOnline ? bestOnline.id : 'builtin-router',
+        upstreamLabel: bestOnline
+          ? `Claude Code -> ${bestOnline.label}`
           : 'Claude Code Smart Router',
         providerType: 'claude-code-freellmapi',
         source: 'builtin',
         online: isOnline,
+        verified: isVerified,
+        pingSource: mh ? (mh.pingSource || 'model-test') : (bestOnline ? bestOnline.pingSource : 'none'),
         statusLabel: isOnline ? 'Online' : 'Offline',
         statusReason: isOnline
-          ? (mh && mh.latencyMs ? `Verified · ${mh.latencyMs} ms` : 'Routed via Active Key')
+          ? (ms > 0 ? `Ping · ${ms} ms` : 'Routed via Active Key · Click Ping')
           : (snap.length === 0 ? 'Add an API key to bring Online' : 'All provider keys are Offline'),
-        latencyMs: (mh && mh.latencyMs) || 0,
-        checkedAt: (mh && mh.checkedAt) || '',
+        latencyMs: isOnline ? ms : 0,
+        pingMs: isOnline ? ms : 0,
+        checkedAt: (mh && mh.checkedAt) || (bestOnline && bestOnline.checkedAt) || '',
         isStoreActive: activeTarget === cm.id,
       });
     }
 
+    // Sort: auto first, then verified Online fastest-ping first, then unverified Online, then Offline
+    rows.sort((a, b) => {
+      if (a.id === 'auto' && b.id !== 'auto') return -1;
+      if (b.id === 'auto' && a.id !== 'auto') return 1;
+      const rank = (r) => {
+        if (r.online && r.verified && r.latencyMs > 0) return 0;
+        if (r.online) return 1;
+        return 2;
+      };
+      const ra = rank(a);
+      const rb = rank(b);
+      if (ra !== rb) return ra - rb;
+      if (ra === 0 && a.latencyMs !== b.latencyMs) return a.latencyMs - b.latencyMs;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
+
     return rows;
+  }
+
+  function getActiveModelPing(modelId = '') {
+    const all = buildAllModelsStatusCatalog(modelId);
+    const target = String(modelId || 'auto').trim().toLowerCase();
+    const match = all.find((m) => String(m.id || '').toLowerCase() === target) || all[0] || null;
+    const verifiedOnline = all.filter((m) => m.online && m.verified && m.latencyMs > 0);
+    const fastestPingMs = verifiedOnline.length > 0
+      ? Math.min(...verifiedOnline.map((m) => m.latencyMs))
+      : 0;
+    return {
+      latencyMs: match && match.online ? (Number(match.latencyMs) || 0) : 0,
+      verified: Boolean(match && match.verified),
+      online: Boolean(match && match.online),
+      fastestPingMs,
+      verifiedCount: verifiedOnline.length,
+    };
   }
 
   function buildModelsCatalog() {
@@ -1215,22 +1295,28 @@ export function createBuiltInFreeLlmApiGateway({
     } else {
       res = await callOpenAiCompatibleUpstream(upstream, params);
     }
-    const latencyMs = Math.max(0, Date.now() - started);
+    const latencyMs = Math.max(1, Date.now() - started);
     const checkedAt = new Date().toISOString();
+    const pingSource = params && params.pingSource ? params.pingSource : 'chat';
     if (!res.ok && res.status === 429) {
       cooldownMap.set(upstream.id, Date.now() + 45000);
     }
     upstreamHealthMap.set(upstream.id, {
       online: Boolean(res.ok),
       latencyMs,
+      pingSource,
       error: res.ok ? '' : sanitizeStr(res.error || 'Request failed', 200),
       checkedAt,
       testedModel: res.model || params.model || '',
     });
-    if (params.model && params.model !== 'auto') {
-      modelHealthMap.set(`${upstream.id}::${params.model}`, {
+    const recordModelIds = new Set();
+    if (params.model && params.model !== 'auto') recordModelIds.add(params.model);
+    if (res.model && res.model !== 'auto') recordModelIds.add(res.model);
+    for (const mid of recordModelIds) {
+      modelHealthMap.set(`${upstream.id}::${mid}`, {
         online: Boolean(res.ok),
         latencyMs,
+        pingSource,
         error: res.ok ? '' : sanitizeStr(res.error || 'Model check failed', 200),
         checkedAt,
       });
@@ -1537,6 +1623,10 @@ export function createBuiltInFreeLlmApiGateway({
     const onlineUpstreams = snap.filter((u) => u.online).length;
     const allModels = buildAllModelsStatusCatalog('');
     const onlineModels = allModels.filter((m) => m.online).length;
+    const verifiedOnline = allModels.filter((m) => m.online && m.verified && m.latencyMs > 0);
+    const fastestPingMs = verifiedOnline.length > 0
+      ? Math.min(...verifiedOnline.map((m) => m.latencyMs))
+      : 0;
     return {
       running: listening,
       port,
@@ -1549,6 +1639,8 @@ export function createBuiltInFreeLlmApiGateway({
       offlineUpstreams: Math.max(0, snap.length - onlineUpstreams),
       modelCount: allModels.length,
       onlineModels,
+      verifiedOnlineModels: verifiedOnline.length,
+      fastestPingMs,
       offlineModels: Math.max(0, allModels.length - onlineModels),
     };
   }
@@ -1565,6 +1657,7 @@ export function createBuiltInFreeLlmApiGateway({
     const testModel = sanitizeStr(specificModelId || target.defaultModel || 'auto', 140) || 'auto';
     const res = await invokeSingleUpstream(target, {
       model: testModel,
+      pingSource: 'model-test',
       systemText: 'You are testing connectivity. Reply briefly with "OK".',
       messages: [{ role: 'user', content: 'Say OK.' }],
       maxTokens: 128,
@@ -1573,7 +1666,8 @@ export function createBuiltInFreeLlmApiGateway({
     if (upstreamId === 'builtin-router' && testModel && testModel !== 'auto') {
       modelHealthMap.set(`builtin-router::${testModel}`, {
         online: Boolean(res.ok),
-        latencyMs: res.latencyMs || 0,
+        latencyMs: res.latencyMs || 1,
+        pingSource: 'model-test',
         error: res.ok ? '' : sanitizeStr(res.error || 'Model check failed', 200),
         checkedAt: new Date().toISOString(),
       });
@@ -1588,14 +1682,18 @@ export function createBuiltInFreeLlmApiGateway({
     }
     const started = Date.now();
     const fetched = await fetchModelsForUpstream(target);
-    const latencyMs = Math.max(0, Date.now() - started);
+    const latencyMs = Math.max(1, Date.now() - started);
     const fetchedAt = fetched.fetchedAt || new Date().toISOString();
+    const existingHealth = upstreamHealthMap.get(target.id);
+    // Preserve a real completion ping ms if refresh succeeded and we already had a recent chat/model-test ping
+    const shouldKeepCompletionPing = fetched.ok && existingHealth && existingHealth.online && (existingHealth.pingSource === 'chat' || existingHealth.pingSource === 'model-test') && existingHealth.latencyMs > 0;
     upstreamHealthMap.set(target.id, {
       online: Boolean(fetched.ok),
-      latencyMs,
+      latencyMs: shouldKeepCompletionPing ? existingHealth.latencyMs : latencyMs,
+      pingSource: shouldKeepCompletionPing ? existingHealth.pingSource : 'api-ping',
       error: fetched.ok ? '' : sanitizeStr(fetched.error || 'Model lookup failed', 200),
       checkedAt: fetchedAt,
-      testedModel: '',
+      testedModel: shouldKeepCompletionPing ? existingHealth.testedModel : '',
     });
     if (target.source === 'env') {
       envModelsCache.set(target.id, {
@@ -1624,6 +1722,7 @@ export function createBuiltInFreeLlmApiGateway({
     start,
     close,
     getStatus,
+    getActiveModelPing,
     getPublicPoolSnapshot,
     buildAllModelsStatusCatalog,
     testUpstreamById,
