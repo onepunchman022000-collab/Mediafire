@@ -2581,7 +2581,7 @@ async function requireAdmin(req, res, next) {
   await hydrateCloudState(false);
   const session = getValidSession(req);
   if (!session) {
-    return res.status(401).json({ ok: false, error: 'Admin sign-in required.' });
+    return res.status(401).json({ ok: false, code: 'ADMIN_AUTH_REQUIRED', error: 'Admin sign-in required.' });
   }
   if (session.viaCookie && !isSameOriginMutationAllowed(req)) {
     return res.status(403).json({ ok: false, error: 'Cross-origin request rejected.' });
@@ -3039,7 +3039,6 @@ function toProxySafeErrorStatus(status) {
   const code = Number(status) || 0;
   if (
     code === 400 ||
-    code === 401 ||
     code === 403 ||
     code === 404 ||
     code === 422 ||
@@ -3049,8 +3048,9 @@ function toProxySafeErrorStatus(status) {
   ) {
     return code;
   }
-  // Use 424 Failed Dependency instead of 502/504 so reverse proxies (Cloudflare/Render)
-  // never overwrite our structured JSON diagnostic with a generic HTML 502 page.
+  // Map upstream 401 (bad AI provider API key) and 502/504 to 424 Failed Dependency so:
+  // 1) Admin UI never confuses an upstream AI 401 with an expired Admin login session.
+  // 2) Reverse proxies (Cloudflare/Render) never overwrite JSON diagnostics with HTML 502 pages.
   return 424;
 }
 
@@ -3955,6 +3955,7 @@ app.post('/api/chat', async (req, res) => {
       return res.status(safeStatus).json({
         ok: false,
         code: safeStatus === 503 ? 'NO_UPSTREAM_KEYS' : 'GATEWAY_ERROR',
+        upstreamStatus: Number(result.status) || 0,
         error: errMsg,
       });
     }
@@ -4204,6 +4205,8 @@ app.post('/api/admin/ai-provider/models', requireAdmin, async (req, res) => {
     if (!upstreamRes.ok) {
       return res.status(toProxySafeErrorStatus(upstreamRes.status)).json({
         ok: false,
+        code: 'UPSTREAM_ERROR',
+        upstreamStatus: upstreamRes.status,
         error: extractUpstreamErrorMessage(rawText, upstreamRes.status, contentType),
       });
     }
@@ -4281,6 +4284,8 @@ app.post('/api/admin/ai-provider/test', requireAdmin, async (req, res) => {
       if (!gwRes.ok) {
         return res.status(toProxySafeErrorStatus(gwRes.status)).json({
           ok: false,
+          code: 'UPSTREAM_ERROR',
+          upstreamStatus: Number(gwRes.status) || 0,
           gatewayRunning: Boolean(localFreeLlmApiGateway.getStatus().running),
           latencyMs,
           error: gwRes.error,
@@ -4310,6 +4315,8 @@ app.post('/api/admin/ai-provider/test', requireAdmin, async (req, res) => {
     if (!result.ok) {
       return res.status(toProxySafeErrorStatus(result.status)).json({
         ok: false,
+        code: 'UPSTREAM_ERROR',
+        upstreamStatus: Number(result.status) || 0,
         latencyMs: result.latencyMs,
         error: result.error,
       });
@@ -4702,6 +4709,8 @@ app.post('/api/admin/freellmapi/upstreams/:id/test', requireAdmin, async (req, r
     if (!result.ok) {
       return res.status(toProxySafeErrorStatus(result.status)).json({
         ok: false,
+        code: 'UPSTREAM_ERROR',
+        upstreamStatus: Number(result.status) || 0,
         latencyMs: result.latencyMs || 0,
         error: result.error || 'Upstream test failed.',
         gateway: buildGatewayStatusWithKeyInfo(),

@@ -3930,6 +3930,18 @@
     };
   }
 
+  function isAdminSessionExpiredResponse(res, parsed) {
+    if (!res || res.status !== 401) return false;
+    const data = parsed && parsed.data && typeof parsed.data === 'object' ? parsed.data : null;
+    if (data && (data.code === 'UPSTREAM_ERROR' || data.code === 'GATEWAY_ERROR' || Number(data.upstreamStatus) > 0)) {
+      return false;
+    }
+    if (data && (data.code === 'ADMIN_AUTH_REQUIRED' || data.error === 'Admin sign-in required.')) {
+      return true;
+    }
+    return !data;
+  }
+
   function renderAiDraftModelsList() {
     const listEl = document.getElementById('ai-prov-saved-models');
     const countEl = document.getElementById('ai-prov-models-count');
@@ -4256,11 +4268,11 @@
           protocol,
         }),
       });
-      if (res.status === 401) {
+      const parsed = await readApiJsonOrError(res, 'Failed to fetch models list.');
+      if (isAdminSessionExpiredResponse(res, parsed)) {
         forceLockout('Your admin session expired.');
         return;
       }
-      const parsed = await readApiJsonOrError(res, 'Failed to fetch models list.');
       const data = parsed.data;
       if (!res.ok || !data || !data.ok) {
         const msg = parsed.error || 'Failed to fetch models list.';
@@ -4335,11 +4347,11 @@
           model,
         }),
       });
-      if (res.status === 401) {
+      const parsed = await readApiJsonOrError(res, 'Connection test failed.');
+      if (isAdminSessionExpiredResponse(res, parsed)) {
         forceLockout('Your admin session expired.');
         return;
       }
-      const parsed = await readApiJsonOrError(res, 'Connection test failed.');
       const data = parsed.data;
       if (!res.ok || !data || !data.ok) {
         const msg = parsed.error || 'Connection test failed.';
@@ -5344,11 +5356,11 @@
         credentials: 'same-origin',
         headers: authHeaders(),
       });
-      if (res.status === 401) {
+      const parsed = await readApiJsonOrError(res, 'Could not fetch models for this key.');
+      if (isAdminSessionExpiredResponse(res, parsed)) {
         forceLockout('Your admin session expired.');
         return;
       }
-      const parsed = await readApiJsonOrError(res, 'Could not fetch models for this key.');
       const data = parsed.data;
       if (!data) {
         setBanner('ai-gw-banner', parsed.error || 'Could not fetch models for this key.', 'err');
@@ -5382,11 +5394,11 @@
         credentials: 'same-origin',
         headers: authHeaders(),
       });
-      if (res.status === 401) {
+      const parsed = await readApiJsonOrError(res, 'Could not refresh models.');
+      if (isAdminSessionExpiredResponse(res, parsed)) {
         forceLockout('Your admin session expired.');
         return;
       }
-      const parsed = await readApiJsonOrError(res, 'Could not refresh models.');
       const data = parsed.data;
       if (!res.ok || !data || !data.ok) {
         setBanner('ai-gw-banner', parsed.error || 'Could not refresh models.', 'err');
@@ -5418,11 +5430,11 @@
         credentials: 'same-origin',
         headers: authHeaders(),
       });
-      if (res.status === 401) {
+      const parsed = await readApiJsonOrError(res, 'Could not check model statuses.');
+      if (isAdminSessionExpiredResponse(res, parsed)) {
         forceLockout('Your admin session expired.');
         return;
       }
-      const parsed = await readApiJsonOrError(res, 'Could not check model statuses.');
       const data = parsed.data;
       if (!res.ok || !data || !data.ok) {
         setBanner('ai-gw-banner', parsed.error || 'Could not check model statuses.', 'err');
@@ -5619,11 +5631,11 @@
         headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(modelId ? { modelId } : {}),
       });
-      if (res.status === 401) {
+      const parsed = await readApiJsonOrError(res, 'Upstream test failed.');
+      if (isAdminSessionExpiredResponse(res, parsed)) {
         forceLockout('Your admin session expired.');
         return;
       }
-      const parsed = await readApiJsonOrError(res, 'Upstream test failed.');
       const data = parsed.data;
       if (data) {
         applyGatewayResponseState(data);
