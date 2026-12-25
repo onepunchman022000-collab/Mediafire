@@ -2039,7 +2039,7 @@ function buildGoogleDriveThumbnailUrl(driveFileId) {
   return `https://drive.google.com/thumbnail?id=${encodeURIComponent(cleanId)}&sz=w1200`;
 }
 
-const GD_DIRECT_URL_CACHE_TTL_MS = 10 * 60 * 1000;
+const GD_DIRECT_URL_CACHE_TTL_MS = 5 * 60 * 1000;
 const GD_DIRECT_URL_CACHE_MAX = 200;
 const gdDirectUrlCache = new Map();
 
@@ -2090,10 +2090,26 @@ function extractGoogleDriveConfirmUrl(html, baseUrl, driveFileId) {
   }
 
   if (!foundUuid) {
+    const hrefMatch = text.match(/href=["'](https:\/\/drive\.usercontent\.google\.com\/download\?[^"']*uuid=[a-zA-Z0-9._-]{8,200}[^"']*)["']/i);
+    if (hrefMatch && hrefMatch[1]) {
+      try {
+        const parsedHref = new URL(decodeHtmlAttr(hrefMatch[1]));
+        const uHost = parsedHref.hostname.toLowerCase();
+        if (parsedHref.protocol === 'https:' && (uHost === 'drive.usercontent.google.com' || uHost === 'drive.google.com')) {
+          if (!parsedHref.searchParams.get('id')) parsedHref.searchParams.set('id', cleanId);
+          if (!parsedHref.searchParams.get('export')) parsedHref.searchParams.set('export', 'download');
+          if (!parsedHref.searchParams.get('confirm')) parsedHref.searchParams.set('confirm', 't');
+          return parsedHref.toString();
+        }
+      } catch {
+        // Continue to uuid fallback regex
+      }
+    }
     const uuidFallback =
       text.match(/name=["']uuid["'][^>]*value=["']([a-zA-Z0-9._-]{8,200})["']/i) ||
       text.match(/value=["']([a-zA-Z0-9._-]{8,200})["'][^>]*name=["']uuid["']/i) ||
-      text.match(/[?&;]uuid=([a-zA-Z0-9._-]{8,200})/i);
+      text.match(/[?&;]uuid=([a-zA-Z0-9._-]{8,200})/i) ||
+      text.match(/["']uuid["']\s*:\s*["']([a-zA-Z0-9._-]{8,200})["']/i);
     if (uuidFallback && uuidFallback[1]) {
       foundUuid = uuidFallback[1];
       params.set('uuid', foundUuid);
@@ -2117,6 +2133,65 @@ function extractGoogleDriveConfirmUrl(html, baseUrl, driveFileId) {
   }
   target.search = params.toString();
   return target.toString();
+}
+
+function isGoogleDriveWarningHtml(html) {
+  const s = String(html || '');
+  return (
+    /detected issues with your download/i.test(s) ||
+    /too large for Google to scan for viruses/i.test(s) ||
+    /can't scan this file for viruses/i.test(s) ||
+    /executable and may harm your computer/i.test(s) ||
+    /id=["']download-form["']/i.test(s) ||
+    /uc-download-link/i.test(s)
+  );
+}
+
+function renderGoogleDriveConfirmPage({ title, fileName, sizeBytes, confirmUrl, backUrl }) {
+  const safeName = sanitizeDownloadFileName(fileName || title, 'download.bin');
+  const sizeLabel = Number(sizeBytes) > 0 ? formatBytes(Number(sizeBytes)) : '';
+  const safeBack = isSafeHref(backUrl) && String(backUrl || '').startsWith('/') ? backUrl : '/';
+  const safeConfirm = (() => {
+    try {
+      const u = new URL(String(confirmUrl || ''));
+      const h = u.hostname.toLowerCase();
+      if (u.protocol === 'https:' && (h === 'drive.usercontent.google.com' || h === 'drive.google.com')) {
+        return u.toString();
+      }
+    } catch {
+      // Ignore malformed confirm URL
+    }
+    return '';
+  })();
+  if (!safeConfirm) return '';
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Download ${escapeHtml(safeName)} — ${escapeHtml(SITE_NAME)}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+Khmer:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css?v=20261233" />
+</head>
+<body class="share-body">
+  <main class="share-shell" style="max-width:460px;min-height:100vh;display:flex;flex-direction:column;justify-content:center;">
+    <a class="share-back" href="${escapeHtml(safeBack)}" style="margin-bottom:16px;">Back</a>
+    <article class="share-card" style="text-align:center;">
+      <div class="share-card-inner" style="padding:32px 24px;">
+        <p class="share-filename mono" style="margin:0 0 22px;word-break:break-word;font-size:15px;color:var(--text, #f5f5f5);">${escapeHtml(safeName)}${sizeLabel ? ` <span style="color:var(--text-muted, #a1a1aa);">(${escapeHtml(sizeLabel)})</span>` : ''}</p>
+        <a id="gd-download-anyway-btn" class="btn btn-primary" href="${escapeHtml(safeConfirm)}" rel="noopener noreferrer" style="width:100%;justify-content:center;min-height:48px;font-size:15px;font-weight:700;">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span>Download Anyway</span>
+        </a>
+        <p class="share-note" style="margin-top:16px;margin-bottom:0;">Google Drive</p>
+      </div>
+    </article>
+  </main>
+</body>
+</html>`;
 }
 
 function getCachedGoogleDriveDirectUrl(driveFileId) {
@@ -2177,22 +2252,24 @@ function buildCloudflareWorkerDownloadUrl(driveFileId, downloadFileName) {
   }
 }
 
-async function resolveGoogleDriveDirectDownloadUrl(driveFileId, downloadFileName = '') {
+async function resolveGoogleDriveDownloadInfo(driveFileId, downloadFileName = '') {
   const cleanId = String(driveFileId || '').trim();
   const baseUrl = buildGoogleDriveDirectDownloadUrl(cleanId);
-  if (!baseUrl) return '';
+  if (!baseUrl) return { url: '', isWorker: false, warningDetected: false, confirmed: false };
 
   const workerUrl = buildCloudflareWorkerDownloadUrl(cleanId, downloadFileName);
   if (workerUrl) {
-    return workerUrl;
+    return { url: workerUrl, isWorker: true, warningDetected: false, confirmed: true };
   }
 
   const cached = getCachedGoogleDriveDirectUrl(cleanId);
   if (cached) {
     try {
-      const cachedHost = new URL(cached).hostname.toLowerCase();
+      const parsedCached = new URL(cached);
+      const cachedHost = parsedCached.hostname.toLowerCase();
       if (cachedHost === 'drive.usercontent.google.com' || cachedHost === 'drive.google.com') {
-        return cached;
+        const hasUuid = parsedCached.searchParams.has('uuid');
+        return { url: cached, isWorker: false, warningDetected: hasUuid, confirmed: true };
       }
     } catch {
       // Ignore malformed cache entry and re-probe
@@ -2201,6 +2278,7 @@ async function resolveGoogleDriveDirectDownloadUrl(driveFileId, downloadFileName
   }
 
   let currentUrl = baseUrl;
+  let cookieJar = '';
   try {
     for (let hop = 0; hop < 3; hop += 1) {
       const safeUrl = await validateGoogleDriveUrl(currentUrl);
@@ -2213,6 +2291,12 @@ async function resolveGoogleDriveDirectDownloadUrl(driveFileId, downloadFileName
           settled = true;
           resolve(out);
         };
+        const headers = {
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'User-Agent':
+            'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+        };
+        if (cookieJar) headers.Cookie = cookieJar;
         const req = https.request(
           {
             protocol: 'https:',
@@ -2220,19 +2304,20 @@ async function resolveGoogleDriveDirectDownloadUrl(driveFileId, downloadFileName
             port: parsed.port || 443,
             path: parsed.pathname + parsed.search,
             method: 'GET',
-            headers: {
-              Accept: 'text/html,*/*;q=0.8',
-              'User-Agent': 'Mozilla/5.0',
-            },
-            timeout: 5000,
+            headers,
+            timeout: 6000,
           },
           (upRes) => {
+            const setCookies = upRes.headers['set-cookie'];
+            const nextCookie = Array.isArray(setCookies) && setCookies.length > 0
+              ? setCookies.map((c) => String(c).split(';')[0]).filter(Boolean).join('; ')
+              : '';
             const code = upRes.statusCode || 0;
             const loc = upRes.headers.location;
             if ([301, 302, 303, 307, 308].includes(code) && loc) {
               upRes.destroy();
               try {
-                done({ redirect: new URL(loc, safeUrl).toString() });
+                done({ redirect: new URL(loc, safeUrl).toString(), cookie: nextCookie });
               } catch {
                 done({ fallback: true });
               }
@@ -2249,7 +2334,7 @@ async function resolveGoogleDriveDirectDownloadUrl(driveFileId, downloadFileName
             const chunks = [];
             upRes.on('data', (chunk) => {
               total += chunk.length;
-              if (total <= 65536) {
+              if (total <= 262144) {
                 chunks.push(chunk);
               } else {
                 upRes.destroy();
@@ -2268,6 +2353,7 @@ async function resolveGoogleDriveDirectDownloadUrl(driveFileId, downloadFileName
         req.end();
       });
 
+      if (probe.cookie) cookieJar = probe.cookie;
       if (probe.redirect) {
         currentUrl = probe.redirect;
         continue;
@@ -2279,13 +2365,17 @@ async function resolveGoogleDriveDirectDownloadUrl(driveFileId, downloadFileName
             ? probe.direct
             : baseUrl;
         setCachedGoogleDriveDirectUrl(cleanId, finalUrl);
-        return finalUrl;
+        return { url: finalUrl, isWorker: false, warningDetected: false, confirmed: true };
       }
       if (probe.html) {
+        const warned = isGoogleDriveWarningHtml(probe.html);
         const bypassUrl = extractGoogleDriveConfirmUrl(probe.html, safeUrl, cleanId);
         if (bypassUrl) {
           setCachedGoogleDriveDirectUrl(cleanId, bypassUrl);
-          return bypassUrl;
+          return { url: bypassUrl, isWorker: false, warningDetected: true, confirmed: true };
+        }
+        if (warned) {
+          return { url: baseUrl, isWorker: false, warningDetected: true, confirmed: false };
         }
       }
       break;
@@ -2294,7 +2384,12 @@ async function resolveGoogleDriveDirectDownloadUrl(driveFileId, downloadFileName
     // Fall back safely to default direct download URL
   }
 
-  return baseUrl;
+  return { url: baseUrl, isWorker: false, warningDetected: true, confirmed: false };
+}
+
+async function resolveGoogleDriveDirectDownloadUrl(driveFileId, downloadFileName = '') {
+  const info = await resolveGoogleDriveDownloadInfo(driveFileId, downloadFileName);
+  return info.url;
 }
 
 async function streamGoogleDriveDownloadToClient(
@@ -3474,6 +3569,7 @@ async function handleDownloadRequest(req, res) {
           driveFileId: gdRel.driveFileId,
           externalDownloadUrl: sanitizeExternalDownloadUrl(gdRel.externalDownloadUrl).url || '',
           originalName: gdRel.originalName || modId,
+          sizeBytes: Number(gdRel.sizeBytes) || 0,
         };
       }
 
@@ -3488,14 +3584,28 @@ async function handleDownloadRequest(req, res) {
       }
 
       if (chosenFile.storage === 'GOOGLE_DRIVE' || chosenFile.driveFileId) {
-        const directUrl = await resolveGoogleDriveDirectDownloadUrl(
+        const dlInfo = await resolveGoogleDriveDownloadInfo(
           chosenFile.driveFileId,
           chosenFile.originalName
         );
-        if (!directUrl) return res.status(400).send('Invalid Google Drive file ID.');
+        if (!dlInfo.url) return res.status(400).send('Invalid Google Drive file ID.');
         recordReleaseDownload(modId, deviceTokens);
         res.setHeader('Cache-Control', 'no-store');
-        return res.redirect(302, directUrl);
+        const forceDirect = String(req.query?.direct || '') === '1';
+        if (!forceDirect && !dlInfo.isWorker && dlInfo.warningDetected) {
+          const confirmHtml = renderGoogleDriveConfirmPage({
+            title: gdRel.title || chosenFile.originalName,
+            fileName: chosenFile.originalName,
+            sizeBytes: chosenFile.sizeBytes,
+            confirmUrl: dlInfo.url,
+            backUrl: '/share/' + encodeURIComponent(modId),
+          });
+          if (confirmHtml) {
+            res.setHeader('Content-Type', 'text/html; charset=utf-8');
+            return res.send(confirmHtml);
+          }
+        }
+        return res.redirect(302, dlInfo.url);
       }
 
       const remoteRaw = await fetchRemoteObjects();
@@ -3532,14 +3642,28 @@ async function handleDownloadRequest(req, res) {
     }
 
     if (targetAtt && (targetAtt.storage === 'GOOGLE_DRIVE' || targetAtt.driveFileId)) {
-      const directUrl = await resolveGoogleDriveDirectDownloadUrl(
+      const dlInfo = await resolveGoogleDriveDownloadInfo(
         targetAtt.driveFileId,
         targetAtt.originalName || overlay.originalName
       );
-      if (!directUrl) return res.status(400).send('Invalid Google Drive file ID.');
+      if (!dlInfo.url) return res.status(400).send('Invalid Google Drive file ID.');
       recordReleaseDownload(modId, deviceTokens);
       res.setHeader('Cache-Control', 'no-store');
-      return res.redirect(302, directUrl);
+      const forceDirect = String(req.query?.direct || '') === '1';
+      if (!forceDirect && !dlInfo.isWorker && dlInfo.warningDetected) {
+        const confirmHtml = renderGoogleDriveConfirmPage({
+          title: overlay.title || targetAtt.originalName || overlay.originalName,
+          fileName: targetAtt.originalName || overlay.originalName,
+          sizeBytes: Number(targetAtt.sizeBytes) || Number(overlay.sizeBytes) || 0,
+          confirmUrl: dlInfo.url,
+          backUrl: '/share/' + encodeURIComponent(modId),
+        });
+        if (confirmHtml) {
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          return res.send(confirmHtml);
+        }
+      }
+      return res.redirect(302, dlInfo.url);
     }
 
     if (!targetRemoteId) {
@@ -3602,7 +3726,7 @@ app.get('/share/:id', async (req, res) => {
               <div class="share-file-name">${escapeHtml(displayTitle)}</div>
               <div class="share-file-meta mono tabular">${showSubName ? `${escapeHtml(f.originalName)} · ` : ''}${escapeHtml(formatBytes(f.sizeBytes))}</div>
             </div>
-            <a class="btn btn-primary share-file-dl" href="${escapeHtml(f.downloadUrl)}" data-mod-id="${escapeHtml(mod.id)}" data-share-dl-btn="true" download aria-label="Download file ${idx + 1}: ${escapeHtml(displayTitle)}">
+            <a class="btn btn-primary share-file-dl" href="${escapeHtml(f.downloadUrl)}" data-mod-id="${escapeHtml(mod.id)}" data-share-dl-btn="true" aria-label="Download file ${idx + 1}: ${escapeHtml(displayTitle)}">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
               <span>Download</span>
             </a>
@@ -3658,7 +3782,7 @@ app.get('/share/:id', async (req, res) => {
             <svg width="16" height="16" viewBox="0 0 24 24" fill="${mod.lovedByDevice ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
             <span id="share-love-label">${loveLabel}</span>
           </button>
-          ${!isMultiFile ? `<a id="share-dl-btn" class="btn btn-primary" href="${escapeHtml(releaseFiles[0].downloadUrl)}" data-mod-id="${escapeHtml(mod.id)}" data-share-dl-btn="true" download>
+          ${!isMultiFile ? `<a id="share-dl-btn" class="btn btn-primary" href="${escapeHtml(releaseFiles[0].downloadUrl)}" data-mod-id="${escapeHtml(mod.id)}" data-share-dl-btn="true">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
             <span>Download (${escapeHtml(formatBytes(releaseFiles[0].sizeBytes))})</span>
           </a>` : ''}

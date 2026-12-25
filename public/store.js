@@ -430,7 +430,6 @@
         const fDl = document.createElement('a');
         fDl.className = 'btn btn-primary mod-file-dl';
         fDl.href = fHref;
-        fDl.setAttribute('download', '');
         fDl.setAttribute('aria-label', 'Download file ' + (idx + 1) + ': ' + displayTitle);
         fDl.appendChild(downloadIcon());
         const fDlText = document.createElement('span');
@@ -470,7 +469,6 @@
       const dlLink = document.createElement('a');
       dlLink.className = 'btn btn-primary';
       dlLink.href = dlHref;
-      dlLink.setAttribute('download', '');
       dlLink.appendChild(downloadIcon());
       const dlText = document.createElement('span');
       dlText.textContent = 'Download';
