@@ -17,7 +17,7 @@ Standalone MediaFire File Hosting Website using:
    - `ADMIN_PASSWORD`: your permanent admin password
    - `DEVICE_SALT`: any random long string (keeps unique Visit/Love/Download counts consistent across deploys)
    - `GOOGLE_DRIVE_API_KEY`: optional server-side Drive API key
-   - `CLOUDFLARE_DOWNLOAD_WORKER_URL`: optional Cloudflare Worker base URL for warning-free APK downloads
+   - `CLOUDFLARE_DOWNLOAD_WORKER_URL`: optional Cloudflare Worker base URL for warning-free APK downloads (deploy `cloudflare-worker/worker.js` to Cloudflare Workers and paste the `https://*.workers.dev` URL here; optionally add `GOOGLE_DRIVE_API_KEY` as a Worker Secret for 1-hop API downloads).
 4. Add your Render domain (`your-app.onrender.com` and custom domain) to **Firebase Console → Authentication → Settings → Authorized domains** so Google Drive Sign-In works directly in the Admin Panel.
 
 ## Run Locally
