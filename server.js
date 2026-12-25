@@ -7,8 +7,28 @@ import path from 'path';
 import crypto from 'crypto';
 import dns from 'dns';
 import net from 'net';
+import os from 'os';
+import multer from 'multer';
 import { fileURLToPath } from 'url';
 import { MongoClient } from 'mongodb';
+import {
+  MEDIAFIRE_DEFAULT_FOLDER,
+  buildMediaFireCanonicalUrl,
+  deleteMediaFireFile,
+  ensureMediaFireFolder,
+  getMediaFireFileLinks,
+  getMediaFireFolderInfo,
+  getMediaFireSessionToken,
+  getMediaFireUserInfo,
+  isSafeMediaFireUrl,
+  isValidMediaFireFolderKey,
+  isValidMediaFireKey,
+  listMediaFireFolderContent,
+  parseMediaFireShareUrl,
+  renewMediaFireSessionToken,
+  sanitizeMediaFireFolderName,
+  uploadFileStreamToMediaFire,
+} from './mediafire-client.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -289,6 +309,7 @@ const analyticsState = {
   googleDriveReleases: {},
   googleDriveVaultCache: [],
   googleDriveVaultSyncedAt: '',
+  mediafireReleases: {},
 };
 
 function sanitizeGoogleDriveWebViewLink(rawUrl, driveFileId) {
@@ -392,8 +413,142 @@ function enrichVaultCacheItems(rawItems) {
 let claimedAdminState = null;
 let adminSessionsState = [];
 let googleDriveConfigState = null;
+let mediafireConfigState = null;
 let activeStorageProvider = 'GOOGLE_DRIVE';
 const googleDriveUploadSessions = new Map();
+const MAX_MEDIAFIRE_UPLOAD_BYTES = 500 * 1024 * 1024;
+const mediafireUploadTemp = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, os.tmpdir()),
+    filename: (_req, _file, cb) => cb(null, `mf-up-${Date.now()}-${crypto.randomBytes(8).toString('hex')}`),
+  }),
+  limits: { fileSize: MAX_MEDIAFIRE_UPLOAD_BYTES, files: 1 },
+});
+
+function getMediaFireEnvConfig() {
+  const appId = String(process.env.MEDIAFIRE_APP_ID || '').trim();
+  const apiKey = String(process.env.MEDIAFIRE_API_KEY || '').trim();
+  const email = String(process.env.MEDIAFIRE_EMAIL || '').trim();
+  const password = String(process.env.MEDIAFIRE_PASSWORD || '');
+  const folderKey = String(process.env.MEDIAFIRE_FOLDER_KEY || '').trim();
+  return {
+    appId,
+    apiKey,
+    email,
+    password,
+    folderKey,
+    configured: Boolean(appId && email && password),
+  };
+}
+
+function normalizeActiveStorageProvider(raw) {
+  const v = String(raw || '').trim().toUpperCase();
+  return v === 'MEDIAFIRE' ? 'MEDIAFIRE' : 'GOOGLE_DRIVE';
+}
+
+function buildSafeMediaFireSummary() {
+  const envCfg = getMediaFireEnvConfig();
+  const cfg = mediafireConfigState;
+  const connected = Boolean(cfg && cfg.sessionToken);
+  return {
+    connected,
+    envConfigured: envCfg.configured,
+    email: (cfg && cfg.email) || '',
+    displayName: (cfg && cfg.displayName) || (cfg && cfg.email) || 'MediaFire',
+    appId: (cfg && cfg.appId) || '',
+    hasApiKey: Boolean((cfg && cfg.apiKey) || envCfg.apiKey),
+    folderName: (cfg && cfg.folderName) || MEDIAFIRE_DEFAULT_FOLDER,
+    folderKey: (cfg && cfg.folderKey) || 'myfiles',
+    premium: Boolean(cfg && cfg.premium),
+    quota: (cfg && cfg.quota) || null,
+    connectedAt: (cfg && cfg.connectedAt) || '',
+    authSource: (cfg && cfg.authSource) || (envCfg.configured ? 'env' : 'none'),
+  };
+}
+
+async function ensureActiveMediaFireSession() {
+  const envCfg = getMediaFireEnvConfig();
+  if (mediafireConfigState && mediafireConfigState.sessionToken) {
+    try {
+      const renewed = await renewMediaFireSessionToken(mediafireConfigState.sessionToken);
+      if (renewed && renewed !== mediafireConfigState.sessionToken) {
+        mediafireConfigState.sessionToken = renewed;
+        await persistCloudAuthNow().catch(() => {});
+      }
+      return mediafireConfigState.sessionToken;
+    } catch {
+      // Fall through to env re-login if configured
+    }
+  }
+  if (envCfg.configured) {
+    const auth = await getMediaFireSessionToken({
+      email: envCfg.email,
+      password: envCfg.password,
+      applicationId: envCfg.appId,
+      apiKey: envCfg.apiKey,
+    });
+    const info = await getMediaFireUserInfo(auth.sessionToken);
+    let folder = { folderKey: envCfg.folderKey || 'myfiles', folderName: MEDIAFIRE_DEFAULT_FOLDER };
+    if (envCfg.folderKey && isValidMediaFireFolderKey(envCfg.folderKey)) {
+      folder = await getMediaFireFolderInfo(auth.sessionToken, envCfg.folderKey).catch(() => folder);
+    } else {
+      folder = await ensureMediaFireFolder(auth.sessionToken, MEDIAFIRE_DEFAULT_FOLDER).catch(() => folder);
+    }
+    mediafireConfigState = {
+      sessionToken: auth.sessionToken,
+      email: info.email || envCfg.email,
+      displayName: info.displayName,
+      appId: envCfg.appId,
+      folderKey: folder.folderKey,
+      folderName: folder.folderName,
+      premium: info.premium,
+      quota: info.quota,
+      authSource: 'env',
+      connectedAt: new Date().toISOString(),
+    };
+    await persistCloudAuthNow().catch(() => {});
+    return mediafireConfigState.sessionToken;
+  }
+  throw new Error('MediaFire is not connected or your session expired. Reconnect in Admin Panel.');
+}
+
+async function withMediaFireSession(fn) {
+  let token = '';
+  if (mediafireConfigState && mediafireConfigState.sessionToken) {
+    token = mediafireConfigState.sessionToken;
+  } else {
+    token = await ensureActiveMediaFireSession();
+  }
+  try {
+    return await fn(token);
+  } catch (err) {
+    const code = Number(err?.mfCode);
+    if (code === 105 || code === 109 || code === 110) {
+      const refreshed = await ensureActiveMediaFireSession();
+      return await fn(refreshed);
+    }
+    throw err;
+  }
+}
+
+function collectPublishedMediaFireKeys() {
+  const keys = new Set();
+  const mfMap =
+    analyticsState.mediafireReleases && typeof analyticsState.mediafireReleases === 'object'
+      ? analyticsState.mediafireReleases
+      : {};
+  for (const [modId, rel] of Object.entries(mfMap)) {
+    if (!rel || typeof rel !== 'object') continue;
+    if (rel.mediafireQuickKey) keys.add(String(rel.mediafireQuickKey));
+    if (Array.isArray(rel.attachments)) {
+      for (const att of rel.attachments) {
+        if (att && att.mediafireQuickKey) keys.add(String(att.mediafireQuickKey));
+      }
+    }
+    if (String(modId).startsWith('mf-')) keys.add(String(modId).slice(3));
+  }
+  return keys;
+}
 
 let visitIndex = buildTokenIndex(analyticsState.visits);
 const loveIndexes = new Map();
@@ -503,6 +658,13 @@ function ensureLocalBackupLoaded() {
     if (typeof stateDoc.googleDriveVaultSyncedAt === 'string') {
       analyticsState.googleDriveVaultSyncedAt = stateDoc.googleDriveVaultSyncedAt.slice(0, 48);
     }
+    if (
+      stateDoc.mediafireReleases &&
+      typeof stateDoc.mediafireReleases === 'object' &&
+      !Array.isArray(stateDoc.mediafireReleases)
+    ) {
+      analyticsState.mediafireReleases = stateDoc.mediafireReleases;
+    }
     rebuildAnalyticsIndexes();
   }
 
@@ -529,6 +691,12 @@ function ensureLocalBackupLoaded() {
     }
     if (!googleDriveConfigState && authDoc.googleDriveConfig && typeof authDoc.googleDriveConfig === 'object') {
       googleDriveConfigState = authDoc.googleDriveConfig;
+    }
+    if (!mediafireConfigState && authDoc.mediafireConfig && typeof authDoc.mediafireConfig === 'object') {
+      mediafireConfigState = authDoc.mediafireConfig;
+    }
+    if (typeof authDoc.activeStorageProvider === 'string') {
+      activeStorageProvider = normalizeActiveStorageProvider(authDoc.activeStorageProvider);
     }
   }
 }
@@ -842,6 +1010,16 @@ async function hydrateCloudState(force = false) {
             analyticsState.googleDriveVaultSyncedAt = localSyncedAt || remoteSyncedAt;
           }
         }
+        if (
+          stateDoc.mediafireReleases &&
+          typeof stateDoc.mediafireReleases === 'object' &&
+          !Array.isArray(stateDoc.mediafireReleases)
+        ) {
+          analyticsState.mediafireReleases = {
+            ...stateDoc.mediafireReleases,
+            ...analyticsState.mediafireReleases,
+          };
+        }
         rebuildAnalyticsIndexes();
       } else {
         stateNeedsSeed = true;
@@ -868,6 +1046,12 @@ async function hydrateCloudState(force = false) {
         }
         if (authDoc.googleDriveConfig && typeof authDoc.googleDriveConfig === 'object') {
           googleDriveConfigState = authDoc.googleDriveConfig;
+        }
+        if (authDoc.mediafireConfig && typeof authDoc.mediafireConfig === 'object') {
+          mediafireConfigState = authDoc.mediafireConfig;
+        }
+        if (typeof authDoc.activeStorageProvider === 'string') {
+          activeStorageProvider = normalizeActiveStorageProvider(authDoc.activeStorageProvider);
         }
       } else {
         authNeedsSeed = true;
@@ -926,6 +1110,7 @@ function buildCloudStateSnapshot() {
     googleDriveReleases: analyticsState.googleDriveReleases,
     googleDriveVaultCache: sanitizeGoogleDriveVaultCache(analyticsState.googleDriveVaultCache),
     googleDriveVaultSyncedAt: String(analyticsState.googleDriveVaultSyncedAt || '').slice(0, 48),
+    mediafireReleases: analyticsState.mediafireReleases,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -936,7 +1121,8 @@ function buildCloudAuthSnapshot() {
     claimedAdmin: claimedAdminState,
     sessions: adminSessionsState.slice(-50),
     googleDriveConfig: googleDriveConfigState,
-    activeStorageProvider: 'GOOGLE_DRIVE',
+    mediafireConfig: mediafireConfigState,
+    activeStorageProvider: normalizeActiveStorageProvider(activeStorageProvider),
     updatedAt: new Date().toISOString(),
   };
 }
@@ -2501,9 +2687,11 @@ function buildReleaseFilesList({
     const primaryStorage =
       primaryFile.storage === 'GOOGLE_DRIVE'
         ? 'GOOGLE_DRIVE'
-        : primaryFile.storage === 'TERABOX_CLOUD'
-          ? 'TERABOX_CLOUD'
-          : 'DARKRED_DB_URL';
+        : primaryFile.storage === 'MEDIAFIRE'
+          ? 'MEDIAFIRE'
+          : primaryFile.storage === 'TERABOX_CLOUD'
+            ? 'TERABOX_CLOUD'
+            : 'DARKRED_DB_URL';
     const entry = {
       id: 'primary',
       originalName: String(primaryFile.originalName || modId),
@@ -2519,6 +2707,7 @@ function buildReleaseFilesList({
       if (primaryFile.fsId) entry.fsId = String(primaryFile.fsId);
       if (primaryFile.remotePath) entry.remotePath = String(primaryFile.remotePath);
       if (primaryFile.driveFileId) entry.driveFileId = String(primaryFile.driveFileId);
+      if (primaryFile.mediafireQuickKey) entry.mediafireQuickKey = String(primaryFile.mediafireQuickKey);
     }
     files.push(entry);
   }
@@ -2527,11 +2716,15 @@ function buildReleaseFilesList({
   for (const att of rawAtts) {
     if (!att || typeof att !== 'object' || !att.id) continue;
     const isGoogleDriveAtt = att.storage === 'GOOGLE_DRIVE' || Boolean(att.driveFileId);
-    if (!isGoogleDriveAtt && !att.remoteId) continue;
+    const isMediaFireAtt = att.storage === 'MEDIAFIRE' || Boolean(att.mediafireQuickKey);
+    if (!isGoogleDriveAtt && !isMediaFireAtt && !att.remoteId) continue;
     const attId = String(att.id);
-    const remoteObj = !isGoogleDriveAtt && remoteById && att.remoteId ? remoteById.get(String(att.remoteId)) : null;
+    const remoteObj =
+      !isGoogleDriveAtt && !isMediaFireAtt && remoteById && att.remoteId
+        ? remoteById.get(String(att.remoteId))
+        : null;
     const sizeBytes = Number(att.sizeBytes) || Number(remoteObj?.sizeBytes) || 0;
-    const attStorage = isGoogleDriveAtt ? 'GOOGLE_DRIVE' : 'DARKRED_DB_URL';
+    const attStorage = isGoogleDriveAtt ? 'GOOGLE_DRIVE' : isMediaFireAtt ? 'MEDIAFIRE' : 'DARKRED_DB_URL';
     const entry = {
       id: attId,
       originalName: String(att.originalName || remoteObj?.originalName || attId),
@@ -2545,6 +2738,7 @@ function buildReleaseFilesList({
       entry.sha256 = att.sha256 || att.md5 || remoteObj?.etagSha256 || '';
       if (att.remoteId) entry.remoteId = String(att.remoteId);
       if (att.driveFileId) entry.driveFileId = String(att.driveFileId);
+      if (att.mediafireQuickKey) entry.mediafireQuickKey = String(att.mediafireQuickKey);
     }
     files.push(entry);
   }
@@ -2694,7 +2888,72 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
       return baseRecord;
     });
 
-  const combined = [...remoteMods, ...googleDriveMods];
+  const mfMap =
+    analytics.mediafireReleases && typeof analytics.mediafireReleases === 'object'
+      ? analytics.mediafireReleases
+      : {};
+  const mediafireMods = Object.entries(mfMap)
+    .filter(([modId, rel]) => rel && typeof rel === 'object' && !hidden.has(String(modId)))
+    .map(([modId, rel]) => {
+      const loveList = Array.isArray(analytics.loves[modId]) ? analytics.loves[modId] : [];
+      const dlList = Array.isArray(analytics.downloads[modId]) ? analytics.downloads[modId] : [];
+      const safeVideo = cleanYouTubeUrl(rel.videoUrl);
+      const cover = getCoverInfo(rel.photoUrl, rel.photoWidth, rel.photoHeight);
+      const validAtts = Array.isArray(rel.attachments)
+        ? rel.attachments.filter((a) => a && a.id && (a.mediafireQuickKey || a.driveFileId || a.remoteId))
+        : [];
+      const files = buildReleaseFilesList({
+        modId,
+        primaryRemoved: Boolean(rel.primaryRemoved) && validAtts.length > 0,
+        primaryFile: {
+          originalName: String(rel.originalName || modId),
+          label: rel.primaryLabel || '',
+          sizeBytes: Number(rel.sizeBytes) || 0,
+          storage: 'MEDIAFIRE',
+          mediafireQuickKey: String(rel.mediafireQuickKey || ''),
+          md5: String(rel.hash || rel.md5 || ''),
+          uploadedAt: rel.uploadedAt || new Date().toISOString(),
+        },
+        attachments: validAtts,
+        remoteById,
+        includeAdminFields,
+      });
+      const totalSizeBytes = files.reduce((sum, f) => sum + (Number(f.sizeBytes) || 0), 0);
+      const leadFile = files[0];
+      const baseRecord = {
+        id: modId,
+        title: cleanDisplayTitle(rel.title, leadFile ? leadFile.originalName : rel.originalName),
+        originalName: leadFile ? leadFile.originalName : String(rel.originalName || modId),
+        category: detectCategory(rel.originalName, rel.category),
+        version: cleanVersion(rel.version),
+        description: cleanDescription(rel.description),
+        owner: cleanOwner(rel.owner),
+        videoUrl: safeVideo.valid ? safeVideo.url : '',
+        externalDownloadUrl: sanitizeExternalDownloadUrl(rel.externalDownloadUrl).url || '',
+        photoUrl: cover.url,
+        photoWidth: cover.width,
+        photoHeight: cover.height,
+        sizeBytes: totalSizeBytes || Number(rel.sizeBytes) || 0,
+        totalSizeBytes: totalSizeBytes || Number(rel.sizeBytes) || 0,
+        fileCount: files.length,
+        files,
+        uploadedAt: rel.uploadedAt || new Date().toISOString(),
+        storage: 'MEDIAFIRE',
+        loveCount: loveList.length,
+        downloadCount: dlList.length,
+        lovedByDevice: listMatchesDevice(loveList, deviceTokens, loveIndexes.get(modId)),
+        downloadedByDevice: listMatchesDevice(dlList, deviceTokens, downloadIndexes.get(modId)),
+        shareUrl: '/share/' + encodeURIComponent(modId),
+        downloadUrl: leadFile ? leadFile.downloadUrl : '/download/' + encodeURIComponent(modId),
+      };
+      if (includeAdminFields) {
+        baseRecord.mediafireQuickKey = String(rel.mediafireQuickKey || '');
+        baseRecord.sha256 = String(rel.hash || rel.md5 || '');
+      }
+      return baseRecord;
+    });
+
+  const combined = [...remoteMods, ...googleDriveMods, ...mediafireMods];
   combined.sort((a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime());
   knownVisibleModIds.clear();
   for (const m of combined) knownVisibleModIds.add(m.id);
@@ -2704,6 +2963,7 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
     localCount: 0,
     remoteCount: remoteMods.length,
     googleDriveCount: googleDriveMods.length,
+    mediafireCount: mediafireMods.length,
   };
 }
 
@@ -2921,6 +3181,59 @@ async function handleDownloadRequest(req, res) {
     const hidden = new Set(analytics.hiddenRemoteIds);
     if (hidden.has(modId)) {
       return res.status(404).send('File not found.');
+    }
+
+    const mfRel =
+      analytics.mediafireReleases && typeof analytics.mediafireReleases === 'object'
+        ? analytics.mediafireReleases[modId]
+        : null;
+
+    if (mfRel && typeof mfRel === 'object') {
+      const attachments = Array.isArray(mfRel.attachments)
+        ? mfRel.attachments.filter((a) => a && a.id && a.mediafireQuickKey)
+        : [];
+      const primaryActive = !(Boolean(mfRel.primaryRemoved) && attachments.length > 0);
+      let chosenFile = null;
+      if (requestedFileId && requestedFileId !== 'primary') {
+        chosenFile = attachments.find((a) => String(a.id) === requestedFileId) || null;
+      } else if (!requestedFileId && !primaryActive && attachments[0]) {
+        chosenFile = attachments[0];
+      } else if ((!requestedFileId || requestedFileId === 'primary') && primaryActive) {
+        chosenFile = {
+          storage: 'MEDIAFIRE',
+          mediafireQuickKey: mfRel.mediafireQuickKey,
+          downloadUrl: mfRel.downloadUrl || '',
+          externalDownloadUrl: sanitizeExternalDownloadUrl(mfRel.externalDownloadUrl).url || '',
+          originalName: mfRel.originalName || modId,
+        };
+      }
+      if (!chosenFile) {
+        return res.status(404).send('File not found.');
+      }
+      if (chosenFile.externalDownloadUrl) {
+        recordReleaseDownload(modId, deviceTokens);
+        res.setHeader('Cache-Control', 'no-store');
+        return res.redirect(302, chosenFile.externalDownloadUrl);
+      }
+      const qk = String(chosenFile.mediafireQuickKey || '').trim();
+      let targetUrl = isSafeMediaFireUrl(chosenFile.downloadUrl)
+        ? String(chosenFile.downloadUrl).trim()
+        : buildMediaFireCanonicalUrl(qk, chosenFile.originalName);
+      if (qk && mediafireConfigState && mediafireConfigState.sessionToken) {
+        try {
+          const resolved = await getMediaFireFileLinks(mediafireConfigState.sessionToken, qk);
+          if (resolved.directDownload) targetUrl = resolved.directDownload;
+          else if (resolved.normalDownload) targetUrl = resolved.normalDownload;
+        } catch {
+          // Fall back to canonical MediaFire link
+        }
+      }
+      if (!targetUrl || !isSafeMediaFireUrl(targetUrl)) {
+        return res.status(400).send('Invalid MediaFire download link.');
+      }
+      recordReleaseDownload(modId, deviceTokens);
+      res.setHeader('Cache-Control', 'no-store');
+      return res.redirect(302, targetUrl);
     }
 
     const gdRel =
@@ -3316,19 +3629,21 @@ function buildSafeGoogleDriveSummary() {
 
 app.get('/api/admin/stats', requireAdmin, async (_req, res) => {
   try {
-    const { merged, analytics, localCount, remoteCount, googleDriveCount } = await getMergedMods(null, true);
+    const { merged, analytics, localCount, remoteCount, googleDriveCount, mediafireCount } = await getMergedMods(null, true);
     const summary = buildSummary(merged, analytics);
     return res.json({
       ok: true,
       siteName: SITE_NAME,
-      storageMode: 'GOOGLE_DRIVE',
-      activeStorageProvider: 'GOOGLE_DRIVE',
+      storageMode: activeStorageProvider,
+      activeStorageProvider: normalizeActiveStorageProvider(activeStorageProvider),
       summary,
       localCount,
       remoteCount,
       googleDriveCount,
+      mediafireCount,
       authMode: getAuthModeInfo().mode,
       googleDrive: buildSafeGoogleDriveSummary(),
+      mediafire: buildSafeMediaFireSummary(),
       database: buildSafeDatabaseSummary(),
       bandwidth: buildSafeBandwidthSummary(),
     });
@@ -3772,9 +4087,13 @@ app.put('/api/admin/mods/:id', requireAdmin, async (req, res) => {
       ? fileUpdates.labels
       : {};
 
-    const existingRecord = gdRel || analytics.remoteMeta[modId] || {};
+    const mfRel =
+      analytics.mediafireReleases && typeof analytics.mediafireReleases === 'object'
+        ? analytics.mediafireReleases[modId]
+        : null;
+    const existingRecord = gdRel || mfRel || analytics.remoteMeta[modId] || {};
     const currentAtts = Array.isArray(existingRecord.attachments)
-      ? existingRecord.attachments.filter((a) => a && a.id && (a.remoteId || a.driveFileId))
+      ? existingRecord.attachments.filter((a) => a && a.id && (a.remoteId || a.driveFileId || a.mediafireQuickKey))
       : [];
 
     if (removeIds.size > 0) {
@@ -3845,6 +4164,30 @@ app.put('/api/admin/mods/:id', requireAdmin, async (req, res) => {
         primaryRemoved: nextPrimaryRemoved,
         attachments: keptAtts,
       };
+    } else if (mfRel) {
+      const hasIncomingExt = Object.prototype.hasOwnProperty.call(req.body || {}, 'externalDownloadUrl');
+      const extCheck = hasIncomingExt
+        ? sanitizeExternalDownloadUrl(req.body?.externalDownloadUrl)
+        : sanitizeExternalDownloadUrl(mfRel.externalDownloadUrl);
+      if (!extCheck.valid) {
+        return res.status(400).json({ ok: false, error: extCheck.error });
+      }
+      analytics.mediafireReleases[modId] = {
+        ...mfRel,
+        title: String(req.body?.title || mfRel.title || '').trim().slice(0, 120),
+        version: cleanVersion(req.body?.version ?? mfRel.version),
+        category: nextRemoteCategory || detectCategory(mfRel.originalName, ''),
+        description: cleanDescription(req.body?.description ?? mfRel.description),
+        owner: cleanOwner(req.body?.owner ?? mfRel.owner),
+        videoUrl: videoCheck.url,
+        externalDownloadUrl: extCheck.url,
+        photoUrl: nextPhotoUrl,
+        photoWidth: nextPhotoWidth,
+        photoHeight: nextPhotoHeight,
+        primaryLabel: nextPrimaryLabel,
+        primaryRemoved: nextPrimaryRemoved,
+        attachments: keptAtts,
+      };
     } else {
       analytics.remoteMeta[modId] = {
         title: String(req.body?.title || existingRecord.title || '').trim().slice(0, 120),
@@ -3904,6 +4247,11 @@ app.delete('/api/admin/mods/:id', requireAdmin, async (req, res) => {
         ? analytics.googleDriveReleases[modId]
         : null;
 
+    const mfRel =
+      analytics.mediafireReleases && typeof analytics.mediafireReleases === 'object'
+        ? analytics.mediafireReleases[modId]
+        : null;
+
     const gToken = getGoogleAccessTokenFromReq(req);
     const deleteDriveFiles = req.query?.deleteDriveFiles === 'true';
 
@@ -3920,8 +4268,12 @@ app.delete('/api/admin/mods/:id', requireAdmin, async (req, res) => {
       }
     }
 
-    if (gdRel || !analytics.hiddenRemoteIds.includes(modId)) {
-      const oldRecord = gdRel || analytics.remoteMeta[modId];
+    if (mfRel && deleteDriveFiles && mfRel.mediafireQuickKey) {
+      await withMediaFireSession((token) => deleteMediaFireFile(token, mfRel.mediafireQuickKey)).catch(() => {});
+    }
+
+    if (gdRel || mfRel || !analytics.hiddenRemoteIds.includes(modId)) {
+      const oldRecord = gdRel || mfRel || analytics.remoteMeta[modId];
       if (oldRecord && Array.isArray(oldRecord.attachments)) {
         for (const att of oldRecord.attachments) {
           if (att && att.remoteId && !analytics.hiddenRemoteIds.includes(String(att.remoteId))) {
@@ -3934,6 +4286,9 @@ app.delete('/api/admin/mods/:id', requireAdmin, async (req, res) => {
       }
       if (gdRel) {
         delete analytics.googleDriveReleases[modId];
+      }
+      if (mfRel) {
+        delete analytics.mediafireReleases[modId];
       }
       // Preserve analytics.loves[modId] and analytics.downloads[modId] permanently so store totals never decrease
       delete analytics.remoteMeta[modId];
@@ -3957,7 +4312,7 @@ app.delete('/api/admin/mods/:id', requireAdmin, async (req, res) => {
     return res.json({
       ok: true,
       deletedId: modId,
-      scope: gdRel ? 'google_drive_removed' : 'cloud_hidden',
+      scope: gdRel ? 'google_drive_removed' : mfRel ? 'mediafire_removed' : 'cloud_hidden',
       preservedLoves,
       preservedDownloads,
     });
@@ -4565,6 +4920,371 @@ app.delete('/api/google-drive/upload/cancel/:sessionId', requireAdmin, async (re
     }
   }
   return res.json({ ok: true });
+});
+
+// ========================
+// MediaFire Cloud Storage Routes (Admin Protected)
+// ========================
+
+app.get('/api/mediafire/status', requireAdmin, (_req, res) => {
+  return res.json({
+    ok: true,
+    activeStorageProvider: normalizeActiveStorageProvider(activeStorageProvider),
+    mediafire: buildSafeMediaFireSummary(),
+  });
+});
+
+app.post('/api/mediafire/provider', requireAdmin, async (req, res) => {
+  const nextProvider = normalizeActiveStorageProvider(req.body?.provider);
+  activeStorageProvider = nextProvider;
+  await persistCloudAuthNow().catch(() => {});
+  return res.json({
+    ok: true,
+    activeStorageProvider,
+    mediafire: buildSafeMediaFireSummary(),
+  });
+});
+
+app.post('/api/mediafire/connect', requireAdmin, async (req, res) => {
+  try {
+    const mode = String(req.body?.mode || 'credentials').trim().toLowerCase();
+    const requestedFolderName = sanitizeMediaFireFolderName(req.body?.folderName || MEDIAFIRE_DEFAULT_FOLDER);
+    const requestedFolderKey = String(req.body?.folderKey || '').trim();
+    if (requestedFolderKey && !isValidMediaFireFolderKey(requestedFolderKey)) {
+      return res.status(400).json({ ok: false, error: 'Invalid MediaFire folder key.' });
+    }
+
+    let sessionToken = '';
+    let appId = '';
+    let authSource = 'admin';
+
+    if (mode === 'token') {
+      const pasted = String(req.body?.sessionToken || '').trim();
+      if (!pasted || pasted.length < 16) {
+        return res.status(400).json({ ok: false, error: 'Enter a valid MediaFire session token.' });
+      }
+      sessionToken = pasted;
+    } else if (mode === 'env') {
+      const envCfg = getMediaFireEnvConfig();
+      if (!envCfg.configured) {
+        return res.status(400).json({
+          ok: false,
+          error: 'MEDIAFIRE_APP_ID, MEDIAFIRE_EMAIL, and MEDIAFIRE_PASSWORD are not set on the server.',
+        });
+      }
+      const auth = await getMediaFireSessionToken({
+        email: envCfg.email,
+        password: envCfg.password,
+        applicationId: envCfg.appId,
+        apiKey: envCfg.apiKey,
+      });
+      sessionToken = auth.sessionToken;
+      appId = envCfg.appId;
+      authSource = 'env';
+    } else {
+      const email = String(req.body?.email || '').trim();
+      const password = String(req.body?.password || '');
+      appId = String(req.body?.appId || '').trim();
+      const apiKey = String(req.body?.apiKey || '').trim();
+      if (!email || !password || !appId) {
+        return res.status(400).json({
+          ok: false,
+          error: 'MediaFire Email, Password, and App ID are required.',
+        });
+      }
+      const auth = await getMediaFireSessionToken({
+        email,
+        password,
+        applicationId: appId,
+        apiKey,
+      });
+      sessionToken = auth.sessionToken;
+    }
+
+    const info = await getMediaFireUserInfo(sessionToken);
+    let folder = { folderKey: 'myfiles', folderName: requestedFolderName };
+    if (requestedFolderKey) {
+      folder = await getMediaFireFolderInfo(sessionToken, requestedFolderKey);
+    } else {
+      folder = await ensureMediaFireFolder(sessionToken, requestedFolderName).catch(() => ({
+        folderKey: 'myfiles',
+        folderName: 'My Files',
+      }));
+    }
+
+    mediafireConfigState = {
+      sessionToken,
+      email: info.email || String(req.body?.email || '').trim(),
+      displayName: info.displayName,
+      appId,
+      folderKey: folder.folderKey,
+      folderName: folder.folderName,
+      premium: info.premium,
+      quota: info.quota,
+      authSource,
+      connectedAt: new Date().toISOString(),
+    };
+    activeStorageProvider = 'MEDIAFIRE';
+    await persistCloudAuthNow().catch(() => {});
+
+    return res.json({
+      ok: true,
+      activeStorageProvider,
+      mediafire: buildSafeMediaFireSummary(),
+    });
+  } catch (err) {
+    return res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to connect MediaFire account.',
+    });
+  }
+});
+
+app.post('/api/mediafire/disconnect', requireAdmin, async (_req, res) => {
+  mediafireConfigState = null;
+  if (activeStorageProvider === 'MEDIAFIRE') {
+    activeStorageProvider = 'GOOGLE_DRIVE';
+  }
+  await persistCloudAuthNow().catch(() => {});
+  return res.json({
+    ok: true,
+    activeStorageProvider,
+    mediafire: buildSafeMediaFireSummary(),
+  });
+});
+
+app.get('/api/mediafire/files', requireAdmin, async (req, res) => {
+  try {
+    const requestedFolder = String(req.query?.folderKey || '').trim();
+    const targetFolder = requestedFolder && isValidMediaFireFolderKey(requestedFolder)
+      ? requestedFolder
+      : (mediafireConfigState && mediafireConfigState.folderKey) || 'myfiles';
+    const chunk = Math.max(1, Number(req.query?.chunk) || 1);
+
+    const listing = await withMediaFireSession((token) =>
+      listMediaFireFolderContent(token, targetFolder, 'all', chunk)
+    );
+    const publishedKeys = collectPublishedMediaFireKeys();
+    const files = listing.files.map((f) => ({
+      ...f,
+      published: publishedKeys.has(f.quickKey),
+    }));
+
+    // Refresh account quota in the background when listing
+    withMediaFireSession((token) => getMediaFireUserInfo(token))
+      .then((info) => {
+        if (mediafireConfigState) {
+          mediafireConfigState.quota = info.quota;
+          mediafireConfigState.email = info.email || mediafireConfigState.email;
+          mediafireConfigState.displayName = info.displayName || mediafireConfigState.displayName;
+          mediafireConfigState.premium = info.premium;
+        }
+      })
+      .catch(() => {});
+
+    return res.json({
+      ok: true,
+      folderKey: listing.folderKey,
+      folderName: (mediafireConfigState && mediafireConfigState.folderName) || MEDIAFIRE_DEFAULT_FOLDER,
+      folders: listing.folders,
+      files,
+      moreChunks: listing.moreChunks,
+      chunkNumber: listing.chunkNumber,
+      mediafire: buildSafeMediaFireSummary(),
+    });
+  } catch (err) {
+    return res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to list MediaFire files.',
+    });
+  }
+});
+
+app.post('/api/mediafire/import', requireAdmin, async (req, res) => {
+  try {
+    let quickKey = String(req.body?.quickKey || '').trim();
+    let filename = path.basename(String(req.body?.filename || '').trim());
+    let shareUrl = String(req.body?.shareUrl || '').trim();
+    const sizeBytes = Math.max(0, Number(req.body?.sizeBytes) || 0);
+
+    if (!quickKey && shareUrl) {
+      const parsed = parseMediaFireShareUrl(shareUrl);
+      if (!parsed) {
+        return res.status(400).json({ ok: false, error: 'Enter a valid MediaFire file link (https://www.mediafire.com/file/...).' });
+      }
+      quickKey = parsed.quickKey;
+      if (!filename) filename = parsed.filename || quickKey;
+      shareUrl = parsed.shareUrl;
+    }
+
+    if (!isValidMediaFireKey(quickKey)) {
+      return res.status(400).json({ ok: false, error: 'Invalid MediaFire quick key.' });
+    }
+
+    const finalFilename = filename || quickKey;
+    const downloadUrl = isSafeMediaFireUrl(shareUrl)
+      ? shareUrl
+      : buildMediaFireCanonicalUrl(quickKey, finalFilename);
+    const modId = 'mf-' + quickKey;
+    const nowIso = new Date().toISOString();
+    const category = ALLOWED_CATEGORIES.has(String(req.body?.category || '').trim().toLowerCase())
+      ? String(req.body.category).trim().toLowerCase()
+      : detectCategory(finalFilename, '');
+
+    const analytics = loadAnalytics();
+    analytics.hiddenRemoteIds = analytics.hiddenRemoteIds.filter((id) => id !== modId);
+    if (!analytics.mediafireReleases || typeof analytics.mediafireReleases !== 'object') {
+      analytics.mediafireReleases = {};
+    }
+    analytics.mediafireReleases[modId] = {
+      id: modId,
+      title: String(req.body?.title || cleanDisplayTitle('', finalFilename)).trim().slice(0, 120),
+      originalName: finalFilename,
+      category,
+      version: cleanVersion(req.body?.version || '1.0'),
+      description: cleanDescription(req.body?.description || ''),
+      owner: cleanOwner(req.body?.owner || ''),
+      videoUrl: '',
+      externalDownloadUrl: '',
+      photoUrl: '',
+      photoWidth: 0,
+      photoHeight: 0,
+      sizeBytes,
+      storage: 'MEDIAFIRE',
+      mediafireQuickKey: quickKey,
+      downloadUrl,
+      hash: String(req.body?.hash || '').trim().slice(0, 128),
+      attachments: [],
+      uploadedAt: nowIso,
+    };
+
+    await persistCloudStateNow();
+    broadcastCatalogUpdate('create', modId);
+
+    return res.json({
+      ok: true,
+      modId,
+      quickKey,
+      downloadUrl,
+      filename: finalFilename,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to publish MediaFire file.',
+    });
+  }
+});
+
+app.post(
+  '/api/mediafire/upload',
+  requireAdmin,
+  (req, res, next) => {
+    mediafireUploadTemp.single('file')(req, res, (err) => {
+      if (err) {
+        return res.status(400).json({ ok: false, error: err.message || 'Invalid upload file.' });
+      }
+      return next();
+    });
+  },
+  async (req, res) => {
+    const uploaded = req.file;
+    if (!uploaded || !uploaded.path) {
+      return res.status(400).json({ ok: false, error: 'Choose a file to upload to MediaFire.' });
+    }
+    try {
+      const targetFolder = (mediafireConfigState && mediafireConfigState.folderKey) || 'myfiles';
+      const originalName = path.basename(String(uploaded.originalname || 'file.bin').trim() || 'file.bin');
+      const result = await withMediaFireSession((token) =>
+        uploadFileStreamToMediaFire({
+          sessionToken: token,
+          folderKey: targetFolder,
+          filePath: uploaded.path,
+          fileName: originalName,
+          sizeBytes: uploaded.size,
+          contentType: uploaded.mimetype || 'application/octet-stream',
+        })
+      );
+
+      const publish = String(req.body?.publish ?? 'true').toLowerCase() !== 'false';
+      const modId = 'mf-' + result.quickKey;
+
+      if (publish) {
+        const rawCategory = String(req.body?.category || '').trim().toLowerCase();
+        const category = ALLOWED_CATEGORIES.has(rawCategory)
+          ? rawCategory
+          : detectCategory(result.filename || originalName, '');
+        const videoCheck = cleanYouTubeUrl(typeof req.body?.videoUrl === 'string' ? req.body.videoUrl : '');
+        const analytics = loadAnalytics();
+        analytics.hiddenRemoteIds = analytics.hiddenRemoteIds.filter((id) => id !== modId);
+        if (!analytics.mediafireReleases || typeof analytics.mediafireReleases !== 'object') {
+          analytics.mediafireReleases = {};
+        }
+        analytics.mediafireReleases[modId] = {
+          id: modId,
+          title: String(req.body?.title || cleanDisplayTitle('', result.filename || originalName)).trim().slice(0, 120),
+          originalName: result.filename || originalName,
+          category,
+          version: cleanVersion(req.body?.version || '1.0'),
+          description: cleanDescription(req.body?.description || ''),
+          owner: cleanOwner(req.body?.owner || ''),
+          videoUrl: videoCheck.valid ? videoCheck.url : '',
+          externalDownloadUrl: '',
+          photoUrl: '',
+          photoWidth: 0,
+          photoHeight: 0,
+          sizeBytes: result.sizeBytes || uploaded.size || 0,
+          storage: 'MEDIAFIRE',
+          mediafireQuickKey: result.quickKey,
+          downloadUrl: result.normalDownload,
+          hash: result.hash || '',
+          attachments: [],
+          uploadedAt: new Date().toISOString(),
+        };
+        await persistCloudStateNow();
+        broadcastCatalogUpdate('create', modId);
+      }
+
+      return res.json({
+        ok: true,
+        published: publish,
+        modId,
+        quickKey: result.quickKey,
+        filename: result.filename || originalName,
+        sizeBytes: result.sizeBytes || uploaded.size || 0,
+        downloadUrl: result.normalDownload,
+      });
+    } catch (err) {
+      return res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'MediaFire upload failed.',
+      });
+    } finally {
+      try {
+        if (uploaded && uploaded.path && fs.existsSync(uploaded.path)) {
+          fs.unlinkSync(uploaded.path);
+        }
+      } catch {
+        // Ignore temp cleanup failure
+      }
+    }
+  }
+);
+
+app.delete('/api/mediafire/files/:quickKey', requireAdmin, async (req, res) => {
+  try {
+    const quickKey = String(req.params.quickKey || '').trim();
+    if (!isValidMediaFireKey(quickKey)) {
+      return res.status(400).json({ ok: false, error: 'Invalid MediaFire quick key.' });
+    }
+    await withMediaFireSession((token) => deleteMediaFireFile(token, quickKey));
+    return res.json({ ok: true, deletedQuickKey: quickKey });
+  } catch (err) {
+    return res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to delete MediaFire file.',
+    });
+  }
 });
 
 // Legacy Render disk staging endpoints permanently disabled (Cloud Storage Only)

@@ -9,8 +9,8 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "build": "node --check server.js && node --check public/store.js && node --check public/admin.js && node --check public/cropper.js && node --check public/share.js",
-    "lint": "node --check server.js && node --check public/store.js && node --check public/admin.js && node --check public/cropper.js && node --check public/share.js"
+    "build": "node --check server.js && node --check mediafire-client.js && node --check public/store.js && node --check public/admin.js && node --check public/cropper.js && node --check public/share.js",
+    "lint": "node --check server.js && node --check mediafire-client.js && node --check public/store.js && node --check public/admin.js && node --check public/cropper.js && node --check public/share.js"
   },
   "dependencies": {
     "dotenv": "^16.4.7",

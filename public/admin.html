@@ -155,17 +155,22 @@
         </div>
       </section>
 
-      <!-- Cloud Storage Connection Panel (Google Drive Only) -->
-      <section class="panel" aria-label="Google Drive storage connection">
-        <div class="panel-head">
+      <!-- Cloud Storage Connection Panel (Google Drive & MediaFire) -->
+      <section class="panel" aria-label="Cloud storage connection">
+        <div class="panel-head" style="align-items:flex-start;gap:12px;flex-wrap:wrap;">
           <div>
-            <h2 class="panel-title">Google Drive Vault</h2>
-            <p class="panel-sub">Connect Google Drive (saved login) to stream APKs, ZIPs, LUAs, and covers with zero Render storage or RAM.</p>
+            <h2 class="panel-title">Cloud Storage Vault</h2>
+            <p class="panel-sub">Connect Google Drive or MediaFire to host APKs, ZIPs, LUAs, and mods with zero Render disk storage.</p>
+          </div>
+          <div class="segmented" role="tablist" aria-label="Cloud storage provider" style="flex-shrink:0;">
+            <button type="button" id="storage-tab-gdrive" class="seg-btn is-active" data-storage-tab="GOOGLE_DRIVE" role="tab" aria-selected="true">Google Drive</button>
+            <button type="button" id="storage-tab-mediafire" class="seg-btn" data-storage-tab="MEDIAFIRE" role="tab" aria-selected="false">MediaFire</button>
           </div>
         </div>
 
         <div class="cloud-status-stack">
           <div id="gd-status-text" class="db-state" style="margin-bottom:0;">Google Drive: Checking...</div>
+          <div id="mf-status-text" class="db-state" style="margin-bottom:0;" hidden>MediaFire: Checking...</div>
         </div>
 
         <!-- Google Drive Connection Pane -->
@@ -221,8 +226,93 @@
               <a id="gd-console-link" class="btn btn-secondary" href="https://console.firebase.google.com/" target="_blank" rel="noopener noreferrer" style="min-height:36px;padding:6px 12px;">Firebase Authorized Domains</a>
             </div>
           </div>
+        </div>
 
-          <div id="db-persistence-box" class="tb-quota-box" style="margin-top:14px;">
+        <!-- MediaFire Connection Pane -->
+        <div id="conn-pane-mediafire" class="conn-pane" hidden>
+          <div id="mf-quota-wrap" class="tb-quota-box" hidden>
+            <div class="tb-quota-top">
+              <span id="mf-account-label" class="tb-account-name">MediaFire</span>
+              <span id="mf-quota-text" class="mono tabular">0 B / 0 B</span>
+            </div>
+            <div class="progress-track" style="margin-bottom:10px;">
+              <div id="mf-quota-fill" class="progress-fill"></div>
+            </div>
+            <div class="tb-connected-actions" style="flex-wrap:wrap;gap:8px;">
+              <button type="button" id="mf-browse-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;flex:1 1 auto;">Browse Files</button>
+              <button type="button" id="mf-disconnect-btn" class="btn btn-danger" style="min-height:36px;padding:6px 12px;">Disconnect</button>
+            </div>
+          </div>
+
+          <div id="mf-signedout-box" class="gd-signedout-box">
+            <div class="field" style="margin-bottom:8px;">
+              <label class="field-label" for="mf-folder-name">Vault Folder Name</label>
+              <input id="mf-folder-name" class="input mono" type="text" maxlength="80" value="DarkRedVault" placeholder="DarkRedVault" />
+            </div>
+
+            <div class="segmented" role="tablist" aria-label="MediaFire connection method" style="margin-bottom:10px;">
+              <button type="button" id="mf-mode-creds-btn" class="seg-btn is-active" data-mf-mode="credentials" role="tab" aria-selected="true">App Login</button>
+              <button type="button" id="mf-mode-token-btn" class="seg-btn" data-mf-mode="token" role="tab" aria-selected="false">Session Token</button>
+            </div>
+
+            <div id="mf-creds-fields">
+              <div class="field" style="margin-bottom:8px;">
+                <label class="field-label" for="mf-email">MediaFire Email</label>
+                <input id="mf-email" class="input" type="email" autocomplete="username" placeholder="you@example.com" />
+              </div>
+              <div class="field" style="margin-bottom:8px;">
+                <label class="field-label" for="mf-password">MediaFire Password</label>
+                <input id="mf-password" class="input" type="password" autocomplete="current-password" placeholder="Sent directly to MediaFire (not saved)" />
+              </div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+                <div class="field" style="margin-bottom:0;">
+                  <label class="field-label" for="mf-app-id">App ID</label>
+                  <input id="mf-app-id" class="input mono" type="text" placeholder="e.g. 12345" />
+                </div>
+                <div class="field" style="margin-bottom:0;">
+                  <label class="field-label" for="mf-api-key">API Key (optional)</label>
+                  <input id="mf-api-key" class="input mono" type="password" placeholder="Optional key" />
+                </div>
+              </div>
+            </div>
+
+            <div id="mf-token-fields" hidden>
+              <div class="field" style="margin-bottom:8px;">
+                <label class="field-label" for="mf-session-token">MediaFire Session Token</label>
+                <input id="mf-session-token" class="input mono" type="password" placeholder="Paste session_token from MediaFire API" />
+              </div>
+            </div>
+
+            <div id="mf-connect-banner" class="banner" role="alert" style="margin-bottom:8px;"></div>
+
+            <div class="tb-connected-actions" style="flex-wrap:wrap;gap:8px;align-items:center;">
+              <button type="button" id="mf-connect-btn" class="btn btn-primary" style="min-height:38px;padding:6px 16px;flex:1 1 auto;">Connect MediaFire</button>
+              <button type="button" id="mf-env-connect-btn" class="btn btn-secondary" style="min-height:38px;padding:6px 12px;" hidden>Use Server .env</button>
+            </div>
+            <p class="tb-helper-note" style="margin-top:8px;margin-bottom:0;">
+              Get your App ID &amp; API Key from <a href="https://www.mediafire.com/developers/" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">mediafire.com/developers</a>. Passwords are never saved to disk or database.
+            </p>
+          </div>
+
+          <div class="tb-quota-box" style="margin-top:12px;">
+            <div class="tb-quota-top" style="align-items:center;gap:8px;margin-bottom:6px;">
+              <span class="tb-account-name">Quick Publish MediaFire Link</span>
+            </div>
+            <p class="tb-helper-note" style="margin-bottom:8px;">
+              Already uploaded a file on MediaFire? Paste its <span class="mono">mediafire.com/file/...</span> link to publish it immediately to the Store (no App ID needed).
+            </p>
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              <input id="mf-quick-url" class="input mono" type="url" placeholder="https://www.mediafire.com/file/abc123/App.apk/file" />
+              <div style="display:flex;gap:8px;">
+                <input id="mf-quick-title" class="input" type="text" maxlength="120" placeholder="Release title (optional)" style="flex:1 1 auto;" />
+                <button type="button" id="mf-quick-publish-btn" class="btn btn-secondary" style="min-height:38px;padding:6px 12px;white-space:nowrap;">Publish</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="conn-pane" style="margin-top:14px;">
+          <div id="db-persistence-box" class="tb-quota-box" style="margin-top:0;">
             <div class="tb-quota-top" style="align-items:center;gap:8px;margin-bottom:6px;">
               <span class="tb-account-name">Cloud MongoDB Persistence</span>
               <button type="button" id="db-sync-btn" class="btn btn-secondary" style="min-height:32px;padding:4px 10px;">Sync DB</button>
@@ -427,6 +517,26 @@
     </div>
   </div>
 
+  <!-- Browse & Publish MediaFire Vault Modal -->
+  <div id="mf-browse-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="mf-browse-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="mf-browse-title" class="panel-title">MediaFire Vault</h2>
+          <p id="mf-browse-folder" class="mod-cell-file">DarkRedVault</p>
+        </div>
+        <div class="staged-top-actions">
+          <button type="button" id="mf-browse-up-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;" hidden>Root</button>
+          <button type="button" id="mf-browse-refresh-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;">Refresh</button>
+          <button type="button" id="mf-browse-close-btn" class="btn btn-ghost" style="min-height:36px;padding:6px 12px;">Close</button>
+        </div>
+      </div>
+
+      <div id="mf-browse-banner" class="banner" role="alert"></div>
+      <div id="mf-browse-list" class="tb-browse-list"></div>
+    </div>
+  </div>
+
   <!-- Google Drive Destructive Action Confirmation Modal -->
   <div id="gd-confirm-modal" class="modal-backdrop" hidden>
     <div class="modal-card gd-confirm-card" role="alertdialog" aria-modal="true" aria-labelledby="gd-confirm-title" aria-describedby="gd-confirm-desc">
@@ -513,6 +623,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/cropper.js"></script>
-  <script src="/admin.js?v=20261242"></script>
+  <script src="/admin.js?v=20261243"></script>
 </body>
 </html>

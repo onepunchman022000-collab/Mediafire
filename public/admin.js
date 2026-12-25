@@ -55,6 +55,11 @@
   let uploadCanceled = false;
   let isGoogleDriveConnected = false;
   let googleDriveInfo = null;
+  let activeStorageProvider = 'GOOGLE_DRIVE';
+  let isMediaFireConnected = false;
+  let mediafireInfo = null;
+  let mfConnectMode = 'credentials';
+  let mfCurrentFolderKey = 'myfiles';
   // Strictly in-memory OAuth access token (never localStorage/sessionStorage)
   let googleDriveAccessToken = '';
   let activeGoogleDriveSessionId = '';
@@ -448,10 +453,14 @@
         tdStorage.style.color = 'var(--ok, #4ade80)';
         tdStorage.textContent = 'Google Drive';
         tdStorage.title = 'File stored in Google Drive (metadata only in Cloud MongoDB)';
+      } else if (m.storage === 'MEDIAFIRE') {
+        tdStorage.style.color = '#38bdf8';
+        tdStorage.textContent = 'MediaFire';
+        tdStorage.title = 'File hosted on MediaFire Cloud Storage (metadata only in Cloud MongoDB)';
       } else {
         tdStorage.style.color = 'var(--text-muted)';
         tdStorage.textContent = 'Legacy (Read-Only)';
-        tdStorage.title = 'Existing legacy release — new uploads always go to Google Drive';
+        tdStorage.title = 'Existing legacy release — new uploads go to Google Drive or MediaFire';
       }
       tr.appendChild(tdStorage);
 
@@ -517,6 +526,10 @@
         delBtn.addEventListener('click', () => {
           if (m.storage === 'GOOGLE_DRIVE') {
             void confirmAndDeleteGoogleDriveRelease(m);
+            return;
+          }
+          if (m.storage === 'MEDIAFIRE') {
+            void confirmAndDeleteMediaFireRelease(m);
             return;
           }
           pendingDeleteId = m.id;
@@ -751,6 +764,10 @@
         document.getElementById('kpi-downloads').textContent = String(Number(s.totalDownloads) || 0);
 
         renderGoogleDriveStatus(statsData.googleDrive || null);
+        renderMediaFireStatus(statsData.mediafire || null);
+        if (statsData.activeStorageProvider) {
+          applyStorageProviderTab(statsData.activeStorageProvider, false);
+        }
         renderDatabaseStatus(statsData.database || null);
         renderBandwidthStatus(statsData.bandwidth || null);
         if (statsData.googleDrive && statsData.googleDrive.available) {
@@ -789,7 +806,7 @@
       pendingDeleteId = '';
       showToast(
         deleteDriveFiles
-          ? 'Release removed from Store & Google Drive (Loves & Downloads saved).'
+          ? 'Release removed from Store & Cloud Storage (Loves & Downloads saved).'
           : 'Release removed from store (Loves & Downloads saved).',
         'ok'
       );
@@ -1707,6 +1724,11 @@
         setBanner('admin-banner', 'Invalid YouTube link for "' + item.title + '". Use youtube.com or youtu.be.', 'err');
         return;
       }
+    }
+
+    if (activeStorageProvider === 'MEDIAFIRE') {
+      await uploadStagedToMediaFire();
+      return;
     }
 
     if (isGoogleDriveConnected && !googleDriveAccessToken && (gdGsiClient || gdFirebaseSdk)) {
@@ -3567,6 +3589,10 @@
         closeGoogleDriveBrowseModal();
         return;
       }
+      if (!document.getElementById('mf-browse-modal').hidden) {
+        closeMediaFireBrowseModal();
+        return;
+      }
       if (!document.getElementById('edit-modal').hidden) {
         closeEditModal();
       }
@@ -3694,6 +3720,530 @@
       }
     });
   }
+
+  // ================= MediaFire Cloud Storage Manager =================
+  function applyStorageProviderTab(provider, persist = false) {
+    const next = String(provider || '').toUpperCase() === 'MEDIAFIRE' ? 'MEDIAFIRE' : 'GOOGLE_DRIVE';
+    activeStorageProvider = next;
+    const isMf = next === 'MEDIAFIRE';
+
+    const tabGd = document.getElementById('storage-tab-gdrive');
+    const tabMf = document.getElementById('storage-tab-mediafire');
+    const paneGd = document.getElementById('conn-pane-gdrive');
+    const paneMf = document.getElementById('conn-pane-mediafire');
+    const statusGd = document.getElementById('gd-status-text');
+    const statusMf = document.getElementById('mf-status-text');
+    const uploadDesc = document.getElementById('upload-target-desc');
+
+    if (tabGd) {
+      tabGd.classList.toggle('is-active', !isMf);
+      tabGd.setAttribute('aria-selected', String(!isMf));
+    }
+    if (tabMf) {
+      tabMf.classList.toggle('is-active', isMf);
+      tabMf.setAttribute('aria-selected', String(isMf));
+    }
+    if (paneGd) paneGd.hidden = isMf;
+    if (paneMf) paneMf.hidden = !isMf;
+    if (statusGd) statusGd.hidden = isMf;
+    if (statusMf) statusMf.hidden = !isMf;
+    if (uploadDesc) {
+      uploadDesc.textContent = isMf
+        ? 'Files upload to your connected MediaFire Vault folder and publish automatically to the Store (0 MB permanent Render disk storage).'
+        : 'All APK, XAPK, ZIP, LUA files and cover photos stream directly in 8 MB chunks to Google Drive only (0 B on Render & MongoDB). Cloud MongoDB saves only lightweight release metadata.';
+    }
+
+    if (persist) {
+      fetch('/api/mediafire/provider', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify({ provider: next }),
+      }).catch(() => {});
+    }
+  }
+
+  function renderMediaFireStatus(mfData) {
+    if (mfData !== undefined) {
+      mediafireInfo = mfData && typeof mfData === 'object' ? mfData : null;
+      isMediaFireConnected = Boolean(mediafireInfo && mediafireInfo.connected);
+    }
+
+    const statusEl = document.getElementById('mf-status-text');
+    const quotaWrap = document.getElementById('mf-quota-wrap');
+    const accLabel = document.getElementById('mf-account-label');
+    const quotaText = document.getElementById('mf-quota-text');
+    const quotaFill = document.getElementById('mf-quota-fill');
+    const signedOutBox = document.getElementById('mf-signedout-box');
+    const envBtn = document.getElementById('mf-env-connect-btn');
+    const folderInput = document.getElementById('mf-folder-name');
+
+    if (folderInput && mediafireInfo && mediafireInfo.folderName && !folderInput.matches(':focus')) {
+      folderInput.value = mediafireInfo.folderName;
+    }
+    if (envBtn) {
+      envBtn.hidden = !(mediafireInfo && mediafireInfo.envConfigured);
+    }
+
+    if (isMediaFireConnected && mediafireInfo) {
+      if (statusEl) {
+        statusEl.textContent = 'MediaFire: Connected (' + (mediafireInfo.folderName || 'DarkRedVault') + ')';
+        statusEl.className = 'db-state is-ok';
+      }
+      if (quotaWrap) quotaWrap.hidden = false;
+      if (signedOutBox) signedOutBox.hidden = true;
+      if (accLabel) {
+        accLabel.textContent = mediafireInfo.email || mediafireInfo.displayName || 'MediaFire Account';
+      }
+      const usage = Number(mediafireInfo.quota && mediafireInfo.quota.usage) || 0;
+      const limit = Number(mediafireInfo.quota && mediafireInfo.quota.limit) || 0;
+      if (quotaText) {
+        quotaText.textContent = limit > 0 ? formatBytes(usage) + ' / ' + formatBytes(limit) : formatBytes(usage) + ' used';
+      }
+      if (quotaFill) {
+        const pct = limit > 0 ? Math.min(100, Math.round((usage / limit) * 100)) : 0;
+        quotaFill.style.transform = 'scaleX(' + (pct / 100).toFixed(4) + ')';
+      }
+    } else {
+      if (statusEl) {
+        statusEl.textContent =
+          mediafireInfo && mediafireInfo.envConfigured
+            ? 'MediaFire: Ready (click Use Server .env to connect)'
+            : 'MediaFire: Not connected';
+        statusEl.className = mediafireInfo && mediafireInfo.envConfigured ? 'db-state is-warn' : 'db-state';
+      }
+      if (quotaWrap) quotaWrap.hidden = true;
+      if (signedOutBox) signedOutBox.hidden = false;
+    }
+  }
+
+  function setMfConnectMode(mode) {
+    mfConnectMode = mode === 'token' ? 'token' : 'credentials';
+    const credsBtn = document.getElementById('mf-mode-creds-btn');
+    const tokenBtn = document.getElementById('mf-mode-token-btn');
+    const credsFields = document.getElementById('mf-creds-fields');
+    const tokenFields = document.getElementById('mf-token-fields');
+    if (credsBtn) {
+      credsBtn.classList.toggle('is-active', mfConnectMode === 'credentials');
+      credsBtn.setAttribute('aria-selected', String(mfConnectMode === 'credentials'));
+    }
+    if (tokenBtn) {
+      tokenBtn.classList.toggle('is-active', mfConnectMode === 'token');
+      tokenBtn.setAttribute('aria-selected', String(mfConnectMode === 'token'));
+    }
+    if (credsFields) credsFields.hidden = mfConnectMode !== 'credentials';
+    if (tokenFields) tokenFields.hidden = mfConnectMode !== 'token';
+    setBanner('mf-connect-banner', '', '');
+  }
+
+  async function handleMediaFireConnect(overrideMode) {
+    const connectBtn = document.getElementById('mf-connect-btn');
+    const envBtn = document.getElementById('mf-env-connect-btn');
+    const mode = overrideMode || mfConnectMode;
+    const folderName = (document.getElementById('mf-folder-name')?.value || 'DarkRedVault').trim();
+
+    const payload = { mode, folderName };
+    if (mode === 'token') {
+      const token = (document.getElementById('mf-session-token')?.value || '').trim();
+      if (!token) {
+        setBanner('mf-connect-banner', 'Enter a MediaFire session token.', 'err');
+        return;
+      }
+      payload.sessionToken = token;
+    } else if (mode === 'credentials') {
+      payload.email = (document.getElementById('mf-email')?.value || '').trim();
+      payload.password = document.getElementById('mf-password')?.value || '';
+      payload.appId = (document.getElementById('mf-app-id')?.value || '').trim();
+      payload.apiKey = (document.getElementById('mf-api-key')?.value || '').trim();
+      if (!payload.email || !payload.password || !payload.appId) {
+        setBanner('mf-connect-banner', 'Enter MediaFire Email, Password, and App ID.', 'err');
+        return;
+      }
+    }
+
+    setBanner('mf-connect-banner', '', '');
+    if (connectBtn) connectBtn.disabled = true;
+    if (envBtn) envBtn.disabled = true;
+    try {
+      const res = await fetch('/api/mediafire/connect', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        setBanner('mf-connect-banner', data.error || 'Unable to connect MediaFire.', 'err');
+        return;
+      }
+      // Clear sensitive inputs immediately after successful sign-in
+      const pwEl = document.getElementById('mf-password');
+      const keyEl = document.getElementById('mf-api-key');
+      const tokEl = document.getElementById('mf-session-token');
+      if (pwEl) pwEl.value = '';
+      if (keyEl) keyEl.value = '';
+      if (tokEl) tokEl.value = '';
+
+      renderMediaFireStatus(data.mediafire || null);
+      applyStorageProviderTab('MEDIAFIRE', false);
+      showToast('Connected to MediaFire Vault!', 'ok');
+    } catch {
+      setBanner('mf-connect-banner', 'Network error while connecting to MediaFire.', 'err');
+    } finally {
+      if (connectBtn) connectBtn.disabled = false;
+      if (envBtn) envBtn.disabled = false;
+    }
+  }
+
+  async function handleMediaFireDisconnect() {
+    try {
+      const res = await fetch('/api/mediafire/disconnect', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        showToast(data.error || 'Failed to disconnect MediaFire.', 'err');
+        return;
+      }
+      renderMediaFireStatus(data.mediafire || null);
+      showToast('MediaFire disconnected.', 'ok');
+    } catch {
+      showToast('Network error while disconnecting MediaFire.', 'err');
+    }
+  }
+
+  async function handleMediaFireQuickPublish() {
+    const urlInput = document.getElementById('mf-quick-url');
+    const titleInput = document.getElementById('mf-quick-title');
+    const btn = document.getElementById('mf-quick-publish-btn');
+    const shareUrl = (urlInput?.value || '').trim();
+    const title = (titleInput?.value || '').trim();
+    if (!shareUrl) {
+      showToast('Paste a MediaFire file link first.', 'err');
+      return;
+    }
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch('/api/mediafire/import', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify({ shareUrl, title }),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        showToast(data.error || 'Unable to publish MediaFire link.', 'err');
+        return;
+      }
+      if (urlInput) urlInput.value = '';
+      if (titleInput) titleInput.value = '';
+      showToast('Published MediaFire release: ' + (data.filename || data.quickKey), 'ok');
+      await loadDashboardData();
+    } catch {
+      showToast('Network error while publishing MediaFire link.', 'err');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function closeMediaFireBrowseModal() {
+    const modal = document.getElementById('mf-browse-modal');
+    if (modal) modal.hidden = true;
+  }
+
+  async function loadMediaFireFiles(folderKey) {
+    const listEl = document.getElementById('mf-browse-list');
+    const folderLabel = document.getElementById('mf-browse-folder');
+    const upBtn = document.getElementById('mf-browse-up-btn');
+    if (!listEl) return;
+    mfCurrentFolderKey = folderKey || (mediafireInfo && mediafireInfo.folderKey) || 'myfiles';
+    if (upBtn) upBtn.hidden = mfCurrentFolderKey === 'myfiles';
+    setBanner('mf-browse-banner', '', '');
+    listEl.replaceChildren();
+    const loading = document.createElement('div');
+    loading.style.padding = '18px';
+    loading.style.color = 'var(--text-muted)';
+    loading.textContent = 'Loading MediaFire files...';
+    listEl.appendChild(loading);
+
+    try {
+      const qs = '?folderKey=' + encodeURIComponent(mfCurrentFolderKey);
+      const res = await fetch('/api/mediafire/files' + qs, {
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        setBanner('mf-browse-banner', data.error || 'Unable to load MediaFire files.', 'err');
+        listEl.replaceChildren();
+        return;
+      }
+      if (folderLabel) {
+        folderLabel.textContent = (mfCurrentFolderKey === 'myfiles' ? 'My Files (Root)' : data.folderName || mfCurrentFolderKey);
+      }
+      if (data.mediafire) renderMediaFireStatus(data.mediafire);
+
+      const folders = Array.isArray(data.folders) ? data.folders : [];
+      const files = Array.isArray(data.files) ? data.files : [];
+      listEl.replaceChildren();
+
+      if (folders.length === 0 && files.length === 0) {
+        const empty = document.createElement('div');
+        empty.style.padding = '22px';
+        empty.style.textAlign = 'center';
+        empty.style.color = 'var(--text-muted)';
+        empty.textContent = 'This MediaFire folder is empty.';
+        listEl.appendChild(empty);
+        return;
+      }
+
+      for (const folder of folders) {
+        const row = document.createElement('div');
+        row.className = 'tb-browse-row';
+        const info = document.createElement('div');
+        info.className = 'tb-browse-info';
+        const name = document.createElement('div');
+        name.className = 'tb-browse-name';
+        name.textContent = '📁 ' + (folder.name || folder.folderKey);
+        const meta = document.createElement('div');
+        meta.className = 'tb-browse-meta mono';
+        meta.textContent = folder.fileCount + ' files · ' + folder.folderCount + ' folders';
+        info.appendChild(name);
+        info.appendChild(meta);
+        const act = document.createElement('div');
+        act.className = 'tb-browse-actions';
+        const openBtn = document.createElement('button');
+        openBtn.type = 'button';
+        openBtn.className = 'btn btn-secondary';
+        openBtn.style.minHeight = '32px';
+        openBtn.style.padding = '4px 10px';
+        openBtn.textContent = 'Open';
+        openBtn.addEventListener('click', () => void loadMediaFireFiles(folder.folderKey));
+        act.appendChild(openBtn);
+        row.appendChild(info);
+        row.appendChild(act);
+        listEl.appendChild(row);
+      }
+
+      for (const file of files) {
+        const row = document.createElement('div');
+        row.className = 'tb-browse-row';
+        const info = document.createElement('div');
+        info.className = 'tb-browse-info';
+        const name = document.createElement('div');
+        name.className = 'tb-browse-name';
+        name.textContent = file.filename;
+        const meta = document.createElement('div');
+        meta.className = 'tb-browse-meta mono';
+        meta.textContent = formatBytes(file.sizeBytes) + (file.published ? ' · Published' : '') + ' · ' + file.downloads + ' dl';
+        info.appendChild(name);
+        info.appendChild(meta);
+        const act = document.createElement('div');
+        act.className = 'tb-browse-actions';
+        const pubBtn = document.createElement('button');
+        pubBtn.type = 'button';
+        pubBtn.className = file.published ? 'btn btn-secondary' : 'btn btn-primary';
+        pubBtn.style.minHeight = '32px';
+        pubBtn.style.padding = '4px 10px';
+        pubBtn.textContent = file.published ? 'Re-Publish' : 'Publish';
+        pubBtn.addEventListener('click', async () => {
+          pubBtn.disabled = true;
+          try {
+            const pRes = await fetch('/api/mediafire/import', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'Content-Type': 'application/json', ...authHeaders() },
+              body: JSON.stringify({
+                quickKey: file.quickKey,
+                filename: file.filename,
+                sizeBytes: file.sizeBytes,
+                shareUrl: file.downloadUrl,
+                hash: file.hash || '',
+              }),
+            });
+            const pData = await pRes.json();
+            if (!pRes.ok || !pData.ok) {
+              showToast(pData.error || 'Publish failed.', 'err');
+              return;
+            }
+            showToast('Published ' + file.filename + ' to Store!', 'ok');
+            await loadDashboardData();
+            await loadMediaFireFiles(mfCurrentFolderKey);
+          } catch {
+            showToast('Network error while publishing.', 'err');
+          } finally {
+            pubBtn.disabled = false;
+          }
+        });
+        act.appendChild(pubBtn);
+        row.appendChild(info);
+        row.appendChild(act);
+        listEl.appendChild(row);
+      }
+    } catch {
+      setBanner('mf-browse-banner', 'Network error while loading MediaFire files.', 'err');
+      listEl.replaceChildren();
+    }
+  }
+
+  async function confirmAndDeleteMediaFireRelease(mod) {
+    const result = await openGdConfirm({
+      title: 'Delete MediaFire Release',
+      desc: 'Remove "' + (mod.title || mod.originalName) + '" from the Store? Loves and Downloads totals stay preserved.',
+      showDeleteDrive: Boolean(isMediaFireConnected),
+      deleteDriveLabel: 'Also permanently delete file from MediaFire',
+      proceedText: 'Delete',
+    });
+    if (!result.confirmed) return;
+    await deleteMod(mod.id, Boolean(result.deleteDriveFiles));
+  }
+
+  async function uploadStagedToMediaFire() {
+    if (!isMediaFireConnected) {
+      setBanner(
+        'admin-banner',
+        'MediaFire is not connected. Sign in on the MediaFire tab on the right first, or switch back to Google Drive.',
+        'warn'
+      );
+      const mfPane = document.getElementById('conn-pane-mediafire');
+      if (mfPane && typeof mfPane.scrollIntoView === 'function') {
+        mfPane.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+      return;
+    }
+
+    isUploading = true;
+    uploadCanceled = false;
+    setBanner('admin-banner', '', '');
+    renderStagedQueue();
+    const progWrap = document.getElementById('upload-progress-wrap');
+    const phaseEl = document.getElementById('progress-phase');
+    const pctEl = document.getElementById('progress-pct');
+    const fillEl = document.getElementById('progress-fill');
+    const bytesEl = document.getElementById('progress-bytes');
+    const speedEl = document.getElementById('progress-speed');
+    const etaEl = document.getElementById('progress-eta');
+    if (progWrap) progWrap.hidden = false;
+
+    let uploadedCount = 0;
+    try {
+      for (const item of stagedFiles) {
+        for (const entry of item.files) {
+          if (uploadCanceled) break;
+          const file = entry.file;
+          if (phaseEl) phaseEl.textContent = 'Uploading to MediaFire: ' + file.name;
+          await new Promise((resolve, reject) => {
+            const fd = new FormData();
+            fd.append('file', file, file.name);
+            fd.append('title', item.title || defaultTitleFromFilename(file.name));
+            fd.append('version', item.version || '1.0');
+            fd.append('category', item.category || detectClientCategory(file.name));
+            fd.append('description', item.description || '');
+            fd.append('owner', item.owner || '');
+            fd.append('videoUrl', item.videoUrl || '');
+            fd.append('publish', 'true');
+
+            const xhr = new XMLHttpRequest();
+            activeXhr = xhr;
+            const t0 = performance.now();
+            xhr.open('POST', '/api/mediafire/upload');
+            xhr.withCredentials = true;
+            if (adminToken) xhr.setRequestHeader('Authorization', 'Bearer ' + adminToken);
+            xhr.upload.onprogress = (ev) => {
+              if (!ev.lengthComputable) return;
+              const pct = Math.max(0, Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
+              if (pctEl) pctEl.textContent = pct + '%';
+              if (fillEl) fillEl.style.transform = 'scaleX(' + (pct / 100).toFixed(4) + ')';
+              if (bytesEl) bytesEl.textContent = formatBytes(ev.loaded) + ' / ' + formatBytes(ev.total);
+              const dt = Math.max((performance.now() - t0) / 1000, 0.001);
+              const bps = ev.loaded / dt;
+              if (speedEl) speedEl.textContent = formatBytes(bps) + '/s';
+              if (etaEl && bps > 0) etaEl.textContent = Math.max(1, Math.round((ev.total - ev.loaded) / bps)) + 's left';
+            };
+            xhr.onload = () => {
+              activeXhr = null;
+              let data = null;
+              try { data = JSON.parse(xhr.responseText); } catch {}
+              if (xhr.status === 401) {
+                forceLockout('Your admin session expired.');
+                reject(new Error('Admin session expired.'));
+                return;
+              }
+              if (xhr.status >= 200 && xhr.status < 300 && data && data.ok) {
+                resolve(data);
+              } else {
+                reject(new Error((data && data.error) || 'MediaFire upload failed (HTTP ' + xhr.status + ').'));
+              }
+            };
+            xhr.onerror = () => {
+              activeXhr = null;
+              reject(new Error('Network error uploading to MediaFire.'));
+            };
+            xhr.onabort = () => {
+              activeXhr = null;
+              reject(new Error('Upload canceled.'));
+            };
+            xhr.send(fd);
+          });
+          uploadedCount += 1;
+        }
+      }
+      if (!uploadCanceled && uploadedCount > 0) {
+        if (pctEl) pctEl.textContent = '100%';
+        if (fillEl) fillEl.style.transform = 'scaleX(1)';
+        stagedFiles = [];
+        setBanner('admin-banner', 'Uploaded ' + uploadedCount + ' file(s) to MediaFire and published to Store!', 'ok');
+        await loadDashboardData();
+      }
+    } catch (err) {
+      if (!uploadCanceled) {
+        setBanner('admin-banner', err instanceof Error ? err.message : 'MediaFire upload failed.', 'err');
+      }
+    } finally {
+      isUploading = false;
+      activeXhr = null;
+      if (progWrap) setTimeout(() => { progWrap.hidden = true; }, 1200);
+      renderStagedQueue();
+    }
+  }
+
+  document.getElementById('storage-tab-gdrive')?.addEventListener('click', () => applyStorageProviderTab('GOOGLE_DRIVE', true));
+  document.getElementById('storage-tab-mediafire')?.addEventListener('click', () => applyStorageProviderTab('MEDIAFIRE', true));
+  document.getElementById('mf-mode-creds-btn')?.addEventListener('click', () => setMfConnectMode('credentials'));
+  document.getElementById('mf-mode-token-btn')?.addEventListener('click', () => setMfConnectMode('token'));
+  document.getElementById('mf-connect-btn')?.addEventListener('click', () => void handleMediaFireConnect());
+  document.getElementById('mf-env-connect-btn')?.addEventListener('click', () => void handleMediaFireConnect('env'));
+  document.getElementById('mf-disconnect-btn')?.addEventListener('click', () => void handleMediaFireDisconnect());
+  document.getElementById('mf-quick-publish-btn')?.addEventListener('click', () => void handleMediaFireQuickPublish());
+  document.getElementById('mf-browse-btn')?.addEventListener('click', () => {
+    const modal = document.getElementById('mf-browse-modal');
+    if (modal) modal.hidden = false;
+    void loadMediaFireFiles((mediafireInfo && mediafireInfo.folderKey) || 'myfiles');
+  });
+  document.getElementById('mf-browse-refresh-btn')?.addEventListener('click', () => void loadMediaFireFiles(mfCurrentFolderKey));
+  document.getElementById('mf-browse-up-btn')?.addEventListener('click', () => void loadMediaFireFiles('myfiles'));
+  document.getElementById('mf-browse-close-btn')?.addEventListener('click', closeMediaFireBrowseModal);
+  document.getElementById('mf-browse-modal')?.addEventListener('click', (e) => {
+    if (e.target && e.target.id === 'mf-browse-modal') closeMediaFireBrowseModal();
+  });
 
   bootstrapAuth();
 })();
