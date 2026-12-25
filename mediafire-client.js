@@ -34,19 +34,34 @@ export function isSafeMediaFireUrl(rawUrl) {
 }
 
 export function parseMediaFireShareUrl(rawUrl) {
-  const s = String(rawUrl || '').trim();
+  let s = String(rawUrl || '').trim();
+  if (!s) return null;
+  if (/^http:\/\/(?:www\.)?mediafire\.com\//i.test(s)) {
+    s = 'https://' + s.slice(7);
+  }
   if (!isSafeMediaFireUrl(s)) return null;
   try {
     const u = new URL(s);
-    const m = u.pathname.match(/^\/(?:file|file_premium|download)\/([a-zA-Z0-9]{6,32})(?:\/([^/?#]+))?/i);
-    if (!m) return null;
-    const quickKey = m[1];
-    const filename = m[2] ? decodeURIComponent(m[2]) : '';
-    return {
-      quickKey,
-      filename: filename ? path.basename(filename) : '',
-      shareUrl: `https://www.mediafire.com/file/${encodeURIComponent(quickKey)}/${filename ? encodeURIComponent(filename) + '/' : ''}`,
-    };
+    const m = u.pathname.match(/^\/(?:file|file_premium|download|view)\/([a-zA-Z0-9]{6,32})(?:\/([^/?#]+))?/i);
+    if (m) {
+      const quickKey = m[1];
+      const rawName = m[2] && m[2].toLowerCase() !== 'file' ? decodeURIComponent(m[2]) : '';
+      const cleanName = rawName ? path.basename(rawName) : '';
+      return {
+        quickKey,
+        filename: cleanName,
+        shareUrl: buildMediaFireCanonicalUrl(quickKey, cleanName),
+      };
+    }
+    const qk = String(u.searchParams.get('quickkey') || u.searchParams.get('sharekey') || '').trim();
+    if (isValidMediaFireKey(qk)) {
+      return {
+        quickKey: qk,
+        filename: '',
+        shareUrl: buildMediaFireCanonicalUrl(qk, ''),
+      };
+    }
+    return null;
   } catch {
     return null;
   }

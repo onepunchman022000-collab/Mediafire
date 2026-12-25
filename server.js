@@ -4048,7 +4048,11 @@ app.put('/api/admin/mods/:id', requireAdmin, async (req, res) => {
       });
     }
 
-    if (!gdRel && !analytics.remoteMeta[modId] && (!DARKRED_HOSTED_URL || !DARKRED_DB_URL)) {
+    const mfRelCheck =
+      analytics.mediafireReleases && typeof analytics.mediafireReleases === 'object'
+        ? analytics.mediafireReleases[modId]
+        : null;
+    if (!gdRel && !mfRelCheck && !analytics.remoteMeta[modId] && (!DARKRED_HOSTED_URL || !DARKRED_DB_URL)) {
       return res.status(404).json({
         ok: false,
         error: 'Release not found.',

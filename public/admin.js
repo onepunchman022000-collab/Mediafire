@@ -3925,34 +3925,61 @@
   async function handleMediaFireQuickPublish() {
     const urlInput = document.getElementById('mf-quick-url');
     const titleInput = document.getElementById('mf-quick-title');
+    const catSelect = document.getElementById('mf-quick-category');
+    const verInput = document.getElementById('mf-quick-version');
     const btn = document.getElementById('mf-quick-publish-btn');
-    const shareUrl = (urlInput?.value || '').trim();
+    const rawLines = String(urlInput?.value || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
     const title = (titleInput?.value || '').trim();
-    if (!shareUrl) {
-      showToast('Paste a MediaFire file link first.', 'err');
+    const category = (catSelect?.value || '').trim();
+    const version = (verInput?.value || '1.0').trim() || '1.0';
+    if (rawLines.length === 0) {
+      showToast('Paste at least one MediaFire file link first.', 'err');
       return;
     }
     if (btn) btn.disabled = true;
+    let publishedCount = 0;
+    let lastError = '';
     try {
-      const res = await fetch('/api/mediafire/import', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json', ...authHeaders() },
-        body: JSON.stringify({ shareUrl, title }),
-      });
-      if (res.status === 401) {
-        forceLockout('Your admin session expired.');
-        return;
+      for (const shareUrl of rawLines) {
+        const res = await fetch('/api/mediafire/import', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json', ...authHeaders() },
+          body: JSON.stringify({
+            shareUrl,
+            title: rawLines.length === 1 ? title : '',
+            category,
+            version,
+          }),
+        });
+        if (res.status === 401) {
+          forceLockout('Your admin session expired.');
+          return;
+        }
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          lastError = data.error || 'Unable to publish MediaFire link.';
+          continue;
+        }
+        publishedCount += 1;
       }
-      const data = await res.json();
-      if (!res.ok || !data.ok) {
-        showToast(data.error || 'Unable to publish MediaFire link.', 'err');
-        return;
+      if (publishedCount > 0) {
+        if (urlInput) urlInput.value = '';
+        if (titleInput) titleInput.value = '';
+        showToast(
+          publishedCount === 1
+            ? 'Published 1 MediaFire release to Store!'
+            : 'Published ' + publishedCount + ' MediaFire releases to Store!',
+          'ok'
+        );
+        await loadDashboardData();
       }
-      if (urlInput) urlInput.value = '';
-      if (titleInput) titleInput.value = '';
-      showToast('Published MediaFire release: ' + (data.filename || data.quickKey), 'ok');
-      await loadDashboardData();
+      if (lastError) {
+        showToast(lastError, 'err');
+      }
     } catch {
       showToast('Network error while publishing MediaFire link.', 'err');
     } finally {
@@ -4105,15 +4132,19 @@
   }
 
   async function confirmAndDeleteMediaFireRelease(mod) {
-    const result = await openGdConfirm({
+    const canDeleteRemote = Boolean(isMediaFireConnected);
+    const result = await openGdConfirmDialog({
       title: 'Delete MediaFire Release',
-      desc: 'Remove "' + (mod.title || mod.originalName) + '" from the Store? Loves and Downloads totals stay preserved.',
-      showDeleteDrive: Boolean(isMediaFireConnected),
-      deleteDriveLabel: 'Also permanently delete file from MediaFire',
-      proceedText: 'Delete',
+      description:
+        'Remove "' + (mod.title || mod.originalName) + '" from the DarkRed Store? Total Loves and Downloads will remain permanently saved.',
+      confirmText: 'Delete Release',
+      showDriveCheckbox: canDeleteRemote,
+      driveCheckboxChecked: false,
+      driveCheckboxDisabled: !canDeleteRemote,
+      driveCheckboxLabel: 'Also permanently delete file from MediaFire',
     });
-    if (!result.confirmed) return;
-    await deleteMod(mod.id, Boolean(result.deleteDriveFiles));
+    if (!result || !result.confirmed) return;
+    await deleteMod(mod.id, Boolean(result.deleteDriveFiles && canDeleteRemote));
   }
 
   async function uploadStagedToMediaFire() {
@@ -4233,6 +4264,7 @@
   document.getElementById('mf-env-connect-btn')?.addEventListener('click', () => void handleMediaFireConnect('env'));
   document.getElementById('mf-disconnect-btn')?.addEventListener('click', () => void handleMediaFireDisconnect());
   document.getElementById('mf-quick-publish-btn')?.addEventListener('click', () => void handleMediaFireQuickPublish());
+  document.getElementById('mf-switch-gdrive-btn')?.addEventListener('click', () => applyStorageProviderTab('GOOGLE_DRIVE', true));
   document.getElementById('mf-browse-btn')?.addEventListener('click', () => {
     const modal = document.getElementById('mf-browse-modal');
     if (modal) modal.hidden = false;

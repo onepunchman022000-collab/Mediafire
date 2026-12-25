@@ -244,71 +244,90 @@
             </div>
           </div>
 
-          <div id="mf-signedout-box" class="gd-signedout-box">
-            <div class="field" style="margin-bottom:8px;">
-              <label class="field-label" for="mf-folder-name">Vault Folder Name</label>
-              <input id="mf-folder-name" class="input mono" type="text" maxlength="80" value="DarkRedVault" placeholder="DarkRedVault" />
-            </div>
-
-            <div class="segmented" role="tablist" aria-label="MediaFire connection method" style="margin-bottom:10px;">
-              <button type="button" id="mf-mode-creds-btn" class="seg-btn is-active" data-mf-mode="credentials" role="tab" aria-selected="true">App Login</button>
-              <button type="button" id="mf-mode-token-btn" class="seg-btn" data-mf-mode="token" role="tab" aria-selected="false">Session Token</button>
-            </div>
-
-            <div id="mf-creds-fields">
-              <div class="field" style="margin-bottom:8px;">
-                <label class="field-label" for="mf-email">MediaFire Email</label>
-                <input id="mf-email" class="input" type="email" autocomplete="username" placeholder="you@example.com" />
-              </div>
-              <div class="field" style="margin-bottom:8px;">
-                <label class="field-label" for="mf-password">MediaFire Password</label>
-                <input id="mf-password" class="input" type="password" autocomplete="current-password" placeholder="Sent directly to MediaFire (not saved)" />
-              </div>
-              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
-                <div class="field" style="margin-bottom:0;">
-                  <label class="field-label" for="mf-app-id">App ID</label>
-                  <input id="mf-app-id" class="input mono" type="text" placeholder="e.g. 12345" />
-                </div>
-                <div class="field" style="margin-bottom:0;">
-                  <label class="field-label" for="mf-api-key">API Key (optional)</label>
-                  <input id="mf-api-key" class="input mono" type="password" placeholder="Optional key" />
-                </div>
-              </div>
-            </div>
-
-            <div id="mf-token-fields" hidden>
-              <div class="field" style="margin-bottom:8px;">
-                <label class="field-label" for="mf-session-token">MediaFire Session Token</label>
-                <input id="mf-session-token" class="input mono" type="password" placeholder="Paste session_token from MediaFire API" />
-              </div>
-            </div>
-
-            <div id="mf-connect-banner" class="banner" role="alert" style="margin-bottom:8px;"></div>
-
-            <div class="tb-connected-actions" style="flex-wrap:wrap;gap:8px;align-items:center;">
-              <button type="button" id="mf-connect-btn" class="btn btn-primary" style="min-height:38px;padding:6px 16px;flex:1 1 auto;">Connect MediaFire</button>
-              <button type="button" id="mf-env-connect-btn" class="btn btn-secondary" style="min-height:38px;padding:6px 12px;" hidden>Use Server .env</button>
-            </div>
-            <p class="tb-helper-note" style="margin-top:8px;margin-bottom:0;">
-              Get your App ID &amp; API Key from <a href="https://www.mediafire.com/developers/" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">mediafire.com/developers</a>. Passwords are never saved to disk or database.
-            </p>
-          </div>
-
-          <div class="tb-quota-box" style="margin-top:12px;">
+          <div class="tb-quota-box" style="margin-bottom:12px;">
             <div class="tb-quota-top" style="align-items:center;gap:8px;margin-bottom:6px;">
-              <span class="tb-account-name">Quick Publish MediaFire Link</span>
+              <span class="tb-account-name">Quick Publish MediaFire Link (Recommended)</span>
             </div>
             <p class="tb-helper-note" style="margin-bottom:8px;">
-              Already uploaded a file on MediaFire? Paste its <span class="mono">mediafire.com/file/...</span> link to publish it immediately to the Store (no App ID needed).
+              MediaFire does not allow third-party apps to exchange a <strong>Sign in with Google</strong> token directly. Sign in on <span class="mono">mediafire.com</span> with Google, upload your file, and paste its link below (no App ID needed).
             </p>
+            <div class="tb-connected-actions" style="flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+              <a href="https://www.mediafire.com/login/" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;text-decoration:none;display:inline-flex;align-items:center;">Open MediaFire (Google Sign-In)</a>
+              <button type="button" id="mf-switch-gdrive-btn" class="btn btn-ghost" style="min-height:36px;padding:6px 12px;">Use Google Drive Sign-In</button>
+            </div>
             <div style="display:flex;flex-direction:column;gap:8px;">
-              <input id="mf-quick-url" class="input mono" type="url" placeholder="https://www.mediafire.com/file/abc123/App.apk/file" />
-              <div style="display:flex;gap:8px;">
-                <input id="mf-quick-title" class="input" type="text" maxlength="120" placeholder="Release title (optional)" style="flex:1 1 auto;" />
-                <button type="button" id="mf-quick-publish-btn" class="btn btn-secondary" style="min-height:38px;padding:6px 12px;white-space:nowrap;">Publish</button>
+              <textarea id="mf-quick-url" class="input mono" rows="2" placeholder="https://www.mediafire.com/file/abc123/App.apk/file (1 link per line)"></textarea>
+              <div style="display:grid;grid-template-columns:1fr 96px 86px;gap:8px;">
+                <input id="mf-quick-title" class="input" type="text" maxlength="120" placeholder="Release title (optional)" />
+                <select id="mf-quick-category" class="select" aria-label="Category">
+                  <option value="">Auto</option>
+                  <option value="mod">Mod</option>
+                  <option value="xapk">XAPK</option>
+                  <option value="apk">APK</option>
+                  <option value="zip">ZIP</option>
+                  <option value="lua">LUA</option>
+                </select>
+                <input id="mf-quick-version" class="input mono" type="text" maxlength="24" value="1.0" placeholder="1.0" aria-label="Version" />
               </div>
+              <button type="button" id="mf-quick-publish-btn" class="btn btn-primary" style="min-height:38px;padding:6px 14px;">Publish MediaFire Link(s) to Store</button>
             </div>
           </div>
+
+          <details id="mf-signedout-box" class="tb-quota-box" style="margin-bottom:0;">
+            <summary class="tb-account-name" style="cursor:pointer;list-style:none;">Advanced: MediaFire API Login (App ID / Session Token)</summary>
+            <div style="margin-top:10px;">
+              <p class="tb-helper-note" style="margin-bottom:8px;">
+                Only for accounts with a native MediaFire password and Developer App ID. If you signed up with Google, set a password in MediaFire Account Settings first.
+              </p>
+              <div class="field" style="margin-bottom:8px;">
+                <label class="field-label" for="mf-folder-name">Vault Folder Name</label>
+                <input id="mf-folder-name" class="input mono" type="text" maxlength="80" value="DarkRedVault" placeholder="DarkRedVault" />
+              </div>
+
+              <div class="segmented" role="tablist" aria-label="MediaFire connection method" style="margin-bottom:10px;">
+                <button type="button" id="mf-mode-creds-btn" class="seg-btn is-active" data-mf-mode="credentials" role="tab" aria-selected="true">App Login</button>
+                <button type="button" id="mf-mode-token-btn" class="seg-btn" data-mf-mode="token" role="tab" aria-selected="false">Session Token</button>
+              </div>
+
+              <div id="mf-creds-fields">
+                <div class="field" style="margin-bottom:8px;">
+                  <label class="field-label" for="mf-email">MediaFire Email</label>
+                  <input id="mf-email" class="input" type="email" autocomplete="username" placeholder="you@example.com" />
+                </div>
+                <div class="field" style="margin-bottom:8px;">
+                  <label class="field-label" for="mf-password">MediaFire Password</label>
+                  <input id="mf-password" class="input" type="password" autocomplete="current-password" placeholder="Sent directly to MediaFire (not saved)" />
+                </div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+                  <div class="field" style="margin-bottom:0;">
+                    <label class="field-label" for="mf-app-id">App ID</label>
+                    <input id="mf-app-id" class="input mono" type="text" placeholder="e.g. 12345" />
+                  </div>
+                  <div class="field" style="margin-bottom:0;">
+                    <label class="field-label" for="mf-api-key">API Key (optional)</label>
+                    <input id="mf-api-key" class="input mono" type="password" placeholder="Optional key" />
+                  </div>
+                </div>
+              </div>
+
+              <div id="mf-token-fields" hidden>
+                <div class="field" style="margin-bottom:8px;">
+                  <label class="field-label" for="mf-session-token">MediaFire Session Token</label>
+                  <input id="mf-session-token" class="input mono" type="password" placeholder="Paste session_token from MediaFire API" />
+                </div>
+              </div>
+
+              <div id="mf-connect-banner" class="banner" role="alert" style="margin-bottom:8px;"></div>
+
+              <div class="tb-connected-actions" style="flex-wrap:wrap;gap:8px;align-items:center;">
+                <button type="button" id="mf-connect-btn" class="btn btn-primary" style="min-height:38px;padding:6px 16px;flex:1 1 auto;">Connect MediaFire</button>
+                <button type="button" id="mf-env-connect-btn" class="btn btn-secondary" style="min-height:38px;padding:6px 12px;" hidden>Use Server .env</button>
+              </div>
+              <p class="tb-helper-note" style="margin-top:8px;margin-bottom:0;">
+                Passwords and API keys are never saved to disk or database.
+              </p>
+            </div>
+          </details>
         </div>
 
         <div class="conn-pane" style="margin-top:14px;">
@@ -623,6 +642,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/cropper.js"></script>
-  <script src="/admin.js?v=20261243"></script>
+  <script src="/admin.js?v=20261245"></script>
 </body>
 </html>
