@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=20261238" />
+  <link rel="stylesheet" href="/styles.css?v=20261241" />
 </head>
 <body>
   <header id="admin-topbar" class="topbar" hidden>
@@ -244,160 +244,20 @@
               Raw <span class="mono">www.googleapis.com</span> browser redirects are disabled so APKs keep their original filename and never expose API keys. For 100% warning-free downloads with 0 MB Render bandwidth, set optional <span class="mono">CLOUDFLARE_DOWNLOAD_WORKER_URL</span> on Render or paste a direct HTTPS link inside <strong>Edit Release</strong>.
             </p>
           </div>
+
+          <div id="ai-export-box" class="tb-quota-box" style="margin-top:12px;">
+            <div class="tb-quota-top" style="align-items:center;gap:8px;margin-bottom:6px;">
+              <span class="tb-account-name">AI Assistant Backup (Admin Only)</span>
+              <button type="button" id="ai-export-download-btn" class="btn btn-secondary" style="min-height:32px;padding:4px 12px;">Download ZIP</button>
+            </div>
+            <div id="ai-export-status-text" class="db-state" style="margin-bottom:6px;">Archive: ai-assistant-export.zip (Checking...)</div>
+            <p class="tb-helper-note" style="margin-bottom:0;">
+              Stored privately outside public web files. Contains the exported AI Assistant &amp; FreeLLMAPI source code and restoration guide (<span class="mono">README.md</span>) with zero API keys or secrets.
+            </p>
+          </div>
         </div>
       </section>
     </div>
-
-    <!-- AI Assistant Provider Panel -->
-    <section class="panel ai-prov-panel" aria-label="AI assistant provider settings">
-      <div class="panel-head">
-        <div>
-          <h2 class="panel-title">AI Assistant Provider</h2>
-          <p class="panel-sub">Connect FreeLLMAPI or any OpenAI / Anthropic-compatible gateway for the Store &amp; Share AI Assistant.</p>
-        </div>
-        <div class="ai-prov-actions">
-          <button type="button" id="ai-prov-use-builtin-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;" hidden>Use localhost:3001</button>
-          <button type="button" id="ai-prov-quick-test-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;" hidden>Test Connection</button>
-          <button type="button" id="ai-prov-claude-open-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;">Claude Code FreeLLMAPI</button>
-          <button type="button" id="ai-prov-open-btn" class="btn btn-primary" style="min-height:36px;padding:6px 14px;">Add New Provider</button>
-        </div>
-      </div>
-
-      <div class="ai-prov-summary">
-        <div class="ai-prov-summary-meta">
-          <div id="ai-prov-summary-name" class="ai-prov-summary-name">Built-in FreeLLMAPI · auto</div>
-          <div id="ai-prov-summary-detail" class="ai-prov-summary-detail mono">Default gateway http://localhost:3001 (no Termux needed). Add at least one upstream key below.</div>
-        </div>
-        <div id="ai-prov-summary-status" class="db-state is-warn" style="margin:0;">Status: Checking...</div>
-      </div>
-
-      <div id="ai-local-gw-box" class="ai-gw-box">
-        <div class="ai-gw-head">
-          <div>
-            <h3 class="ai-gw-title">Built-in FreeLLMAPI Server <span class="mono">(http://localhost:3001)</span></h3>
-            <p class="photo-hint">Runs inside this server automatically — connect your FreeLLMAPI Universal Key (<span class="mono">freellmapi-...</span>), add Claude Code FreeLLMAPI or upstream keys below, and inspect every model belonging to each key.</p>
-          </div>
-          <div class="ai-gw-head-actions">
-            <button type="button" id="ai-gw-refresh-all-btn" class="btn btn-secondary" style="min-height:34px;padding:6px 12px;font-size:12.5px;">Refresh All Models</button>
-            <span id="ai-gw-status-badge" class="db-state is-warn" style="margin:0;">Checking...</span>
-          </div>
-        </div>
-
-        <div id="ai-gw-key-section" class="ai-gw-key-section">
-          <div class="ai-gw-key-top">
-            <div>
-              <label class="field-label" for="ai-gw-universal-key" style="margin-bottom:2px;">FreeLLMAPI Universal API Key</label>
-              <span id="ai-gw-key-status" class="photo-hint mono">Checking key status...</span>
-            </div>
-            <span class="photo-hint mono tabular">Base URL: http://localhost:3001/v1</span>
-          </div>
-          <div class="ai-gw-key-row">
-            <input id="ai-gw-universal-key" class="input mono" type="password" maxlength="512" autocomplete="off" placeholder="freellmapi-... (paste existing key or click Generate)" />
-            <button type="button" id="ai-gw-key-save-btn" class="btn btn-secondary" style="min-height:40px;padding:6px 14px;">Save Key</button>
-            <button type="button" id="ai-gw-key-gen-btn" class="btn btn-ghost" style="min-height:40px;padding:6px 12px;">Generate</button>
-          </div>
-          <div id="ai-gw-generated-wrap" class="ai-gw-generated" hidden>
-            <span class="photo-hint">New key generated (copy now — shown once):</span>
-            <div class="ai-gw-generated-row">
-              <code id="ai-gw-generated-key" class="mono ai-gw-generated-code"></code>
-              <button type="button" id="ai-gw-generated-copy-btn" class="btn btn-secondary" style="min-height:32px;padding:4px 10px;font-size:12px;">Copy</button>
-            </div>
-          </div>
-          <div class="ai-gw-cc-bar">
-            <span class="photo-hint mono" style="margin:0;">Endpoints: /v1/chat/completions · /v1/responses · /v1/messages (Claude Code SSE) · /v1/models</span>
-            <button type="button" id="ai-gw-copy-claude-env-btn" class="btn btn-ghost" style="min-height:30px;padding:4px 10px;font-size:12px;">Copy Claude Code Env</button>
-          </div>
-        </div>
-
-        <div id="ai-gw-banner" class="banner" role="alert"></div>
-        <div id="ai-gw-upstreams-list" class="ai-gw-list"></div>
-
-        <div id="ai-gw-all-models-box" class="ai-gw-all-models-box">
-          <div class="ai-gw-all-models-head">
-            <div>
-              <h4 class="ai-gw-all-models-title">All Models Status (Real Ping ms)</h4>
-              <span id="ai-gw-all-models-counts" class="photo-hint mono tabular">0 Total · 0 Online · 0 Offline · Fastest: — ms</span>
-            </div>
-            <div class="ai-gw-all-models-controls">
-              <div id="ai-gw-all-models-tabs" class="segmented" role="tablist" aria-label="Filter models by online status">
-                <button type="button" class="seg-btn is-active" data-model-status-filter="all" role="tab" aria-selected="true">All</button>
-                <button type="button" class="seg-btn" data-model-status-filter="online" role="tab" aria-selected="false">Online</button>
-                <button type="button" class="seg-btn" data-model-status-filter="offline" role="tab" aria-selected="false">Offline</button>
-              </div>
-              <input id="ai-gw-all-models-search" class="input ai-gw-all-models-search" type="search" placeholder="Filter models or provider..." autocomplete="off" />
-              <button type="button" id="ai-gw-check-status-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;font-size:12.5px;">Ping All Models (ms)</button>
-            </div>
-          </div>
-          <div id="ai-gw-all-models-list" class="ai-gw-all-models-list"></div>
-        </div>
-
-        <form id="ai-gw-add-form" class="ai-gw-add-form" novalidate>
-          <div class="ai-gw-add-head">
-            <span class="field-label" style="margin:0;">Add New Provider</span>
-            <span class="photo-hint">Add Claude Code FreeLLMAPI (/v1/messages) or any provider key to load all its models</span>
-          </div>
-          <div class="ai-gw-add-grid">
-            <div class="field" style="margin:0;">
-              <label class="field-label" for="ai-gw-type">Provider</label>
-              <select id="ai-gw-type" class="select">
-                <option value="claude-code-freellmapi">Claude Code FreeLLMAPI (/v1/messages)</option>
-                <option value="freellmapi">FreeLLMAPI (External URL + Key)</option>
-                <option value="gemini">Google Gemini</option>
-                <option value="groq">Groq</option>
-                <option value="openrouter">OpenRouter</option>
-                <option value="mistral">Mistral AI</option>
-                <option value="openai">OpenAI</option>
-                <option value="anthropic">Anthropic</option>
-                <option value="custom-openai">Custom OpenAI URL</option>
-              </select>
-            </div>
-            <div class="field" style="margin:0;">
-              <label class="field-label" for="ai-gw-api-key">API Key</label>
-              <input id="ai-gw-api-key" class="input mono" type="password" maxlength="512" autocomplete="off" placeholder="freellmapi-... / sk-ant-... / AIza..." required />
-            </div>
-            <div class="field" style="margin:0;">
-              <label class="field-label" for="ai-gw-model">Default Model</label>
-              <input id="ai-gw-model" class="input mono" type="text" maxlength="140" value="claude-sonnet-4-5" placeholder="claude-sonnet-4-5" />
-            </div>
-            <div class="ai-gw-submit-wrap">
-              <button type="submit" id="ai-gw-add-btn" class="btn btn-primary" style="min-height:42px;width:100%;">+ Add New Provider</button>
-            </div>
-          </div>
-          <div id="ai-gw-custom-url-wrap" class="ai-gw-custom-grid" style="margin-top:10px;" hidden>
-            <div class="field" style="margin:0;">
-              <label id="ai-gw-custom-url-label" class="field-label" for="ai-gw-custom-url">Claude Code FreeLLMAPI Base URL (HTTPS)</label>
-              <input id="ai-gw-custom-url" class="input mono" type="url" maxlength="400" placeholder="https://your-freellmapi.example.com" />
-            </div>
-            <div id="ai-gw-auth-wrap" class="field" style="margin:0;" hidden>
-              <label class="field-label" for="ai-gw-auth-header">Auth Header</label>
-              <select id="ai-gw-auth-header" class="select">
-                <option value="bearer">Bearer (ANTHROPIC_AUTH_TOKEN)</option>
-                <option value="x-api-key">x-api-key (ANTHROPIC_API_KEY)</option>
-              </select>
-            </div>
-          </div>
-        </form>
-      </div>
-
-      <div class="ai-sys-box">
-        <div class="ai-sys-head">
-          <div>
-            <label class="field-label" for="ai-sys-instructions" style="margin-bottom:2px;">System Instructions (Unlimited)</label>
-            <p class="photo-hint">Paste unlimited custom instructions for how the Store AI Assistant behaves, speaks (Khmer/English), and helps visitors. Live Store catalog is always included automatically.</p>
-          </div>
-          <span id="ai-sys-count" class="crop-dims mono tabular">Unlimited · 0 chars</span>
-        </div>
-        <textarea id="ai-sys-instructions" class="input ai-sys-textarea" rows="6" placeholder="Example: Reply clearly in Khmer and English. Greet visitors warmly, explain APK/XAPK installation steps simply, and recommend the top downloads from our Store."></textarea>
-        <div id="ai-sys-banner" class="banner" role="alert"></div>
-        <div class="ai-sys-footer">
-          <div class="ai-sys-actions">
-            <button type="button" id="ai-sys-template-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;">Use Sample</button>
-            <button type="button" id="ai-sys-clear-btn" class="btn btn-ghost" style="min-height:36px;padding:6px 12px;">Reset Default</button>
-          </div>
-          <button type="button" id="ai-sys-save-btn" class="btn btn-primary" style="min-height:36px;padding:6px 14px;">Save Instructions</button>
-        </div>
-      </div>
-    </section>
 
     <!-- Uploaded Mods Management Table -->
     <section class="panel" aria-label="Uploaded mods table">
@@ -651,150 +511,8 @@
     </div>
   </div>
 
-  <!-- Add / Edit AI Provider Modal -->
-  <div id="ai-provider-modal" class="modal-backdrop" hidden>
-    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="ai-provider-modal-title">
-      <div class="modal-head">
-        <div>
-          <h2 id="ai-provider-modal-title" class="panel-title">Add New Provider</h2>
-          <p class="mod-cell-file">Connect Claude Code FreeLLMAPI (/v1/messages), built-in http://localhost:3001, or any external OpenAI / Anthropic-compatible gateway.</p>
-        </div>
-        <button type="button" id="ai-prov-close-btn" class="btn btn-ghost" style="min-height:36px;padding:6px 12px;">Close</button>
-      </div>
-
-      <div id="ai-prov-banner" class="banner" role="alert"></div>
-
-      <form id="ai-prov-form" novalidate>
-        <div class="ai-prov-section">
-          <h3 class="ai-prov-section-title">Connection</h3>
-          <p class="ai-prov-section-sub">Pick a preset or enter your FreeLLMAPI Base URL and key. API keys stay strictly on the server.</p>
-
-          <div class="ai-prov-presets" role="group" aria-label="Provider quick presets">
-            <button type="button" id="ai-prov-preset-claude-code" class="btn btn-secondary" style="min-height:34px;padding:5px 11px;font-size:12.5px;">Claude Code FreeLLMAPI</button>
-            <button type="button" id="ai-prov-render-preset-btn" class="btn btn-secondary" style="min-height:34px;padding:5px 11px;font-size:12.5px;">FreeLLMAPI (localhost:3001)</button>
-            <button type="button" id="ai-prov-preset-custom" class="btn btn-ghost" style="min-height:34px;padding:5px 11px;font-size:12.5px;">External URL</button>
-          </div>
-
-          <div class="field">
-            <label class="field-label" for="ai-prov-name">Name</label>
-            <input id="ai-prov-name" class="input" type="text" maxlength="80" placeholder="Claude Code FreeLLMAPI" value="Claude Code FreeLLMAPI" required />
-          </div>
-
-          <div class="field">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
-              <label class="field-label" for="ai-prov-base-url" style="margin:0;">Base URL</label>
-              <span class="photo-hint mono" style="margin:0;">/v1/messages or /v1/chat/completions</span>
-            </div>
-            <input id="ai-prov-base-url" class="input mono" type="url" maxlength="400" placeholder="http://localhost:3001" required />
-            <span id="ai-prov-endpoint-hint" class="photo-hint mono">Calls &lt;base URL&gt;/v1/chat/completions — Built-in URL: http://localhost:3001</span>
-          </div>
-
-          <div class="field">
-            <label class="field-label" for="ai-prov-protocol">API Format</label>
-            <select id="ai-prov-protocol" class="select">
-              <option value="openai">OpenAI compatible (/v1/chat/completions)</option>
-              <option value="anthropic">Anthropic / Claude Code FreeLLMAPI (/v1/messages)</option>
-            </select>
-          </div>
-
-          <div class="field">
-            <label class="field-label" for="ai-prov-api-key">API key (optional if keyless)</label>
-            <input id="ai-prov-api-key" class="input mono" type="password" maxlength="512" autocomplete="off" placeholder="freellmapi-..." />
-            <span id="ai-prov-key-hint" class="photo-hint">Stored securely in Cloud MongoDB on the server — never exposed to visitors.</span>
-          </div>
-
-          <div class="field">
-            <span class="field-label">How the key is sent</span>
-            <div class="ai-auth-toggle" role="group" aria-label="Authentication header style">
-              <button type="button" id="ai-auth-bearer-btn" class="ai-auth-btn is-active" data-auth-mode="bearer">Bearer token</button>
-              <button type="button" id="ai-auth-xkey-btn" class="ai-auth-btn" data-auth-mode="x-api-key">x-api-key header</button>
-            </div>
-            <span id="ai-auth-hint" class="photo-hint mono">Authorization: Bearer &lt;key&gt; — used by FreeLLMAPI and Claude Code ANTHROPIC_AUTH_TOKEN.</span>
-          </div>
-
-          <div id="ai-prov-claude-box" class="ai-cc-box" hidden>
-            <div class="ai-cc-head">
-              <span class="field-label" style="margin:0;">Claude Code CLI Env</span>
-              <button type="button" id="ai-prov-copy-claude-env-btn" class="btn btn-secondary" style="min-height:30px;padding:4px 10px;font-size:12px;">Copy Env</button>
-            </div>
-            <pre id="ai-prov-claude-env" class="ai-cc-code mono"></pre>
-          </div>
-
-          <div class="ai-prov-test-row">
-            <button type="button" id="ai-prov-test-btn" class="btn btn-secondary" style="min-height:38px;padding:6px 14px;">Test connection</button>
-            <span id="ai-prov-test-status" class="ai-prov-test-status">Sends one short message to the active model below.</span>
-          </div>
-        </div>
-
-        <div class="ai-prov-section">
-          <h3 class="ai-prov-section-title">Models (<span id="ai-prov-models-count">0</span>)</h3>
-          <p class="ai-prov-section-sub">Fetch all available models from FreeLLMAPI or add a model ID manually, then pick which model is active for Store chat.</p>
-
-          <div class="field">
-            <label class="field-label" for="ai-prov-models-url">Models URL (optional)</label>
-            <input id="ai-prov-models-url" class="input mono" type="url" maxlength="400" placeholder="Leave blank to use <base URL>/v1/models" />
-          </div>
-
-          <div class="ai-prov-test-row" style="margin-top:6px;">
-            <button type="button" id="ai-prov-fetch-models-btn" class="btn btn-secondary" style="min-height:38px;padding:6px 14px;">Fetch the provider's list</button>
-            <span id="ai-prov-fetch-status" class="ai-prov-test-status"></span>
-          </div>
-
-          <div class="ai-manual-model-row">
-            <label class="sr-only" for="ai-prov-manual-model">Manual model ID</label>
-            <input id="ai-prov-manual-model" class="input mono" type="text" maxlength="140" placeholder="model id, e.g. auto or gemini-2.5-flash" />
-            <button type="button" id="ai-prov-add-model-btn" class="btn btn-secondary" style="min-height:40px;padding:6px 14px;">+ Add</button>
-          </div>
-
-          <div id="ai-prov-saved-models" class="ai-saved-models-list"></div>
-        </div>
-
-        <div class="modal-footer ai-prov-footer-split">
-          <button type="button" id="ai-prov-delete-btn" class="btn btn-danger" style="min-height:38px;padding:6px 12px;" hidden>Remove Provider</button>
-          <div style="display:flex;gap:8px;margin-left:auto;">
-            <button type="button" id="ai-prov-cancel-btn" class="btn btn-ghost">Cancel</button>
-            <button type="submit" id="ai-prov-save-btn" class="btn btn-primary">Save</button>
-          </div>
-        </div>
-      </form>
-    </div>
-  </div>
-
-  <!-- Searchable Provider Models Picker Modal -->
-  <div id="ai-models-modal" class="modal-backdrop" hidden>
-    <div class="modal-card ai-models-modal-card" role="dialog" aria-modal="true" aria-labelledby="ai-models-modal-title">
-      <div class="modal-head">
-        <div>
-          <h2 id="ai-models-modal-title" class="panel-title">Provider models</h2>
-          <p id="ai-models-modal-sub" class="mod-cell-file mono"></p>
-        </div>
-        <button type="button" id="ai-models-close-btn" class="btn btn-ghost" style="min-height:36px;padding:6px 12px;">Close</button>
-      </div>
-
-      <div class="field" style="margin-bottom:6px;">
-        <label class="sr-only" for="ai-models-search">Search models</label>
-        <input id="ai-models-search" class="input" type="search" placeholder="Search models..." autocomplete="off" />
-      </div>
-
-      <div class="ai-models-toolbar">
-        <div class="ai-models-bulk-btns">
-          <button type="button" id="ai-models-select-all" class="ai-models-link-btn">Select all</button>
-          <button type="button" id="ai-models-select-none" class="ai-models-link-btn">None</button>
-        </div>
-        <span id="ai-models-selected-count" class="mod-cell-file mono tabular">0 selected</span>
-      </div>
-
-      <div id="ai-models-picker-list" class="ai-models-picker-list"></div>
-
-      <div class="modal-footer" style="margin-top:14px;">
-        <button type="button" id="ai-models-cancel-btn" class="btn btn-ghost">Cancel</button>
-        <button type="button" id="ai-models-apply-btn" class="btn btn-primary">Save Selection</button>
-      </div>
-    </div>
-  </div>
-
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/cropper.js"></script>
-  <script src="/admin.js?v=20261240"></script>
+  <script src="/admin.js?v=20261242"></script>
 </body>
 </html>
