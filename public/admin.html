@@ -155,22 +155,24 @@
         </div>
       </section>
 
-      <!-- Cloud Storage Connection Panel (Google Drive & MediaFire) -->
+      <!-- Cloud Storage Connection Panel (Google Drive, MediaFire & TeraBox) -->
       <section class="panel" aria-label="Cloud storage connection">
         <div class="panel-head" style="align-items:flex-start;gap:12px;flex-wrap:wrap;">
           <div>
             <h2 class="panel-title">Cloud Storage Vault</h2>
-            <p class="panel-sub">Connect Google Drive or MediaFire to host APKs, ZIPs, LUAs, and mods with zero Render disk storage.</p>
+            <p class="panel-sub">Connect Google Drive, MediaFire, or TeraBox to host APKs, ZIPs, LUAs, and mods with zero Render disk storage.</p>
           </div>
           <div class="segmented" role="tablist" aria-label="Cloud storage provider" style="flex-shrink:0;">
             <button type="button" id="storage-tab-gdrive" class="seg-btn is-active" data-storage-tab="GOOGLE_DRIVE" role="tab" aria-selected="true">Google Drive</button>
             <button type="button" id="storage-tab-mediafire" class="seg-btn" data-storage-tab="MEDIAFIRE" role="tab" aria-selected="false">MediaFire</button>
+            <button type="button" id="storage-tab-terabox" class="seg-btn" data-storage-tab="TERABOX" role="tab" aria-selected="false">TeraBox</button>
           </div>
         </div>
 
         <div class="cloud-status-stack">
           <div id="gd-status-text" class="db-state" style="margin-bottom:0;">Google Drive: Checking...</div>
           <div id="mf-status-text" class="db-state" style="margin-bottom:0;" hidden>MediaFire: Checking...</div>
+          <div id="tb-status-text" class="db-state" style="margin-bottom:0;" hidden>TeraBox: Checking...</div>
         </div>
 
         <!-- Google Drive Connection Pane -->
@@ -325,6 +327,94 @@
               </div>
               <p class="tb-helper-note" style="margin-top:8px;margin-bottom:0;">
                 Passwords and API keys are never saved to disk or database.
+              </p>
+            </div>
+          </details>
+        </div>
+
+        <!-- TeraBox Connection Pane -->
+        <div id="conn-pane-terabox" class="conn-pane" hidden>
+          <div id="tb-quota-wrap" class="tb-quota-box" hidden>
+            <div class="tb-quota-top">
+              <span id="tb-account-label" class="tb-account-name">TeraBox</span>
+              <span id="tb-quota-text" class="mono tabular">0 B / 0 B</span>
+            </div>
+            <div class="progress-track" style="margin-bottom:10px;">
+              <div id="tb-quota-fill" class="progress-fill"></div>
+            </div>
+            <div class="tb-connected-actions" style="flex-wrap:wrap;gap:8px;">
+              <button type="button" id="tb-browse-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;flex:1 1 auto;">Browse Files</button>
+              <button type="button" id="tb-disconnect-btn" class="btn btn-danger" style="min-height:36px;padding:6px 12px;">Disconnect</button>
+            </div>
+          </div>
+
+          <div class="tb-quota-box" style="margin-bottom:12px;">
+            <div class="tb-quota-top" style="align-items:center;gap:8px;margin-bottom:6px;">
+              <span class="tb-account-name">Quick Publish TeraBox Link (Recommended)</span>
+            </div>
+            <p class="tb-helper-note" style="margin-bottom:8px;">
+              Works immediately with any TeraBox account (including <strong>Sign in with Google</strong>). Upload your file on <span class="mono">terabox.com</span>, copy its share link, and paste it below.
+            </p>
+            <div class="tb-connected-actions" style="flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+              <a href="https://www.terabox.com/main?category=all" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;text-decoration:none;display:inline-flex;align-items:center;">Open TeraBox (Google Sign-In)</a>
+              <button type="button" id="tb-switch-gdrive-btn" class="btn btn-ghost" style="min-height:36px;padding:6px 12px;">Use Google Drive Sign-In</button>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              <textarea id="tb-quick-url" class="input mono" rows="2" placeholder="https://1024terabox.com/s/1abcXYZ... (1 link per line)"></textarea>
+              <div style="display:grid;grid-template-columns:1fr 96px 86px;gap:8px;">
+                <input id="tb-quick-title" class="input" type="text" maxlength="120" placeholder="Release title (optional)" />
+                <select id="tb-quick-category" class="select" aria-label="Category">
+                  <option value="">Auto</option>
+                  <option value="mod">Mod</option>
+                  <option value="xapk">XAPK</option>
+                  <option value="apk">APK</option>
+                  <option value="zip">ZIP</option>
+                  <option value="lua">LUA</option>
+                </select>
+                <input id="tb-quick-version" class="input mono" type="text" maxlength="24" value="1.0" placeholder="1.0" aria-label="Version" />
+              </div>
+              <button type="button" id="tb-quick-publish-btn" class="btn btn-primary" style="min-height:38px;padding:6px 14px;">Publish TeraBox Link(s) to Store</button>
+            </div>
+          </div>
+
+          <details id="tb-signedout-box" class="tb-quota-box" style="margin-bottom:0;">
+            <summary class="tb-account-name" style="cursor:pointer;list-style:none;">Advanced: TeraBox Account Login (ndus Cookie / Open Platform Token)</summary>
+            <div style="margin-top:10px;">
+              <p class="tb-helper-note" style="margin-bottom:8px;">
+                Connect your TeraBox account to view storage quota, browse folders, auto-create share links, and optionally delete remote files. Credentials stay strictly server-side.
+              </p>
+              <div class="field" style="margin-bottom:8px;">
+                <label class="field-label" for="tb-folder-path">Vault Folder Path</label>
+                <input id="tb-folder-path" class="input mono" type="text" maxlength="120" value="/DarkRedVault" placeholder="/DarkRedVault" />
+              </div>
+
+              <div class="segmented" role="tablist" aria-label="TeraBox connection method" style="margin-bottom:10px;">
+                <button type="button" id="tb-mode-cookie-btn" class="seg-btn is-active" data-tb-mode="cookie" role="tab" aria-selected="true">ndus Cookie</button>
+                <button type="button" id="tb-mode-oauth-btn" class="seg-btn" data-tb-mode="oauth" role="tab" aria-selected="false">Open Platform Token</button>
+              </div>
+
+              <div id="tb-cookie-fields">
+                <div class="field" style="margin-bottom:8px;">
+                  <label class="field-label" for="tb-ndus-input">TeraBox ndus Cookie Value</label>
+                  <input id="tb-ndus-input" class="input mono" type="password" placeholder="Paste ndus value from browser DevTools cookies" />
+                </div>
+              </div>
+
+              <div id="tb-oauth-fields" hidden>
+                <div class="field" style="margin-bottom:8px;">
+                  <label class="field-label" for="tb-oauth-token-input">TeraBox Open Platform Access Token</label>
+                  <input id="tb-oauth-token-input" class="input mono" type="password" placeholder="Paste access_token from TeraBox Open Platform" />
+                </div>
+              </div>
+
+              <div id="tb-connect-banner" class="banner" role="alert" style="margin-bottom:8px;"></div>
+
+              <div class="tb-connected-actions" style="flex-wrap:wrap;gap:8px;align-items:center;">
+                <button type="button" id="tb-connect-btn" class="btn btn-primary" style="min-height:38px;padding:6px 16px;flex:1 1 auto;">Connect TeraBox</button>
+                <button type="button" id="tb-env-connect-btn" class="btn btn-secondary" style="min-height:38px;padding:6px 12px;" hidden>Use Server .env</button>
+              </div>
+              <p class="tb-helper-note" style="margin-top:8px;margin-bottom:0;">
+                Cookies and tokens are never exposed in API responses or browser storage.
               </p>
             </div>
           </details>
@@ -556,6 +646,26 @@
     </div>
   </div>
 
+  <!-- Browse & Publish TeraBox Vault Modal -->
+  <div id="tb-browse-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="tb-browse-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="tb-browse-title" class="panel-title">TeraBox Vault</h2>
+          <p id="tb-browse-path" class="mod-cell-file">/</p>
+        </div>
+        <div class="staged-top-actions">
+          <button type="button" id="tb-browse-up-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;" hidden>Root</button>
+          <button type="button" id="tb-browse-refresh-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;">Refresh</button>
+          <button type="button" id="tb-browse-close-btn" class="btn btn-ghost" style="min-height:36px;padding:6px 12px;">Close</button>
+        </div>
+      </div>
+
+      <div id="tb-browse-banner" class="banner" role="alert"></div>
+      <div id="tb-browse-list" class="tb-browse-list"></div>
+    </div>
+  </div>
+
   <!-- Google Drive Destructive Action Confirmation Modal -->
   <div id="gd-confirm-modal" class="modal-backdrop" hidden>
     <div class="modal-card gd-confirm-card" role="alertdialog" aria-modal="true" aria-labelledby="gd-confirm-title" aria-describedby="gd-confirm-desc">
@@ -642,6 +752,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/cropper.js"></script>
-  <script src="/admin.js?v=20261245"></script>
+  <script src="/admin.js?v=20261246"></script>
 </body>
 </html>

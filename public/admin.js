@@ -60,6 +60,10 @@
   let mediafireInfo = null;
   let mfConnectMode = 'credentials';
   let mfCurrentFolderKey = 'myfiles';
+  let isTeraBoxConnected = false;
+  let teraboxInfo = null;
+  let tbConnectMode = 'cookie';
+  let tbCurrentPath = '/';
   // Strictly in-memory OAuth access token (never localStorage/sessionStorage)
   let googleDriveAccessToken = '';
   let activeGoogleDriveSessionId = '';
@@ -457,10 +461,14 @@
         tdStorage.style.color = '#38bdf8';
         tdStorage.textContent = 'MediaFire';
         tdStorage.title = 'File hosted on MediaFire Cloud Storage (metadata only in Cloud MongoDB)';
+      } else if (m.storage === 'TERABOX_CLOUD') {
+        tdStorage.style.color = '#a78bfa';
+        tdStorage.textContent = 'TeraBox';
+        tdStorage.title = 'File hosted on TeraBox Cloud Storage (metadata only in Cloud MongoDB)';
       } else {
         tdStorage.style.color = 'var(--text-muted)';
         tdStorage.textContent = 'Legacy (Read-Only)';
-        tdStorage.title = 'Existing legacy release — new uploads go to Google Drive or MediaFire';
+        tdStorage.title = 'Existing legacy release — new uploads go to Google Drive, MediaFire, or TeraBox';
       }
       tr.appendChild(tdStorage);
 
@@ -530,6 +538,10 @@
           }
           if (m.storage === 'MEDIAFIRE') {
             void confirmAndDeleteMediaFireRelease(m);
+            return;
+          }
+          if (m.storage === 'TERABOX_CLOUD') {
+            void confirmAndDeleteTeraBoxRelease(m);
             return;
           }
           pendingDeleteId = m.id;
@@ -765,6 +777,7 @@
 
         renderGoogleDriveStatus(statsData.googleDrive || null);
         renderMediaFireStatus(statsData.mediafire || null);
+        renderTeraBoxStatus(statsData.terabox || null);
         if (statsData.activeStorageProvider) {
           applyStorageProviderTab(statsData.activeStorageProvider, false);
         }
@@ -1728,6 +1741,19 @@
 
     if (activeStorageProvider === 'MEDIAFIRE') {
       await uploadStagedToMediaFire();
+      return;
+    }
+
+    if (activeStorageProvider === 'TERABOX') {
+      setBanner(
+        'admin-banner',
+        'For TeraBox, upload files on terabox.com and paste the share link(s) in Quick Publish on the right — or switch to Google Drive / MediaFire for direct upload.',
+        'warn'
+      );
+      const tbPane = document.getElementById('conn-pane-terabox');
+      if (tbPane && typeof tbPane.scrollIntoView === 'function') {
+        tbPane.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
       return;
     }
 
@@ -3593,6 +3619,10 @@
         closeMediaFireBrowseModal();
         return;
       }
+      if (!document.getElementById('tb-browse-modal').hidden) {
+        closeTeraBoxBrowseModal();
+        return;
+      }
       if (!document.getElementById('edit-modal').hidden) {
         closeEditModal();
       }
@@ -3723,34 +3753,58 @@
 
   // ================= MediaFire Cloud Storage Manager =================
   function applyStorageProviderTab(provider, persist = false) {
-    const next = String(provider || '').toUpperCase() === 'MEDIAFIRE' ? 'MEDIAFIRE' : 'GOOGLE_DRIVE';
+    const raw = String(provider || '').toUpperCase();
+    const next =
+      raw === 'MEDIAFIRE'
+        ? 'MEDIAFIRE'
+        : raw === 'TERABOX' || raw === 'TERABOX_CLOUD'
+          ? 'TERABOX'
+          : 'GOOGLE_DRIVE';
     activeStorageProvider = next;
+    const isGd = next === 'GOOGLE_DRIVE';
     const isMf = next === 'MEDIAFIRE';
+    const isTb = next === 'TERABOX';
 
     const tabGd = document.getElementById('storage-tab-gdrive');
     const tabMf = document.getElementById('storage-tab-mediafire');
+    const tabTb = document.getElementById('storage-tab-terabox');
     const paneGd = document.getElementById('conn-pane-gdrive');
     const paneMf = document.getElementById('conn-pane-mediafire');
+    const paneTb = document.getElementById('conn-pane-terabox');
     const statusGd = document.getElementById('gd-status-text');
     const statusMf = document.getElementById('mf-status-text');
+    const statusTb = document.getElementById('tb-status-text');
     const uploadDesc = document.getElementById('upload-target-desc');
 
     if (tabGd) {
-      tabGd.classList.toggle('is-active', !isMf);
-      tabGd.setAttribute('aria-selected', String(!isMf));
+      tabGd.classList.toggle('is-active', isGd);
+      tabGd.setAttribute('aria-selected', String(isGd));
     }
     if (tabMf) {
       tabMf.classList.toggle('is-active', isMf);
       tabMf.setAttribute('aria-selected', String(isMf));
     }
-    if (paneGd) paneGd.hidden = isMf;
+    if (tabTb) {
+      tabTb.classList.toggle('is-active', isTb);
+      tabTb.setAttribute('aria-selected', String(isTb));
+    }
+    if (paneGd) paneGd.hidden = !isGd;
     if (paneMf) paneMf.hidden = !isMf;
-    if (statusGd) statusGd.hidden = isMf;
+    if (paneTb) paneTb.hidden = !isTb;
+    if (statusGd) statusGd.hidden = !isGd;
     if (statusMf) statusMf.hidden = !isMf;
+    if (statusTb) statusTb.hidden = !isTb;
     if (uploadDesc) {
-      uploadDesc.textContent = isMf
-        ? 'Files upload to your connected MediaFire Vault folder and publish automatically to the Store (0 MB permanent Render disk storage).'
-        : 'All APK, XAPK, ZIP, LUA files and cover photos stream directly in 8 MB chunks to Google Drive only (0 B on Render & MongoDB). Cloud MongoDB saves only lightweight release metadata.';
+      if (isMf) {
+        uploadDesc.textContent =
+          'Files upload to your connected MediaFire Vault folder and publish automatically to the Store (0 MB permanent Render disk storage).';
+      } else if (isTb) {
+        uploadDesc.textContent =
+          'For TeraBox, upload files on terabox.com and paste the share link(s) in Quick Publish on the right (0 MB Render disk storage).';
+      } else {
+        uploadDesc.textContent =
+          'All APK, XAPK, ZIP, LUA files and cover photos stream directly in 8 MB chunks to Google Drive only (0 B on Render & MongoDB). Cloud MongoDB saves only lightweight release metadata.';
+      }
     }
 
     if (persist) {
@@ -4256,8 +4310,390 @@
     }
   }
 
+  // ================= TeraBox Cloud Storage Manager =================
+  function renderTeraBoxStatus(tbData) {
+    if (tbData !== undefined) {
+      teraboxInfo = tbData && typeof tbData === 'object' ? tbData : null;
+      isTeraBoxConnected = Boolean(teraboxInfo && teraboxInfo.connected);
+    }
+
+    const statusEl = document.getElementById('tb-status-text');
+    const quotaWrap = document.getElementById('tb-quota-wrap');
+    const accLabel = document.getElementById('tb-account-label');
+    const quotaText = document.getElementById('tb-quota-text');
+    const quotaFill = document.getElementById('tb-quota-fill');
+    const signedOutBox = document.getElementById('tb-signedout-box');
+    const envBtn = document.getElementById('tb-env-connect-btn');
+    const folderInput = document.getElementById('tb-folder-path');
+
+    if (folderInput && teraboxInfo && teraboxInfo.folderPath && !folderInput.matches(':focus')) {
+      folderInput.value = teraboxInfo.folderPath;
+    }
+    if (envBtn) {
+      envBtn.hidden = !(teraboxInfo && teraboxInfo.envConfigured);
+    }
+
+    if (isTeraBoxConnected && teraboxInfo) {
+      const modeLabel = teraboxInfo.authType === 'oauth' ? 'Open Platform' : 'ndus Cookie';
+      if (statusEl) {
+        statusEl.textContent = 'TeraBox: Connected (' + modeLabel + ')';
+        statusEl.className = 'db-state is-ok';
+      }
+      if (quotaWrap) quotaWrap.hidden = false;
+      if (signedOutBox) signedOutBox.hidden = true;
+      if (accLabel) {
+        accLabel.textContent = 'TeraBox (' + modeLabel + ')';
+      }
+      const usage = Number(teraboxInfo.quota && teraboxInfo.quota.used) || 0;
+      const limit = Number(teraboxInfo.quota && teraboxInfo.quota.total) || 0;
+      if (quotaText) {
+        quotaText.textContent = limit > 0 ? formatBytes(usage) + ' / ' + formatBytes(limit) : formatBytes(usage) + ' used';
+      }
+      if (quotaFill) {
+        const pct = limit > 0 ? Math.min(100, Math.round((usage / limit) * 100)) : 0;
+        quotaFill.style.transform = 'scaleX(' + (pct / 100).toFixed(4) + ')';
+      }
+    } else {
+      if (statusEl) {
+        statusEl.textContent =
+          teraboxInfo && teraboxInfo.envConfigured
+            ? 'TeraBox: Ready (click Use Server .env to connect)'
+            : 'TeraBox: Not connected (Quick Publish works anytime)';
+        statusEl.className = teraboxInfo && teraboxInfo.envConfigured ? 'db-state is-warn' : 'db-state';
+      }
+      if (quotaWrap) quotaWrap.hidden = true;
+      if (signedOutBox) signedOutBox.hidden = false;
+    }
+  }
+
+  function setTbConnectMode(mode) {
+    tbConnectMode = mode === 'oauth' ? 'oauth' : 'cookie';
+    const cookieBtn = document.getElementById('tb-mode-cookie-btn');
+    const oauthBtn = document.getElementById('tb-mode-oauth-btn');
+    const cookieFields = document.getElementById('tb-cookie-fields');
+    const oauthFields = document.getElementById('tb-oauth-fields');
+    if (cookieBtn) {
+      cookieBtn.classList.toggle('is-active', tbConnectMode === 'cookie');
+      cookieBtn.setAttribute('aria-selected', String(tbConnectMode === 'cookie'));
+    }
+    if (oauthBtn) {
+      oauthBtn.classList.toggle('is-active', tbConnectMode === 'oauth');
+      oauthBtn.setAttribute('aria-selected', String(tbConnectMode === 'oauth'));
+    }
+    if (cookieFields) cookieFields.hidden = tbConnectMode !== 'cookie';
+    if (oauthFields) oauthFields.hidden = tbConnectMode !== 'oauth';
+    setBanner('tb-connect-banner', '', '');
+  }
+
+  async function handleTeraBoxConnect(overrideMode) {
+    const connectBtn = document.getElementById('tb-connect-btn');
+    const envBtn = document.getElementById('tb-env-connect-btn');
+    const mode = overrideMode || tbConnectMode;
+    const folderPath = (document.getElementById('tb-folder-path')?.value || '/DarkRedVault').trim();
+
+    const payload = { mode, folderPath };
+    if (mode === 'oauth') {
+      const accessToken = (document.getElementById('tb-oauth-token-input')?.value || '').trim();
+      if (!accessToken) {
+        setBanner('tb-connect-banner', 'Enter a TeraBox Open Platform access token.', 'err');
+        return;
+      }
+      payload.accessToken = accessToken;
+    } else if (mode === 'cookie') {
+      const ndusCookie = (document.getElementById('tb-ndus-input')?.value || '').trim();
+      if (!ndusCookie) {
+        setBanner('tb-connect-banner', 'Enter a TeraBox ndus cookie value.', 'err');
+        return;
+      }
+      payload.ndusCookie = ndusCookie;
+    }
+
+    setBanner('tb-connect-banner', '', '');
+    if (connectBtn) connectBtn.disabled = true;
+    if (envBtn) envBtn.disabled = true;
+    try {
+      const res = await fetch('/api/terabox/connect', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        setBanner('tb-connect-banner', data.error || 'Unable to connect TeraBox.', 'err');
+        return;
+      }
+      const ndusEl = document.getElementById('tb-ndus-input');
+      const oauthEl = document.getElementById('tb-oauth-token-input');
+      if (ndusEl) ndusEl.value = '';
+      if (oauthEl) oauthEl.value = '';
+
+      renderTeraBoxStatus(data.terabox || null);
+      applyStorageProviderTab('TERABOX', false);
+      showToast('Connected to TeraBox Vault!', 'ok');
+    } catch {
+      setBanner('tb-connect-banner', 'Network error while connecting to TeraBox.', 'err');
+    } finally {
+      if (connectBtn) connectBtn.disabled = false;
+      if (envBtn) envBtn.disabled = false;
+    }
+  }
+
+  async function handleTeraBoxDisconnect() {
+    try {
+      const res = await fetch('/api/terabox/disconnect', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        showToast(data.error || 'Failed to disconnect TeraBox.', 'err');
+        return;
+      }
+      renderTeraBoxStatus(data.terabox || null);
+      showToast('TeraBox disconnected.', 'ok');
+    } catch {
+      showToast('Network error while disconnecting TeraBox.', 'err');
+    }
+  }
+
+  async function handleTeraBoxQuickPublish() {
+    const urlInput = document.getElementById('tb-quick-url');
+    const titleInput = document.getElementById('tb-quick-title');
+    const catSelect = document.getElementById('tb-quick-category');
+    const verInput = document.getElementById('tb-quick-version');
+    const btn = document.getElementById('tb-quick-publish-btn');
+    const rawLines = String(urlInput?.value || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const title = (titleInput?.value || '').trim();
+    const category = (catSelect?.value || '').trim();
+    const version = (verInput?.value || '1.0').trim() || '1.0';
+    if (rawLines.length === 0) {
+      showToast('Paste at least one TeraBox share link first.', 'err');
+      return;
+    }
+    if (btn) btn.disabled = true;
+    let publishedCount = 0;
+    let lastError = '';
+    try {
+      for (const shareUrl of rawLines) {
+        const res = await fetch('/api/terabox/import', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json', ...authHeaders() },
+          body: JSON.stringify({
+            shareUrl,
+            title: rawLines.length === 1 ? title : '',
+            category,
+            version,
+          }),
+        });
+        if (res.status === 401) {
+          forceLockout('Your admin session expired.');
+          return;
+        }
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          lastError = data.error || 'Unable to publish TeraBox link.';
+          continue;
+        }
+        publishedCount += 1;
+      }
+      if (publishedCount > 0) {
+        if (urlInput) urlInput.value = '';
+        if (titleInput) titleInput.value = '';
+        showToast(
+          publishedCount === 1
+            ? 'Published 1 TeraBox release to Store!'
+            : 'Published ' + publishedCount + ' TeraBox releases to Store!',
+          'ok'
+        );
+        await loadDashboardData();
+      }
+      if (lastError) {
+        showToast(lastError, 'err');
+      }
+    } catch {
+      showToast('Network error while publishing TeraBox link.', 'err');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function closeTeraBoxBrowseModal() {
+    const modal = document.getElementById('tb-browse-modal');
+    if (modal) modal.hidden = true;
+  }
+
+  async function loadTeraBoxFiles(dirPath) {
+    const listEl = document.getElementById('tb-browse-list');
+    const pathLabel = document.getElementById('tb-browse-path');
+    const upBtn = document.getElementById('tb-browse-up-btn');
+    if (!listEl) return;
+    tbCurrentPath = dirPath || '/';
+    if (upBtn) upBtn.hidden = tbCurrentPath === '/';
+    setBanner('tb-browse-banner', '', '');
+    listEl.replaceChildren();
+    const loading = document.createElement('div');
+    loading.style.padding = '18px';
+    loading.style.color = 'var(--text-muted)';
+    loading.textContent = 'Loading TeraBox files...';
+    listEl.appendChild(loading);
+
+    try {
+      const qs = '?path=' + encodeURIComponent(tbCurrentPath);
+      const res = await fetch('/api/terabox/files' + qs, {
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        setBanner('tb-browse-banner', data.error || 'Unable to load TeraBox files.', 'err');
+        listEl.replaceChildren();
+        return;
+      }
+      tbCurrentPath = data.path || tbCurrentPath;
+      if (pathLabel) pathLabel.textContent = tbCurrentPath;
+      if (upBtn) upBtn.hidden = tbCurrentPath === '/';
+      if (data.terabox) renderTeraBoxStatus(data.terabox);
+
+      const folders = Array.isArray(data.folders) ? data.folders : [];
+      const files = Array.isArray(data.files) ? data.files : [];
+      listEl.replaceChildren();
+
+      if (folders.length === 0 && files.length === 0) {
+        const empty = document.createElement('div');
+        empty.style.padding = '22px';
+        empty.style.textAlign = 'center';
+        empty.style.color = 'var(--text-muted)';
+        empty.textContent = 'This TeraBox folder is empty.';
+        listEl.appendChild(empty);
+        return;
+      }
+
+      for (const folder of folders) {
+        const row = document.createElement('div');
+        row.className = 'tb-browse-row';
+        const info = document.createElement('div');
+        info.className = 'tb-browse-info';
+        const name = document.createElement('div');
+        name.className = 'tb-browse-name';
+        name.textContent = '📁 ' + (folder.name || folder.path);
+        const meta = document.createElement('div');
+        meta.className = 'tb-browse-meta mono';
+        meta.textContent = folder.path || '/';
+        info.appendChild(name);
+        info.appendChild(meta);
+        const act = document.createElement('div');
+        act.className = 'tb-browse-actions';
+        const openBtn = document.createElement('button');
+        openBtn.type = 'button';
+        openBtn.className = 'btn btn-secondary';
+        openBtn.style.minHeight = '32px';
+        openBtn.style.padding = '4px 10px';
+        openBtn.textContent = 'Open';
+        openBtn.addEventListener('click', () => void loadTeraBoxFiles(folder.path));
+        act.appendChild(openBtn);
+        row.appendChild(info);
+        row.appendChild(act);
+        listEl.appendChild(row);
+      }
+
+      for (const file of files) {
+        const row = document.createElement('div');
+        row.className = 'tb-browse-row';
+        const info = document.createElement('div');
+        info.className = 'tb-browse-info';
+        const name = document.createElement('div');
+        name.className = 'tb-browse-name';
+        name.textContent = file.filename || file.fsId;
+        const meta = document.createElement('div');
+        meta.className = 'tb-browse-meta mono';
+        meta.textContent = formatBytes(file.sizeBytes) + (file.published ? ' · Published' : '');
+        info.appendChild(name);
+        info.appendChild(meta);
+        const act = document.createElement('div');
+        act.className = 'tb-browse-actions';
+        const pubBtn = document.createElement('button');
+        pubBtn.type = 'button';
+        pubBtn.className = file.published ? 'btn btn-secondary' : 'btn btn-primary';
+        pubBtn.style.minHeight = '32px';
+        pubBtn.style.padding = '4px 10px';
+        pubBtn.textContent = file.published ? 'Re-Publish' : 'Publish';
+        pubBtn.addEventListener('click', async () => {
+          pubBtn.disabled = true;
+          try {
+            const pRes = await fetch('/api/terabox/import', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'Content-Type': 'application/json', ...authHeaders() },
+              body: JSON.stringify({
+                fsId: file.fsId,
+                filename: file.filename,
+                sizeBytes: file.sizeBytes,
+                filePath: file.path || '',
+                md5: file.md5 || '',
+              }),
+            });
+            const pData = await pRes.json();
+            if (!pRes.ok || !pData.ok) {
+              showToast(pData.error || 'Publish failed.', 'err');
+              return;
+            }
+            showToast('Published ' + file.filename + ' to Store!', 'ok');
+            await loadDashboardData();
+            await loadTeraBoxFiles(tbCurrentPath);
+          } catch {
+            showToast('Network error while publishing.', 'err');
+          } finally {
+            pubBtn.disabled = false;
+          }
+        });
+        act.appendChild(pubBtn);
+        row.appendChild(info);
+        row.appendChild(act);
+        listEl.appendChild(row);
+      }
+    } catch {
+      setBanner('tb-browse-banner', 'Network error while loading TeraBox files.', 'err');
+      listEl.replaceChildren();
+    }
+  }
+
+  async function confirmAndDeleteTeraBoxRelease(mod) {
+    const canDeleteRemote = Boolean(isTeraBoxConnected && mod.teraboxPath);
+    const result = await openGdConfirmDialog({
+      title: 'Delete TeraBox Release',
+      description:
+        'Remove "' + (mod.title || mod.originalName) + '" from the DarkRed Store? Total Loves and Downloads will remain permanently saved.',
+      confirmText: 'Delete Release',
+      showDriveCheckbox: canDeleteRemote,
+      driveCheckboxChecked: false,
+      driveCheckboxDisabled: !canDeleteRemote,
+      driveCheckboxLabel: 'Also permanently delete file from TeraBox',
+    });
+    if (!result || !result.confirmed) return;
+    await deleteMod(mod.id, Boolean(result.deleteDriveFiles && canDeleteRemote));
+  }
+
   document.getElementById('storage-tab-gdrive')?.addEventListener('click', () => applyStorageProviderTab('GOOGLE_DRIVE', true));
   document.getElementById('storage-tab-mediafire')?.addEventListener('click', () => applyStorageProviderTab('MEDIAFIRE', true));
+  document.getElementById('storage-tab-terabox')?.addEventListener('click', () => applyStorageProviderTab('TERABOX', true));
   document.getElementById('mf-mode-creds-btn')?.addEventListener('click', () => setMfConnectMode('credentials'));
   document.getElementById('mf-mode-token-btn')?.addEventListener('click', () => setMfConnectMode('token'));
   document.getElementById('mf-connect-btn')?.addEventListener('click', () => void handleMediaFireConnect());
@@ -4275,6 +4711,25 @@
   document.getElementById('mf-browse-close-btn')?.addEventListener('click', closeMediaFireBrowseModal);
   document.getElementById('mf-browse-modal')?.addEventListener('click', (e) => {
     if (e.target && e.target.id === 'mf-browse-modal') closeMediaFireBrowseModal();
+  });
+
+  document.getElementById('tb-mode-cookie-btn')?.addEventListener('click', () => setTbConnectMode('cookie'));
+  document.getElementById('tb-mode-oauth-btn')?.addEventListener('click', () => setTbConnectMode('oauth'));
+  document.getElementById('tb-connect-btn')?.addEventListener('click', () => void handleTeraBoxConnect());
+  document.getElementById('tb-env-connect-btn')?.addEventListener('click', () => void handleTeraBoxConnect('env'));
+  document.getElementById('tb-disconnect-btn')?.addEventListener('click', () => void handleTeraBoxDisconnect());
+  document.getElementById('tb-quick-publish-btn')?.addEventListener('click', () => void handleTeraBoxQuickPublish());
+  document.getElementById('tb-switch-gdrive-btn')?.addEventListener('click', () => applyStorageProviderTab('GOOGLE_DRIVE', true));
+  document.getElementById('tb-browse-btn')?.addEventListener('click', () => {
+    const modal = document.getElementById('tb-browse-modal');
+    if (modal) modal.hidden = false;
+    void loadTeraBoxFiles((teraboxInfo && teraboxInfo.folderPath) || '/');
+  });
+  document.getElementById('tb-browse-refresh-btn')?.addEventListener('click', () => void loadTeraBoxFiles(tbCurrentPath));
+  document.getElementById('tb-browse-up-btn')?.addEventListener('click', () => void loadTeraBoxFiles('/'));
+  document.getElementById('tb-browse-close-btn')?.addEventListener('click', closeTeraBoxBrowseModal);
+  document.getElementById('tb-browse-modal')?.addEventListener('click', (e) => {
+    if (e.target && e.target.id === 'tb-browse-modal') closeTeraBoxBrowseModal();
   });
 
   bootstrapAuth();
