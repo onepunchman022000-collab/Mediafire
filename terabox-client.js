@@ -70,6 +70,7 @@ export function sanitizeTeraBoxNdusCookie(raw) {
   if (!s) return '';
   // Accept either raw ndus value or full "ndus=..." cookie snippet
   const m = s.match(/(?:^|;\s*)ndus=([^;\s]+)/i);
+  if (!m && /[\r\n\u0000-\u001f]/.test(s)) return '';
   const val = (m ? m[1] : s).replace(/[;\r\n]/g, '').trim();
   return val.slice(0, 512);
 }

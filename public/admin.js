@@ -4344,8 +4344,8 @@
       if (accLabel) {
         accLabel.textContent = 'TeraBox (' + modeLabel + ')';
       }
-      const usage = Number(teraboxInfo.quota && teraboxInfo.quota.used) || 0;
-      const limit = Number(teraboxInfo.quota && teraboxInfo.quota.total) || 0;
+      const usage = Number(teraboxInfo.quota && (teraboxInfo.quota.usage ?? teraboxInfo.quota.used)) || 0;
+      const limit = Number(teraboxInfo.quota && (teraboxInfo.quota.limit ?? teraboxInfo.quota.total)) || 0;
       if (quotaText) {
         quotaText.textContent = limit > 0 ? formatBytes(usage) + ' / ' + formatBytes(limit) : formatBytes(usage) + ' used';
       }
