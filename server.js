@@ -3175,9 +3175,12 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
       const dlList = Array.isArray(analytics.downloads[modId]) ? analytics.downloads[modId] : [];
       const safeVideo = cleanYouTubeUrl(rel.videoUrl);
       const cover = getCoverInfo(rel.photoUrl, rel.photoWidth, rel.photoHeight);
+      const validAtts = Array.isArray(rel.attachments)
+        ? rel.attachments.filter((a) => a && a.id && (a.driveFileId || a.remoteId))
+        : [];
       const files = buildReleaseFilesList({
         modId,
-        primaryRemoved: false,
+        primaryRemoved: Boolean(rel.primaryRemoved) && validAtts.length > 0,
         primaryFile: {
           originalName: String(rel.originalName || modId),
           label: rel.primaryLabel || '',
@@ -3188,7 +3191,7 @@ async function getMergedMods(deviceTokens, includeAdminFields = false) {
           md5: String(rel.md5 || ''),
           uploadedAt: rel.uploadedAt || new Date().toISOString(),
         },
-        attachments: [],
+        attachments: validAtts,
         remoteById,
         includeAdminFields,
       });
@@ -3466,6 +3469,44 @@ async function handleDownloadRequest(req, res) {
         : null;
 
     if (tbRel && typeof tbRel === 'object') {
+      const tbAttachments = Array.isArray(tbRel.attachments)
+        ? tbRel.attachments.filter((a) => a && a.id && (a.driveFileId || a.remoteId))
+        : [];
+      const tbPrimaryActive = !(Boolean(tbRel.primaryRemoved) && tbAttachments.length > 0);
+      const tbAtt =
+        requestedFileId && requestedFileId !== 'primary'
+          ? tbAttachments.find((a) => String(a.id) === requestedFileId) || null
+          : !requestedFileId && !tbPrimaryActive && tbAttachments[0]
+            ? tbAttachments[0]
+            : null;
+      if ((requestedFileId && requestedFileId !== 'primary') || tbAtt) {
+        if (!tbAtt) return res.status(404).send('File not found.');
+        if (tbAtt.storage === 'GOOGLE_DRIVE' || tbAtt.driveFileId) {
+          const dlInfo = await resolveGoogleDriveDownloadInfo(
+            tbAtt.driveFileId,
+            tbAtt.originalName || tbRel.originalName
+          );
+          if (!dlInfo.url) return res.status(400).send('Invalid Google Drive file ID.');
+          recordReleaseDownload(modId, deviceTokens);
+          res.setHeader('Cache-Control', 'no-store');
+          const forceDirect = String(req.query?.direct || '') === '1';
+          if (!forceDirect && !dlInfo.isWorker && dlInfo.warningDetected) {
+            const confirmHtml = renderGoogleDriveConfirmPage({
+              title: tbRel.title || tbAtt.originalName || tbRel.originalName,
+              fileName: tbAtt.originalName || tbRel.originalName,
+              sizeBytes: Number(tbAtt.sizeBytes) || 0,
+              confirmUrl: dlInfo.url,
+              backUrl: '/share/' + encodeURIComponent(modId),
+            });
+            if (confirmHtml) {
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              return res.send(confirmHtml);
+            }
+          }
+          return res.redirect(302, dlInfo.url);
+        }
+        return res.status(404).send('File not found.');
+      }
       const extUrl = sanitizeExternalDownloadUrl(tbRel.externalDownloadUrl).url || '';
       if (extUrl) {
         recordReleaseDownload(modId, deviceTokens);
@@ -3501,7 +3542,7 @@ async function handleDownloadRequest(req, res) {
 
     if (mfRel && typeof mfRel === 'object') {
       const attachments = Array.isArray(mfRel.attachments)
-        ? mfRel.attachments.filter((a) => a && a.id && a.mediafireQuickKey)
+        ? mfRel.attachments.filter((a) => a && a.id && (a.mediafireQuickKey || a.driveFileId || a.remoteId))
         : [];
       const primaryActive = !(Boolean(mfRel.primaryRemoved) && attachments.length > 0);
       let chosenFile = null;
@@ -3525,6 +3566,30 @@ async function handleDownloadRequest(req, res) {
         recordReleaseDownload(modId, deviceTokens);
         res.setHeader('Cache-Control', 'no-store');
         return res.redirect(302, chosenFile.externalDownloadUrl);
+      }
+      if (chosenFile.storage === 'GOOGLE_DRIVE' || chosenFile.driveFileId) {
+        const dlInfo = await resolveGoogleDriveDownloadInfo(
+          chosenFile.driveFileId,
+          chosenFile.originalName || mfRel.originalName
+        );
+        if (!dlInfo.url) return res.status(400).send('Invalid Google Drive file ID.');
+        recordReleaseDownload(modId, deviceTokens);
+        res.setHeader('Cache-Control', 'no-store');
+        const forceDirect = String(req.query?.direct || '') === '1';
+        if (!forceDirect && !dlInfo.isWorker && dlInfo.warningDetected) {
+          const confirmHtml = renderGoogleDriveConfirmPage({
+            title: mfRel.title || chosenFile.originalName || mfRel.originalName,
+            fileName: chosenFile.originalName || mfRel.originalName,
+            sizeBytes: Number(chosenFile.sizeBytes) || 0,
+            confirmUrl: dlInfo.url,
+            backUrl: '/share/' + encodeURIComponent(modId),
+          });
+          if (confirmHtml) {
+            res.setHeader('Content-Type', 'text/html; charset=utf-8');
+            return res.send(confirmHtml);
+          }
+        }
+        return res.redirect(302, dlInfo.url);
       }
       const qk = String(chosenFile.mediafireQuickKey || '').trim();
       let targetUrl = isSafeMediaFireUrl(chosenFile.downloadUrl)
@@ -4296,8 +4361,18 @@ app.post('/api/admin/mods/:id/attachments', requireAdmin, async (req, res) => {
       analytics.googleDriveReleases && typeof analytics.googleDriveReleases === 'object'
         ? analytics.googleDriveReleases[parentModId]
         : null;
+    const mfParent =
+      analytics.mediafireReleases && typeof analytics.mediafireReleases === 'object'
+        ? analytics.mediafireReleases[parentModId]
+        : null;
+    const tbParent =
+      analytics.teraboxReleases && typeof analytics.teraboxReleases === 'object'
+        ? analytics.teraboxReleases[parentModId]
+        : null;
 
-    let parentExists = !hidden.has(parentModId) && (Boolean(gdParent) || knownVisibleModIds.has(parentModId));
+    let parentExists =
+      !hidden.has(parentModId) &&
+      (Boolean(gdParent) || Boolean(mfParent) || Boolean(tbParent) || knownVisibleModIds.has(parentModId));
     if (!parentExists && !hidden.has(parentModId) && DARKRED_HOSTED_URL && DARKRED_DB_URL) {
       const remoteRaw = await fetchRemoteObjects();
       parentExists = remoteRaw.some((o) => o && String(o.id) === parentModId && !isCoverStorageObject(o));
@@ -4328,6 +4403,12 @@ app.post('/api/admin/mods/:id/attachments', requireAdmin, async (req, res) => {
     if (gdParent) {
       const existingAtts = Array.isArray(gdParent.attachments) ? gdParent.attachments : [];
       gdParent.attachments = [...existingAtts, attachment];
+    } else if (mfParent) {
+      const existingAtts = Array.isArray(mfParent.attachments) ? mfParent.attachments : [];
+      mfParent.attachments = [...existingAtts, attachment];
+    } else if (tbParent) {
+      const existingAtts = Array.isArray(tbParent.attachments) ? tbParent.attachments : [];
+      tbParent.attachments = [...existingAtts, attachment];
     } else {
       const existingOverlay = analytics.remoteMeta[parentModId] || {};
       const existingAtts = Array.isArray(existingOverlay.attachments) ? existingOverlay.attachments : [];
@@ -4563,6 +4644,8 @@ app.put('/api/admin/mods/:id', requireAdmin, async (req, res) => {
         photoWidth: nextPhotoWidth,
         photoHeight: nextPhotoHeight,
         primaryLabel: nextPrimaryLabel,
+        primaryRemoved: nextPrimaryRemoved,
+        attachments: keptAtts,
       };
     } else {
       analytics.remoteMeta[modId] = {

@@ -2594,16 +2594,28 @@
     }
   }
 
+  let gdBrowsePickerMode = 'vault';
+
   function closeGoogleDriveBrowseModal() {
     const modal = document.getElementById('gd-browse-modal');
     if (modal) modal.hidden = true;
+    const titleEl = document.getElementById('gd-browse-title');
+    if (titleEl) titleEl.textContent = 'Google Drive Vault';
+    gdBrowsePickerMode = 'vault';
     setBanner('gd-browse-banner', '', '');
   }
 
-  async function openGoogleDriveBrowseModal() {
+  async function openGoogleDriveBrowseModal(mode) {
+    const nextMode = mode === 'edit-attach' ? 'edit-attach' : 'vault';
     if (!isGoogleDriveConnected) {
-      setBanner('admin-banner', 'Sign in with Google first to browse your Google Drive vault.', 'warn');
+      const targetBanner = nextMode === 'edit-attach' ? 'edit-banner' : 'admin-banner';
+      setBanner(targetBanner, 'Sign in with Google first to browse your Google Drive vault.', 'warn');
       return;
+    }
+    gdBrowsePickerMode = nextMode;
+    const titleEl = document.getElementById('gd-browse-title');
+    if (titleEl) {
+      titleEl.textContent = nextMode === 'edit-attach' ? 'Attach from Google Drive' : 'Google Drive Vault';
     }
     const modal = document.getElementById('gd-browse-modal');
     if (modal) modal.hidden = false;
@@ -2791,24 +2803,40 @@
           actions.appendChild(openLink);
         }
 
-        const pubBtn = document.createElement('button');
-        pubBtn.type = 'button';
-        pubBtn.className = it.published ? 'btn btn-ghost' : 'btn btn-primary';
-        pubBtn.style.minHeight = '34px';
-        pubBtn.style.padding = '4px 12px';
-        pubBtn.textContent = it.published ? 'Published' : 'Publish to Store';
-        pubBtn.disabled = Boolean(it.published);
-        pubBtn.addEventListener('click', () => importGoogleDriveFile(it, pubBtn));
-        actions.appendChild(pubBtn);
+        if (gdBrowsePickerMode === 'edit-attach' && editState.modId) {
+          const removedSet = new Set(editState.removedFileIds);
+          const alreadyAttached = editState.files.some(
+            (f) => !removedSet.has(f.id) && String(f.driveFileId || '') === String(it.driveFileId || '')
+          );
+          const attachBtn = document.createElement('button');
+          attachBtn.type = 'button';
+          attachBtn.className = alreadyAttached ? 'btn btn-ghost' : 'btn btn-primary';
+          attachBtn.style.minHeight = '34px';
+          attachBtn.style.padding = '4px 12px';
+          attachBtn.textContent = alreadyAttached ? 'Attached' : 'Attach';
+          attachBtn.disabled = alreadyAttached;
+          attachBtn.addEventListener('click', () => attachGoogleDriveFileToEditRelease(it, attachBtn));
+          actions.appendChild(attachBtn);
+        } else {
+          const pubBtn = document.createElement('button');
+          pubBtn.type = 'button';
+          pubBtn.className = it.published ? 'btn btn-ghost' : 'btn btn-primary';
+          pubBtn.style.minHeight = '34px';
+          pubBtn.style.padding = '4px 12px';
+          pubBtn.textContent = it.published ? 'Published' : 'Publish to Store';
+          pubBtn.disabled = Boolean(it.published);
+          pubBtn.addEventListener('click', () => importGoogleDriveFile(it, pubBtn));
+          actions.appendChild(pubBtn);
 
-        const delBtn = document.createElement('button');
-        delBtn.type = 'button';
-        delBtn.className = 'btn btn-danger';
-        delBtn.style.minHeight = '34px';
-        delBtn.style.padding = '4px 10px';
-        delBtn.textContent = 'Delete';
-        delBtn.addEventListener('click', () => deleteGoogleDriveFileFromBrowser(it, delBtn));
-        actions.appendChild(delBtn);
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'btn btn-danger';
+          delBtn.style.minHeight = '34px';
+          delBtn.style.padding = '4px 10px';
+          delBtn.textContent = 'Delete';
+          delBtn.addEventListener('click', () => deleteGoogleDriveFileFromBrowser(it, delBtn));
+          actions.appendChild(delBtn);
+        }
 
         row.appendChild(meta);
         row.appendChild(actions);
@@ -2828,6 +2856,72 @@
         if (refreshBtn.textContent === 'Syncing...' || refreshBtn.textContent === 'Signing in...') {
           refreshBtn.textContent = googleDriveAccessToken ? 'Refresh' : 'Sync Live';
         }
+      }
+    }
+  }
+
+  async function attachGoogleDriveFileToEditRelease(item, btnEl) {
+    if (!editState.modId || !item || !item.driveFileId) return;
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = 'Attaching...';
+    }
+    try {
+      const res = await fetch('/api/admin/mods/' + encodeURIComponent(editState.modId) + '/attachments', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          storage: 'GOOGLE_DRIVE',
+          remoteId: 'gd-' + item.driveFileId,
+          driveFileId: item.driveFileId,
+          md5: item.md5 || item.md5Checksum || '',
+          originalName: item.name || 'file.bin',
+          label: '',
+          sizeBytes: Number(item.sizeBytes) || 0,
+          sha256: item.sha256 || item.md5 || '',
+          uploadedAt: item.modifiedTime || item.createdTime || new Date().toISOString(),
+        }),
+      });
+      if (res.status === 401) {
+        forceLockout('Your admin session expired.');
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok || !data.attachment) {
+        setBanner('gd-browse-banner', data.error || 'Could not attach Google Drive file.', 'err');
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.textContent = 'Attach';
+        }
+        return;
+      }
+      editState.files.push({
+        id: String(data.attachment.id),
+        originalName: String(data.attachment.originalName || item.name || 'file.bin'),
+        label: String(data.attachment.label || ''),
+        sizeBytes: Number(data.attachment.sizeBytes) || Number(item.sizeBytes) || 0,
+        driveFileId: String(item.driveFileId),
+      });
+      const removedSet = new Set(editState.removedFileIds);
+      const activeCount = editState.files.filter((f) => !removedSet.has(f.id)).length + editState.pendingFiles.length;
+      const modalFileEl = document.getElementById('edit-modal-file');
+      if (modalFileEl && activeCount > 1) {
+        modalFileEl.textContent = activeCount + ' files attached';
+      }
+      renderEditFilesList();
+      if (btnEl) {
+        btnEl.className = 'btn btn-ghost';
+        btnEl.textContent = 'Attached';
+        btnEl.disabled = true;
+      }
+      showToast('Attached "' + (item.name || 'file') + '" from Google Drive.', 'ok');
+      await loadDashboardData();
+    } catch {
+      setBanner('gd-browse-banner', 'Network error attaching Google Drive file.', 'err');
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = 'Attach';
       }
     }
   }
@@ -2946,7 +3040,7 @@
     }
   });
   document.getElementById('gd-disconnect-btn').addEventListener('click', handleDisconnectGoogleDrive);
-  document.getElementById('gd-browse-btn').addEventListener('click', openGoogleDriveBrowseModal);
+  document.getElementById('gd-browse-btn').addEventListener('click', () => openGoogleDriveBrowseModal('vault'));
   document.getElementById('db-sync-btn').addEventListener('click', handleDbSync);
   document.getElementById('gd-browse-close-btn').addEventListener('click', closeGoogleDriveBrowseModal);
   document.getElementById('gd-browse-refresh-btn').addEventListener('click', () => loadGoogleDriveBrowseFiles({ userTriggered: true, silent: false }));
@@ -3026,6 +3120,7 @@
     const listEl = document.getElementById('edit-files-list');
     const countEl = document.getElementById('edit-files-count');
     const addBtn = document.getElementById('edit-add-files-btn');
+    const browseGdBtn = document.getElementById('edit-browse-gd-btn');
     if (!listEl) return;
 
     const removedSet = new Set(editState.removedFileIds);
@@ -3033,6 +3128,7 @@
     const totalActive = activeExisting.length + editState.pendingFiles.length;
     if (countEl) countEl.textContent = String(totalActive);
     if (addBtn) addBtn.disabled = editState.isSaving;
+    if (browseGdBtn) browseGdBtn.disabled = editState.isSaving;
 
     listEl.replaceChildren();
     let idx = 0;
@@ -3491,6 +3587,10 @@
   document.getElementById('start-upload-btn').addEventListener('click', startStagedUpload);
   document.getElementById('cancel-upload-btn').addEventListener('click', cancelActiveUpload);
 
+  document.getElementById('edit-browse-gd-btn')?.addEventListener('click', () => {
+    if (editState.isSaving) return;
+    void openGoogleDriveBrowseModal('edit-attach');
+  });
   document.getElementById('edit-add-files-btn').addEventListener('click', () => {
     if (editState.isSaving) return;
     document.getElementById('edit-add-files-input').click();

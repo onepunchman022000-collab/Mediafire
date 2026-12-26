@@ -555,8 +555,9 @@
         <div class="field" id="edit-files-section">
           <div class="edit-files-head">
             <span class="field-label" style="margin-bottom:0;">Attached Files (<span id="edit-files-count">0</span>)</span>
-            <div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
               <input id="edit-add-files-input" type="file" multiple accept=".xapk,.apk,.zip,.lua,*/*" hidden />
+              <button type="button" id="edit-browse-gd-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;">Browse Google Drive</button>
               <button type="button" id="edit-add-files-btn" class="btn btn-secondary" style="min-height:36px;padding:6px 12px;">+ Add Files</button>
             </div>
           </div>
@@ -752,6 +753,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/cropper.js"></script>
-  <script src="/admin.js?v=20261247"></script>
+  <script src="/admin.js?v=20261249"></script>
 </body>
 </html>
