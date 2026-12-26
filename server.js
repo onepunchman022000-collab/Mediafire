@@ -47,7 +47,19 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const SITE_NAME = (process.env.SITE_NAME || 'DarkRed MediaFire').trim();
+const SITE_NAME = (process.env.SITE_NAME || 'LMODS').trim();
+const PUBLIC_SITE_URL = (() => {
+  const raw = String(process.env.PUBLIC_SITE_URL || process.env.APP_URL || 'https://gmod-store.onrender.com').trim();
+  try {
+    const u = new URL(raw);
+    if (u.protocol === 'https:' || u.protocol === 'http:') {
+      return u.origin;
+    }
+  } catch {
+    // Fall back to canonical Render URL
+  }
+  return 'https://gmod-store.onrender.com';
+})();
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const DEVICE_COOKIE = 'mf_device_id';
 const DEVICE_COOKIE_MAX_AGE = 400 * 24 * 60 * 60;
@@ -3267,8 +3279,38 @@ app.use((_req, res, next) => {
   next();
 });
 
+app.get('/sitemap.xml', async (_req, res) => {
+  try {
+    await hydrateCloudState(false);
+    const { merged } = await getMergedMods([], false);
+    const urls = [
+      `  <url>\n    <loc>${escapeHtml(PUBLIC_SITE_URL + '/')}</loc>\n    <changefreq>daily</changefreq>\n    <priority>1.0</priority>\n  </url>`,
+    ];
+    for (const mod of merged) {
+      if (!mod || !mod.id) continue;
+      const loc = PUBLIC_SITE_URL + '/share/' + encodeURIComponent(String(mod.id));
+      const dt = new Date(mod.uploadedAt || Date.now());
+      const lastmod = Number.isNaN(dt.getTime()) ? '' : `\n    <lastmod>${dt.toISOString().slice(0, 10)}</lastmod>`;
+      urls.push(
+        `  <url>\n    <loc>${escapeHtml(loc)}</loc>${lastmod}\n    <changefreq>weekly</changefreq>\n    <priority>0.8</priority>\n  </url>`
+      );
+    }
+    const xml =
+      `<?xml version="1.0" encoding="UTF-8"?>\n` +
+      `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
+      urls.join('\n') +
+      `\n</urlset>\n`;
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    return res.send(xml);
+  } catch {
+    return res.status(500).type('text/plain').send('Unable to generate sitemap.');
+  }
+});
+
 app.get(['/aaadminpanel', '/aaadminpanel/'], (_req, res) => {
   res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
   res.sendFile(path.join(__dirname, 'public', 'admin.html'));
 });
 
@@ -3806,6 +3848,17 @@ app.get('/share/:id', async (req, res) => {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>${escapeHtml(mod.title)} — ${escapeHtml(SITE_NAME)}</title>
+  <meta name="description" content="${escapeHtml((mod.description || `Download ${mod.title} (v${mod.version}) on ${SITE_NAME} Store.`).slice(0, 160))}" />
+  <meta name="robots" content="index, follow" />
+  <link rel="canonical" href="${escapeHtml(PUBLIC_SITE_URL + '/share/' + encodeURIComponent(mod.id))}" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="${escapeHtml(SITE_NAME)}" />
+  <meta property="og:title" content="${escapeHtml(mod.title)} — ${escapeHtml(SITE_NAME)}" />
+  <meta property="og:description" content="${escapeHtml((mod.description || `Download ${mod.title} (v${mod.version}) on ${SITE_NAME} Store.`).slice(0, 160))}" />
+  <meta property="og:url" content="${escapeHtml(PUBLIC_SITE_URL + '/share/' + encodeURIComponent(mod.id))}" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="${escapeHtml(mod.title)} — ${escapeHtml(SITE_NAME)}" />
+  <meta name="twitter:description" content="${escapeHtml((mod.description || `Download ${mod.title} (v${mod.version}) on ${SITE_NAME} Store.`).slice(0, 160))}" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+Khmer:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />

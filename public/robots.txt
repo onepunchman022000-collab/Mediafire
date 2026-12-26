@@ -1,0 +1,8 @@
+User-agent: *
+Allow: /
+Allow: /share/
+Disallow: /aaadminpanel
+Disallow: /api/
+Disallow: /download/
+
+Sitemap: https://gmod-store.onrender.com/sitemap.xml
