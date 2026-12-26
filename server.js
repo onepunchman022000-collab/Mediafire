@@ -60,6 +60,22 @@ const PUBLIC_SITE_URL = (() => {
   }
   return 'https://gmod-store.onrender.com';
 })();
+const ALLOWED_PUBLIC_HOSTS = new Set([
+  'gmod-store.onrender.com',
+  'lmod-mediafire.onrender.com',
+]);
+
+function resolvePublicSiteUrl(req) {
+  const rawHost = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase()
+    .split(':')[0];
+  if (ALLOWED_PUBLIC_HOSTS.has(rawHost)) {
+    return 'https://' + rawHost;
+  }
+  return PUBLIC_SITE_URL;
+}
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const DEVICE_COOKIE = 'mf_device_id';
 const DEVICE_COOKIE_MAX_AGE = 400 * 24 * 60 * 60;
@@ -3279,16 +3295,50 @@ app.use((_req, res, next) => {
   next();
 });
 
-app.get('/sitemap.xml', async (_req, res) => {
+app.get('/robots.txt', (req, res) => {
+  const siteUrl = resolvePublicSiteUrl(req);
+  const body =
+    'User-agent: *\n' +
+    'Allow: /\n' +
+    'Allow: /share/\n' +
+    'Disallow: /aaadminpanel\n' +
+    'Disallow: /api/\n' +
+    'Disallow: /download/\n\n' +
+    `Sitemap: ${siteUrl}/sitemap.xml\n`;
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  return res.send(body);
+});
+
+app.get(['/', '/index.html'], (req, res) => {
+  const siteUrl = resolvePublicSiteUrl(req);
+  const indexPath = path.join(__dirname, 'public', 'index.html');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  if (siteUrl === 'https://gmod-store.onrender.com') {
+    return res.sendFile(indexPath);
+  }
+  try {
+    const html = fs
+      .readFileSync(indexPath, 'utf8')
+      .replaceAll('https://gmod-store.onrender.com/', siteUrl + '/');
+    return res.send(html);
+  } catch {
+    return res.sendFile(indexPath);
+  }
+});
+
+app.get('/sitemap.xml', async (req, res) => {
   try {
     await hydrateCloudState(false);
+    const siteUrl = resolvePublicSiteUrl(req);
     const { merged } = await getMergedMods([], false);
     const urls = [
-      `  <url>\n    <loc>${escapeHtml(PUBLIC_SITE_URL + '/')}</loc>\n    <changefreq>daily</changefreq>\n    <priority>1.0</priority>\n  </url>`,
+      `  <url>\n    <loc>${escapeHtml(siteUrl + '/')}</loc>\n    <changefreq>daily</changefreq>\n    <priority>1.0</priority>\n  </url>`,
     ];
     for (const mod of merged) {
       if (!mod || !mod.id) continue;
-      const loc = PUBLIC_SITE_URL + '/share/' + encodeURIComponent(String(mod.id));
+      const loc = siteUrl + '/share/' + encodeURIComponent(String(mod.id));
       const dt = new Date(mod.uploadedAt || Date.now());
       const lastmod = Number.isNaN(dt.getTime()) ? '' : `\n    <lastmod>${dt.toISOString().slice(0, 10)}</lastmod>`;
       urls.push(
@@ -3850,12 +3900,12 @@ app.get('/share/:id', async (req, res) => {
   <title>${escapeHtml(mod.title)} — ${escapeHtml(SITE_NAME)}</title>
   <meta name="description" content="${escapeHtml((mod.description || `Download ${mod.title} (v${mod.version}) on ${SITE_NAME} Store.`).slice(0, 160))}" />
   <meta name="robots" content="index, follow" />
-  <link rel="canonical" href="${escapeHtml(PUBLIC_SITE_URL + '/share/' + encodeURIComponent(mod.id))}" />
+  <link rel="canonical" href="${escapeHtml(resolvePublicSiteUrl(req) + '/share/' + encodeURIComponent(mod.id))}" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="${escapeHtml(SITE_NAME)}" />
   <meta property="og:title" content="${escapeHtml(mod.title)} — ${escapeHtml(SITE_NAME)}" />
   <meta property="og:description" content="${escapeHtml((mod.description || `Download ${mod.title} (v${mod.version}) on ${SITE_NAME} Store.`).slice(0, 160))}" />
-  <meta property="og:url" content="${escapeHtml(PUBLIC_SITE_URL + '/share/' + encodeURIComponent(mod.id))}" />
+  <meta property="og:url" content="${escapeHtml(resolvePublicSiteUrl(req) + '/share/' + encodeURIComponent(mod.id))}" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="${escapeHtml(mod.title)} — ${escapeHtml(SITE_NAME)}" />
   <meta name="twitter:description" content="${escapeHtml((mod.description || `Download ${mod.title} (v${mod.version}) on ${SITE_NAME} Store.`).slice(0, 160))}" />
